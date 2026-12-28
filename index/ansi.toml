@@ -3,3 +3,6 @@
 version = "0.1.0"
 source = "blobs/sha256/cfe5461cc409606848461bae6088a014425233db6d77ed5b95589cf715f5fb6b"
 digest = "7e408c752dafc202bddcbbe9fb7163edd9afa7f98cc71d86a2d63346d9358c4e"
+build_key = "2fe11d8c5924c118752bcc534d95abd7b1343ce286edee9e9949fe7bffa0cbc7"
+artifact = "blobs/sha256/fa6942bd3e95f329cdfc10b63881262b86218c5ddd83dc3c38fdb57845e7e0d4"
+artifact_digest = "fa6942bd3e95f329cdfc10b63881262b86218c5ddd83dc3c38fdb57845e7e0d4"
