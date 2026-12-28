@@ -1,0 +1,202 @@
+// ANSI/VT terminal control helpers and a small escape-sequence scanner.
+use text = include(std/str.craft);
+
+pub fn is_control_byte(b: u8) -> bool {
+    return b == 27 || (b >= 128 && b <= 159);
+}
+
+pub fn find_control(s: str, from: usize) -> usize {
+    
+    var i: usize = from;
+    if i >= s.len { return s.len; }
+    while i < s.len {
+        if is_control_byte(s[i]) { return i; }
+        i = i + 1;
+    }
+    return s.len;
+}
+
+pub fn sequence_end(s: str, at: usize) -> usize {
+    
+    if at >= s.len { return at; }
+    const c: u8 = s[at];
+    if c == 27 {
+        if at + 1 >= s.len { return at + 1; }
+        const code: u8 = s[at + 1];
+        if code == 91 { // CSI
+            var i: usize = at + 2;
+            while i < s.len {
+                if s[i] >= 64 && s[i] <= 126 { return i + 1; }
+                i = i + 1;
+            }
+            return s.len;
+        }
+        if code == 93 { // OSC
+            var i: usize = at + 2;
+            while i < s.len {
+                if s[i] == 7 { return i + 1; }
+                if s[i] == 27 && i + 1 < s.len && s[i + 1] == 92 { return i + 2; }
+                i = i + 1;
+            }
+            return s.len;
+        }
+        return at + 2;
+    }
+    if c == 155 { // C1 CSI in byte form
+        var i: usize = at + 1;
+        while i < s.len {
+            if s[i] >= 64 && s[i] <= 126 { return i + 1; }
+            i = i + 1;
+        }
+        return s.len;
+    }
+    return at + 1;
+}
+
+pub fn strip(s: str) -> text.String {
+    var out = text.String.from_str("");
+    strip_into(s, ^out);
+    return out;
+}
+
+pub fn strip_into(s: str, out: ^text.String) -> void {
+    
+    var i: usize = 0;
+    while i < s.len {
+        if is_control_byte(s[i]) {
+            i = sequence_end(s, i);
+        } else {
+            out.push_byte(s[i]);
+            i = i + 1;
+        }
+    }
+}
+
+// ---- styles ----
+pub fn reset() -> str(static) { return "\x1b[0m"; }
+pub fn bold() -> str(static) { return "\x1b[1m"; }
+pub fn dim() -> str(static) { return "\x1b[2m"; }
+pub fn italic() -> str(static) { return "\x1b[3m"; }
+pub fn underline() -> str(static) { return "\x1b[4m"; }
+pub fn blink() -> str(static) { return "\x1b[5m"; }
+pub fn reverse() -> str(static) { return "\x1b[7m"; }
+pub fn hidden() -> str(static) { return "\x1b[8m"; }
+pub fn strikethrough() -> str(static) { return "\x1b[9m"; }
+
+fn push_u32(out: ^text.String, v: u32) -> void {
+    if v == 0 {
+        out.push_byte(48);
+        return;
+    }
+    var buf: [10]u8;
+    var i: usize = 10;
+    var x: u32 = v;
+    while x > 0 {
+        i = i - 1;
+        buf[i] = (48 + (x % 10)) as u8;
+        x = x / 10;
+    }
+    while i < 10 {
+        out.push_byte(buf[i]);
+        i = i + 1;
+    }
+}
+
+fn csi_single(code: u32, final: u8) -> text.String {
+    var out = text.String.from_str("\x1b[");
+    push_u32(^out, code);
+    out.push_byte(final);
+    return out;
+}
+
+fn csi_pair(a: u32, b: u32, final: u8) -> text.String {
+    var out = text.String.from_str("\x1b[");
+    push_u32(^out, a);
+    out.push_byte(59);
+    push_u32(^out, b);
+    out.push_byte(final);
+    return out;
+}
+
+pub fn fg_basic(n: i32) -> text.String {
+    if n < 0 { return csi_single(39, 109); }
+    return csi_single(30 + (n as u32), 109);
+}
+
+pub fn bg_basic(n: i32) -> text.String {
+    if n < 0 { return csi_single(49, 109); }
+    return csi_single(40 + (n as u32), 109);
+}
+
+pub fn fg_rgb(r: u8, g: u8, b: u8) -> text.String {
+    var out = text.String.from_str("\x1b[38;2;");
+    push_u32(^out, r as u32);
+    out.push_byte(59);
+    push_u32(^out, g as u32);
+    out.push_byte(59);
+    push_u32(^out, b as u32);
+    out.push_byte(109);
+    return out;
+}
+
+pub fn bg_rgb(r: u8, g: u8, b: u8) -> text.String {
+    var out = text.String.from_str("\x1b[48;2;");
+    push_u32(^out, r as u32);
+    out.push_byte(59);
+    push_u32(^out, g as u32);
+    out.push_byte(59);
+    push_u32(^out, b as u32);
+    out.push_byte(109);
+    return out;
+}
+
+// ---- display and cursor ----
+pub fn clear_screen() -> str(static) { return "\x1b[2J"; }
+pub fn clear_line() -> str(static) { return "\x1b[2K"; }
+pub fn cursor_home() -> str(static) { return "\x1b[H"; }
+pub fn hide_cursor() -> str(static) { return "\x1b[?25l"; }
+pub fn show_cursor() -> str(static) { return "\x1b[?25h"; }
+pub fn save_cursor() -> str(static) { return "\x1b[s"; }
+pub fn restore_cursor() -> str(static) { return "\x1b[u"; }
+
+pub fn cursor_to(row_in: i32, col_in: i32) -> text.String {
+    var out = text.String.from_str("\x1b[");
+    var row: i32 = row_in;
+    var col: i32 = col_in;
+    if row < 1 { row = 1; }
+    if col < 1 { col = 1; }
+    push_u32(^out, row as u32);
+    out.push_byte(59);
+    push_u32(^out, col as u32);
+    out.push_byte(72);
+    return out;
+}
+
+pub fn cursor_up(n: i32) -> text.String {
+    if n <= 1 { return csi_single(0, 65); }
+    return csi_single(n as u32, 65);
+}
+
+pub fn cursor_down(n: i32) -> text.String {
+    if n <= 1 { return csi_single(0, 66); }
+    return csi_single(n as u32, 66);
+}
+
+pub fn cursor_right(n: i32) -> text.String {
+    if n <= 1 { return csi_single(0, 67); }
+    return csi_single(n as u32, 67);
+}
+
+pub fn cursor_left(n: i32) -> text.String {
+    if n <= 1 { return csi_single(0, 68); }
+    return csi_single(n as u32, 68);
+}
+
+pub fn styled_rgb(r: u8, g: u8, b: u8, s: str) -> text.String {
+    var out = text.String.from_str("");
+    const fg = fg_rgb(r, g, b);
+    out.push_str(fg.as_str());
+    out.push_str(s);
+    out.push_str(reset());
+    return out;
+}
