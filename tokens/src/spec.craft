@@ -1,0 +1,88 @@
+// spec.craft — design scales and WCAG 2.1 contrast helpers (task P3.1).
+//
+// Port of the upstream ui/tokens/spec: flat spacing/radius/border
+// design scales and the WCAG 2.1 relative-luminance / contrast helpers.
+// Pure, zero-allocation, independent of rendering or host capabilities.
+//
+// Deviations from upstream (see also PORT-PLAN.md):
+//   * Upstream's `@budget(max_heap_allocs: 0)` / `@inline` attributes have no
+//     Craft counterpart; the functions are pure by construction.
+//   * `std.f64.pow` maps to `std/math.craft`'s `pow`; `.to_f64()` /
+//     `.to_f32()` map to `as f64` / `as f32`.
+
+use math = include(std/math.craft);
+
+/// Spacing scale in logical points (or host-defined layout units).
+pub const SPACE_XS: f32 = 4.0;
+pub const SPACE_SM: f32 = 8.0;
+pub const SPACE_MD: f32 = 12.0;
+pub const SPACE_LG: f32 = 16.0;
+pub const SPACE_XL: f32 = 24.0;
+pub const SPACE_2XL: f32 = 32.0;
+
+/// Corner-radius scale in logical points.
+pub const RADIUS_NONE: f32 = 0.0;
+pub const RADIUS_SM: f32 = 4.0;
+pub const RADIUS_MD: f32 = 6.0;
+pub const RADIUS_LG: f32 = 8.0;
+pub const RADIUS_XL: f32 = 12.0;
+
+/// Stroke-width scale for hairlines and keyboard focus rings, in logical points.
+pub const BORDER_HAIRLINE: f32 = 1.0;
+pub const BORDER_FOCUS: f32 = 2.0;
+
+// ---- WCAG 2.1 relative luminance / contrast -------------------------------
+
+fn linearize_srgb_channel(rgb: u32, shift: u32) -> f64 {
+    const c: f64 = (((rgb >> shift) & 255) as f64) / 255.0;
+    if c <= 0.04045 {
+        return c / 12.92;
+    }
+    return math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn relative_luminance_f64(rgb: u32) -> f64 {
+    return 0.2126 * linearize_srgb_channel(rgb, 16)
+        + 0.7152 * linearize_srgb_channel(rgb, 8)
+        + 0.0722 * linearize_srgb_channel(rgb, 0);
+}
+
+fn contrast_ratio_f64(a: u32, b: u32) -> f64 {
+    const la: f64 = relative_luminance_f64(a);
+    const lb: f64 = relative_luminance_f64(b);
+    if la >= lb {
+        return (la + 0.05) / (lb + 0.05);
+    }
+    return (lb + 0.05) / (la + 0.05);
+}
+
+/// WCAG 2.1 relative luminance of a packed `0xRRGGBB` sRGB colour in
+/// `0.0..=1.0` (bits above bit 23 are ignored).
+pub fn relative_luminance(rgb: u32) -> f32 {
+    return relative_luminance_f64(rgb) as f32;
+}
+
+/// WCAG 2.1 contrast ratio `(hi + 0.05) / (lo + 0.05)` between two packed
+/// `0xRRGGBB` colours, returning a value in `1.0..=21.0`. Symmetric in `a`
+/// and `b`.
+pub fn contrast_ratio(a: u32, b: u32) -> f32 {
+    return contrast_ratio_f64(a, b) as f32;
+}
+
+/// Whether `fg` and `bg` meet WCAG 2.1 AA normal-text contrast (`>= 4.5:1`,
+/// evaluated in `f64`).
+pub fn meets_aa(fg: u32, bg: u32) -> bool {
+    return contrast_ratio_f64(fg, bg) >= 4.5;
+}
+
+/// Whether `fg` and `bg` meet WCAG 2.1 AA large-text / UI-component contrast
+/// (`>= 3.0:1`, evaluated in `f64`).
+pub fn meets_aa_large(fg: u32, bg: u32) -> bool {
+    return contrast_ratio_f64(fg, bg) >= 3.0;
+}
+
+/// Whether `fg` and `bg` meet WCAG 2.1 AAA normal-text contrast (`>= 7.0:1`,
+/// evaluated in `f64`).
+pub fn meets_aaa(fg: u32, bg: u32) -> bool {
+    return contrast_ratio_f64(fg, bg) >= 7.0;
+}

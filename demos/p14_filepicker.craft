@@ -1,0 +1,270 @@
+// p14_filepicker.craft — P14.4 demo: the file picker widget.
+//
+// Drives examples/tui/src/kit/filepicker.craft headlessly against a
+// deterministic temp directory it creates, mutates and removes. That module
+// ports the Claw `tea` plugin filepicker (../claw/plugins/tea/tea_filepicker.c):
+//
+//   * tea sort_entries/before      -> fp sort (dirs first, case-insensitive)
+//   * tea clamp                    -> fp clamp (cursor/offset windowing)
+//   * tea fp_update key table      -> fp handle_key (up/down/pg/home/end/
+//                                     left-parent/right-descend-or-select)
+//   * tea fp_view rows             -> fp fp_row_text / filepicker_rows
+//
+// The fixture directory (created here, removed at the end):
+//
+//   p14_fp_demo_tmp/
+//   ├── A_dir/
+//   │   └── sub/
+//   │       └── deep.txt        (1 byte)
+//   ├── zz_dir/                 (empty)
+//   ├── .hidden                 (1 byte)
+//   ├── alpha.txt               (10 bytes)
+//   ├── Beta.txt                (2048 bytes)
+//   └── gamma.md                (3 bytes)
+//
+// Expected root listing (dirs first, then case-insensitive; hidden off):
+//   A_dir/  zz_dir/  alpha.txt  Beta.txt  gamma.md
+// with hidden on, `.hidden` sorts before `alpha.txt` ('.' < 'a').
+//
+// Prints PASS and exits 0, or FAIL lines and a non-zero status.
+
+use io = include(std/io.craft);
+use text = include(std/str.craft);
+use fs = include(std/fs.craft);
+use view = include(../src/view.craft);
+use id = include(../src/id.craft);
+use slab = include(../src/engine/slab.craft);
+use theme = include(../src/theme.craft);
+use fp = include(../src/kit/filepicker.craft);
+
+const ROOT: str = "p14_fp_demo_tmp";
+
+// ---- helpers ------------------------------------------------------------------------------
+
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn check_u64(got: u64, want: u64, label: str) -> u32 {
+    if got != want {
+        io.println("FAIL:", label, "(got", got, "want", want, ")");
+        return 1;
+    }
+    return 0;
+}
+
+fn check_str(got: str, want: str, label: str) -> u32 {
+    if !text.equal(got, want) {
+        io.println("FAIL:", label, "(got [", got, "] want [", want, "])");
+        return 1;
+    }
+    return 0;
+}
+
+fn write_file(path: str, body: str) -> u32 {
+    const _w = fs.write_str(path, body);
+    return 0;
+}
+
+// ---- fixture ------------------------------------------------------------------------------
+
+fn setup() -> u32 {
+    const _rm = fs.remove_dir_all(ROOT);
+    var fails: u32 = 0;
+    match fs.mkdir_all(ROOT) {
+        Ok(_) => {}
+        Err(_) => { fails = fails + check(false, "setup: mkdir root"); }
+    }
+    match fs.mkdir_all("p14_fp_demo_tmp/A_dir/sub") {
+        Ok(_) => {}
+        Err(_) => { fails = fails + check(false, "setup: mkdir A_dir/sub"); }
+    }
+    match fs.mkdir_all("p14_fp_demo_tmp/zz_dir") {
+        Ok(_) => {}
+        Err(_) => { fails = fails + check(false, "setup: mkdir zz_dir"); }
+    }
+    fails = fails + write_file("p14_fp_demo_tmp/alpha.txt", "0123456789");
+    fails = fails + write_file("p14_fp_demo_tmp/gamma.md", "abc");
+    fails = fails + write_file("p14_fp_demo_tmp/.hidden", "h");
+    fails = fails + write_file("p14_fp_demo_tmp/A_dir/sub/deep.txt", "d");
+    // Beta.txt: 2048 bytes so fmt_size shows "2K".
+    var big: text.String = text.String.new();
+    var k: usize = 0;
+    while k < 2048 {
+        big.push_byte(120);
+        k = k + 1;
+    }
+    fails = fails + write_file("p14_fp_demo_tmp/Beta.txt", big.as_str());
+    return fails;
+}
+
+fn cleanup() -> u32 {
+    const _rm = fs.remove_dir_all(ROOT);
+    return 0;
+}
+
+// ---- cases --------------------------------------------------------------------------------
+
+fn case_order() -> u32 {
+    var fails: u32 = 0;
+    var p: fp.FilePicker = fp.filepicker(ROOT);
+    fails = fails + check(p.error.len() == 0, "order: no error");
+    fails = fails + check_u64(p.entries.len() as u64, 5, "order: 5 entries (hidden off)");
+    fails = fails + check_str(p.entries.get_ref(0).name.as_str(), "A_dir", "order: 0 is A_dir");
+    fails = fails + check(p.entries.get_ref(0).dir, "order: A_dir is a dir");
+    fails = fails + check_str(p.entries.get_ref(1).name.as_str(), "zz_dir", "order: 1 is zz_dir");
+    fails = fails + check_str(p.entries.get_ref(2).name.as_str(), "alpha.txt", "order: 2 is alpha.txt");
+    fails = fails + check_str(p.entries.get_ref(3).name.as_str(), "Beta.txt", "order: 3 is Beta.txt");
+    fails = fails + check_str(p.entries.get_ref(4).name.as_str(), "gamma.md", "order: 4 is gamma.md");
+    fails = fails + check_u64(p.cursor as u64, 0, "order: cursor starts at 0");
+    // tea fp_view rows: cursor prefix, dir suffix, size suffix.
+    fails = fails + check_str(fp.fp_row_text(&p, 0).as_str(), "> A_dir/", "row: 0");
+    fails = fails + check_str(fp.fp_row_text(&p, 1).as_str(), "  zz_dir/", "row: 1");
+    fails = fails + check_str(fp.fp_row_text(&p, 2).as_str(), "  alpha.txt 10B", "row: 2");
+    fails = fails + check_str(fp.fp_row_text(&p, 3).as_str(), "  Beta.txt 2K", "row: 3");
+    fails = fails + check_str(fp.fp_row_text(&p, 4).as_str(), "  gamma.md 3B", "row: 4");
+    // tea fmt_size tiers.
+    fails = fails + check_str(fp.fmt_size(512).as_str(), "512B", "fmt: 512B");
+    fails = fails + check_str(fp.fmt_size(2048).as_str(), "2K", "fmt: 2K");
+    fails = fails + check_str(fp.fmt_size(5242880).as_str(), "5M", "fmt: 5M");
+    return fails;
+}
+
+fn case_cursor() -> u32 {
+    var fails: u32 = 0;
+    var p: fp.FilePicker = fp.filepicker(ROOT);
+    p.height = 2;
+    const m1: fp.FpMsg = p.handle_key("down");
+    fails = fails + check(m1 == fp.FpMsg.Moved, "cursor: down reports Moved");
+    fails = fails + check_u64(p.cursor as u64, 1, "cursor: down -> 1");
+    p.handle_key("j");
+    fails = fails + check_u64(p.cursor as u64, 2, "cursor: j -> 2");
+    p.handle_key("G");
+    fails = fails + check_u64(p.cursor as u64, 4, "cursor: G -> last");
+    p.handle_key("g");
+    fails = fails + check_u64(p.cursor as u64, 0, "cursor: g -> first");
+    p.handle_key("pgdown");
+    fails = fails + check_u64(p.cursor as u64, 2, "cursor: pgdown -> +height");
+    p.handle_key("J");
+    fails = fails + check_u64(p.cursor as u64, 4, "cursor: J -> +height");
+    p.handle_key("pgdown");
+    fails = fails + check_u64(p.cursor as u64, 4, "cursor: pgdown clamps at end");
+    p.handle_key("pgup");
+    fails = fails + check_u64(p.cursor as u64, 2, "cursor: pgup -> -height");
+    p.handle_key("K");
+    fails = fails + check_u64(p.cursor as u64, 0, "cursor: K -> 0");
+    p.handle_key("up");
+    fails = fails + check_u64(p.cursor as u64, 0, "cursor: up clamps at start");
+    return fails;
+}
+
+fn case_select_descend() -> u32 {
+    var fails: u32 = 0;
+    var p: fp.FilePicker = fp.filepicker(ROOT);
+    // select Beta.txt (row 3): dirs are not selectable by default (tea dirAllowed=false).
+    fails = fails + check(!p.can_select(0), "select: dir row not selectable");
+    fails = fails + check(p.can_select(3), "select: file row selectable");
+    p.handle_key("down");
+    p.handle_key("down");
+    p.handle_key("down");
+    const m: fp.FpMsg = p.handle_key("enter");
+    fails = fails + check(m == fp.FpMsg.Selected, "select: enter reports Selected");
+    fails = fails + check(p.did_select(), "select: did_select");
+    fails = fails + check_str(p.selected.as_str(), "Beta.txt", "select: selected name");
+    fails = fails + check_str(p.path.as_str(), "p14_fp_demo_tmp/Beta.txt", "select: selected path");
+    p.clear_selection();
+    fails = fails + check(!p.did_select(), "select: clear_selection");
+    // descend into A_dir (row 0); the cursor is kept and clamped (tea read_dir).
+    p.handle_key("g");
+    const m2: fp.FpMsg = p.handle_key("enter");
+    fails = fails + check(m2 == fp.FpMsg.None, "descend: enter on dir reports None");
+    fails = fails + check_str(p.dir.as_str(), "p14_fp_demo_tmp/A_dir", "descend: dir updated");
+    fails = fails + check_u64(p.entries.len() as u64, 1, "descend: 1 entry in A_dir");
+    fails = fails + check_str(p.entries.get_ref(0).name.as_str(), "sub", "descend: sub entry");
+    fails = fails + check(p.entries.get_ref(0).dir, "descend: sub is a dir");
+    fails = fails + check_str(fp.fp_row_text(&p, 0).as_str(), "> sub/", "descend: row 0");
+    // parent via left; tea appends "/.." and re-reads.
+    p.handle_key("left");
+    fails = fails + check_str(p.dir.as_str(), "p14_fp_demo_tmp/A_dir/..", "parent: dir gets /..");
+    fails = fails + check_u64(p.entries.len() as u64, 5, "parent: back to 5 entries");
+    // navigate() is relative and resets the cursor (tea m_nav).
+    p.handle_key("down");
+    p.handle_key("down");
+    fails = fails + check(p.navigate("A_dir"), "navigate: relative ok");
+    fails = fails + check_str(p.dir.as_str(), "p14_fp_demo_tmp/A_dir/../A_dir", "navigate: joined dir");
+    fails = fails + check_u64(p.cursor as u64, 0, "navigate: cursor reset");
+    fails = fails + check_u64(p.entries.len() as u64, 1, "navigate: 1 entry");
+    return fails;
+}
+
+fn case_hidden() -> u32 {
+    var fails: u32 = 0;
+    var p: fp.FilePicker = fp.filepicker(ROOT);
+    p.show_hidden = true;
+    fails = fails + check(p.set_dir(ROOT), "hidden: re-read ok");
+    fails = fails + check_u64(p.entries.len() as u64, 6, "hidden: 6 entries");
+    fails = fails + check_str(p.entries.get_ref(2).name.as_str(), ".hidden", "hidden: .hidden sorts after dirs, before alpha.txt");
+    fails = fails + check_str(fp.fp_row_text(&p, 2).as_str(), "  .hidden 1B", "hidden: row 2");
+    // error state: a missing directory sets the tea error string.
+    var q: fp.FilePicker = fp.filepicker("p14_fp_demo_tmp/nope");
+    fails = fails + check(q.entries.len() == 0, "hidden: error list empty");
+    fails = fails + check_str(q.error.as_str(), "cannot open directory", "hidden: error string");
+    return fails;
+}
+
+fn leaf_text(v: ^view.View(id.Id), node: u32) -> str {
+    const off: usize = v.decl.text_off.get(node as usize) as usize;
+    const len: usize = v.decl.text_len.get(node as usize) as usize;
+    return v.decl.text.as_str()[off..off + len];
+}
+
+fn case_builder() -> u32 {
+    var fails: u32 = 0;
+    var p: fp.FilePicker = fp.filepicker(ROOT);
+    p.height = 2;
+    p.focused = true;
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    var v: view.View(id.Id) = view.View(id.Id).new(16, 40, 12, th);
+    const ce: view.ViewErr = fp.filepicker_rows(id.Id, ^v, "fp", &p);
+    fails = fails + check(ce == view.ViewErr.Done, "builder: rows ok");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "builder: finish ok");
+    // Col + 2 keyed rows + 2 text leaves (the height-2 window).
+    fails = fails + check_u64(v.decl.kind.len() as u64, 5, "builder: 5 nodes");
+    fails = fails + check(v.decl.kind.get(0) == slab.NodeKind.Col, "builder: col");
+    fails = fails + check(v.decl.kind.get(1) == slab.NodeKind.Row, "builder: row");
+    fails = fails + check(v.decl.kind.get(2) == slab.NodeKind.Text, "builder: text");
+    fails = fails + check_str(leaf_text(^v, 2), "> A_dir/", "builder: row 0 text");
+    fails = fails + check_str(leaf_text(^v, 4), "  zz_dir/", "builder: row 1 text");
+    // cursor row takes the accent ink.
+    fails = fails + check(v.decl.style.get(2).fg == th.accent.foreground.raw, "builder: cursor accent");
+    // error state renders one leaf.
+    var q: fp.FilePicker = fp.filepicker("p14_fp_demo_tmp/nope");
+    var v2: view.View(id.Id) = view.View(id.Id).new(16, 40, 12, th);
+    const ce2: view.ViewErr = fp.filepicker_rows(id.Id, ^v2, "fp", &q);
+    fails = fails + check(ce2 == view.ViewErr.Done, "builder: error rows ok");
+    fails = fails + check(v2.finish_build() == view.ViewErr.Done, "builder: error finish");
+    fails = fails + check_u64(v2.decl.kind.len() as u64, 2, "builder: error 2 nodes");
+    fails = fails + check_str(leaf_text(^v2, 1), "error: cannot open directory", "builder: error leaf");
+    return fails;
+}
+
+pub fn main() -> i32 {
+    var fails: u32 = 0;
+    fails = fails + setup();
+    fails = fails + case_order();
+    fails = fails + case_cursor();
+    fails = fails + case_select_descend();
+    fails = fails + case_hidden();
+    fails = fails + case_builder();
+    fails = fails + cleanup();
+    if fails == 0 {
+        io.println("PASS");
+        return 0;
+    }
+    io.println("FAILURES:", fails);
+    return 1;
+}

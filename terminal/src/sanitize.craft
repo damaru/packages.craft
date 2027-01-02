@@ -1,0 +1,673 @@
+// sanitize.craft — terminal escape sanitiser for attacker-controlled text
+// (task P2.4).
+//
+// Port of the upstream terminal/sanitize. Untrusted display text and
+// window titles can carry ANSI/VT escape sequences, C0 and C1 controls, line
+// separators and BiDi overrides. `sanitize` strips complete sequences and
+// hazards; `sanitize_visible` escapes them so every byte stays visible to a
+// reader. Both reject invalid UTF-8 by decoding one byte at a time and never
+// shift bits from a continuation byte that is not there.
+//
+// Deviations from upstream (see also PORT-PLAN.md):
+//   * Upstream's SIMD `tsan_skip_ascii` / `tsan_skip_visible_ascii` 32-byte lanes
+//     are ported as plain per-byte loops with identical semantics.
+//   * Upstream's `ansi.is_control` / `ansi.sequence_end` (the upstream ansi/scan,
+//     with its SWAR/SIMD control scanners) are ported here as self-contained
+//     scalar helpers (`is_control`, `sequence_end`, `scan_ctrl_end`,
+//     `string_end`, `string_hit`, `try_csi_end`) covering the same grammar:
+//     ESC-introduced CSI/OSC/DCS/SOS/PM/APC/two-byte sequences plus UTF-8 C1.
+//     The full `strip_into` markup pipeline is out of scope (P12 encoder).
+//   * `std.bytes.Bytes` maps to `std.str.String`; the sub-sanitizer's
+//     `into_str_lossy` is a plain return because both sanitizers only ever emit
+//     valid UTF-8 (invalid input bytes become U+FFFD or `\xNN` escapes).
+//   * The bounded sanitizer core (`tsan_push_sanitized_bounded`) and its
+//     `TsanInvalid` / `TsanResult` enums are `pub` here: Craft has no
+//     namespace-private, and the P12 encoder reuses the bounded core for the
+//     OSC 66 / OSC 99 payload caps.
+//   * Offsets/lengths are `u64`/`usize` following the local convention.
+
+use text = include(std/str.craft);
+
+// ---- terminal hazards -------------------------------------------------------
+
+/// True for controls a terminal could act on or a reader could hide: C0, DEL,
+/// C1, line and paragraph separators, and the BiDi controls. Port of
+/// `std.text.is_term_hazard`.
+pub fn is_term_hazard(c: u32) -> bool {
+    // Printable ASCII (0x20..=0x7E) is never a hazard.
+    if c >= 0x20 && c <= 0x7e {
+        return false;
+    }
+    if c > 0x2069 {
+        return false;
+    }
+    // C0 + DEL + C1 (<= 0x9F), then the named separators and BiDi controls.
+    return c <= 0x9f || c == 0x061c || (c - 0x200e) <= 1 || (c - 0x2028) <= 6 || (c - 0x2066) <= 3;
+}
+
+// ---- UTF-8 decoding helpers -------------------------------------------------
+
+/// Decodes one scalar at byte offset `at`, returning `(scalar, len, valid)`.
+/// An invalid, truncated, overlong, surrogate or out-of-range byte returns the
+/// raw byte with length 1 and `valid == false`, so the caller advances over
+/// exactly that byte and reports the rest on its own.
+fn tsan_decode(b: str, at: u64) -> (u32, u64, bool) {
+    if at >= (b.len as u64) {
+        return (0, 1, false);
+    }
+    const b0: u8 = b[at as usize];
+    if b0 < 0x80 {
+        return (b0 as u32, 1, true);
+    }
+    if b0 >= 0xc2 && b0 <= 0xdf {
+        if at + 1 >= (b.len as u64) {
+            return (b0 as u32, 1, false);
+        }
+        const b1: u8 = b[(at + 1) as usize];
+        if (b1 & 0xc0) != 0x80 {
+            return (b0 as u32, 1, false);
+        }
+        const cp: u32 = (((b0 as u32) & 0x1f) << 6) | ((b1 as u32) & 0x3f);
+        return (cp, 2, true);
+    }
+    if b0 >= 0xe0 && b0 <= 0xef {
+        if at + 2 >= (b.len as u64) {
+            return (b0 as u32, 1, false);
+        }
+        const b1: u8 = b[(at + 1) as usize];
+        const b2: u8 = b[(at + 2) as usize];
+        if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 {
+            return (b0 as u32, 1, false);
+        }
+        const cp: u32 = (((b0 as u32) & 0x0f) << 12) | (((b1 as u32) & 0x3f) << 6)
+            | ((b2 as u32) & 0x3f);
+        if cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff) {
+            return (b0 as u32, 1, false);
+        }
+        return (cp, 3, true);
+    }
+    if b0 >= 0xf0 && b0 <= 0xf4 {
+        if at + 3 >= (b.len as u64) {
+            return (b0 as u32, 1, false);
+        }
+        const b1: u8 = b[(at + 1) as usize];
+        const b2: u8 = b[(at + 2) as usize];
+        const b3: u8 = b[(at + 3) as usize];
+        if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80 {
+            return (b0 as u32, 1, false);
+        }
+        const cp: u32 = (((b0 as u32) & 0x07) << 18) | (((b1 as u32) & 0x3f) << 12)
+            | (((b2 as u32) & 0x3f) << 6) | ((b3 as u32) & 0x3f);
+        if cp < 0x10000 || cp > 0x10fffd {
+            return (b0 as u32, 1, false);
+        }
+        return (cp, 4, true);
+    }
+    return (b0 as u32, 1, false);
+}
+
+/// Advances past printable ASCII bytes (`0x20..=0x7E`), which are valid UTF-8
+/// and neither `is_term_hazard` nor ANSI control introducers. (Upstream's SIMD
+/// 32-byte lanes are a plain per-byte loop here; identical semantics.)
+fn tsan_skip_ascii(b: str, from: u64) -> u64 {
+    const n: u64 = b.len as u64;
+    var at: u64 = from;
+    while at < n {
+        const c: u8 = b[at as usize];
+        if c < 0x20 || c >= 0x7f {
+            return at;
+        }
+        at = at + 1;
+    }
+    return at;
+}
+
+/// Same as `tsan_skip_ascii`, also stopping at `'\'` (`0x5C`) for
+/// `push_visible`.
+fn tsan_skip_visible_ascii(b: str, from: u64) -> u64 {
+    const n: u64 = b.len as u64;
+    var at: u64 = from;
+    while at < n {
+        const c: u8 = b[at as usize];
+        if c < 0x20 || c >= 0x7f || c == 0x5c {
+            return at;
+        }
+        at = at + 1;
+    }
+    return at;
+}
+
+/// Whether `s` holds any `is_term_hazard` scalar or invalid UTF-8. Scans
+/// without allocating so display paths can copy only when this is true.
+pub fn has_term_hazard(s: str) -> bool {
+    const b: str = s;
+    const n: u64 = b.len as u64;
+    var at: u64 = tsan_skip_ascii(b, 0);
+    while at < n {
+        const dec: (u32,u64,bool) = tsan_decode(b, at);
+        if !dec.2 || is_term_hazard(dec.0) {
+            return true;
+        }
+        at = tsan_skip_ascii(b, at + dec.1);
+    }
+    return false;
+}
+
+// ---- ANSI control scanner (subset of the upstream ansi/scan) ------------------
+
+/// Whether `c` is a UTF-8 continuation byte (0x80..=0xBF), i.e. a C1 trail in
+/// the `0xC2 xx` encoding.
+fn is_c1_trail(c: u8) -> bool {
+    return (c & 0xe0) == 0x80;
+}
+
+/// CAN (0x18) / EM (0x19): aborts a control sequence.
+fn is_cancel(c: u8) -> bool {
+    return (c & 0xfd) == 0x18;
+}
+
+/// A C0 control that is "executed" (kept by some terminals) inside a sequence.
+fn is_c0_executed(c: u8) -> bool {
+    return (c - 0x01) <= 0x1e && !is_cancel(c) && c != 0x1b;
+}
+
+/// NUL, DEL, or a C0 control other than CAN/EM/ESC.
+fn is_seq_embedded(c: u8) -> bool {
+    return c == 0x00 || c == 0x7f || is_c0_executed(c);
+}
+
+/// CSI parameter byte: `0x20..=0x3F`.
+fn is_csi_param(c: u8) -> bool {
+    return (c - 0x20) <= 0x1f;
+}
+
+/// CSI final byte: `0x40..=0x7E`.
+fn is_csi_final(c: u8) -> bool {
+    return (c - 0x40) <= 0x3e;
+}
+
+/// Whether `b[at]` starts an ESC (`0x1B`) or a UTF-8-encoded C1 control
+/// (`0xC2 0x80..=0x9F`). C0 controls other than ESC are false. (Upstream's
+/// `ansi.is_control`.)
+fn is_control(b: str, at: u64) -> bool {
+    const n: u64 = b.len as u64;
+    if at >= n {
+        return false;
+    }
+    const c: u8 = b[at as usize];
+    if c == 0x1b {
+        return true;
+    }
+    if c == 0xc2 && n - at >= 2 {
+        return is_c1_trail(b[(at + 1) as usize]);
+    }
+    return false;
+}
+
+/// The control-string state an ESC introducer byte selects: `0` none, `1` OSC
+/// (BEL-terminated), `2` DCS/SOS/PM/APC (ST-terminated).
+fn string_pending_for(code: u8) -> u8 {
+    if code == 0x5d { // ']'
+        return 1;
+    }
+    if code == 0x50 || code == 0x58 || code == 0x5e || code == 0x5f { // 'P' 'X' '^' '_'
+        return 2;
+    }
+    return 0;
+}
+
+/// Resolve a control-string candidate byte at `p`: returns the exclusive end of
+/// the string (terminator consumed), or `0` for a false positive (a stray
+/// `0x19`, or a `0xC2` not followed by a C1 trail) so the caller keeps scanning.
+fn string_hit(b: str, p: u64, n: u64) -> u64 {
+    const c: u8 = b[p as usize];
+    if c == 0x1b {
+        if (n - p) >= 2 && b[(p + 1) as usize] == 0x5c { // ESC \ = ST
+            return p + 2;
+        }
+        return p; // bare ESC ends the string, leaving the ESC for the caller
+    }
+    if c != 0xc2 {
+        if c == 0x19 {
+            return 0;
+        }
+        // BEL (OSC only), CAN (0x18) or EM (0x19): single-byte terminator.
+        return p + 1;
+    }
+    if (n - p) >= 2 && is_c1_trail(b[(p + 1) as usize]) {
+        if b[(p + 1) as usize] == 0x9c { // ST as C1
+            return p + 2;
+        }
+        return p + 1;
+    }
+    return 0;
+}
+
+/// End of a control string (OSC/DCS/SOS/PM/APC) starting at `start`, given the
+/// pending state (`1` = OSC/BEL-terminated, `2` = ST-terminated). Returns the
+/// exclusive end offset, or `b.len` when unterminated.
+fn string_end(b: str, start: u64, pending: u8) -> u64 {
+    const n: u64 = b.len as u64;
+    const bel: u8 = if pending == 1 { 0x07 } else { 0x1b };
+    var i: u64 = start;
+    while i < n {
+        const c: u8 = b[i as usize];
+        if (c & 0xfc) == 0x18 || c == 0xc2 || c == bel {
+            const done: u64 = string_hit(b, i, n);
+            if done != 0 {
+                return done;
+            }
+        }
+        i = i + 1;
+    }
+    return i;
+}
+
+/// End of the CSI sequence whose parameters start at `body`; `0` when no final
+/// byte (`0x40..=0x7E`) directly follows the parameters.
+fn try_csi_end(b: str, body: u64, n: u64) -> u64 {
+    var j: u64 = body;
+    while j < n && is_csi_param(b[j as usize]) {
+        j = j + 1;
+    }
+    if j < n && is_csi_final(b[j as usize]) {
+        return j + 1;
+    }
+    return 0;
+}
+
+/// End offset of the ESC/C1 control sequence at `at` (Upstream's `sequence_end`),
+/// or `at` itself for ordinary text.
+fn sequence_end(b: str, at: u64) -> u64 {
+    const n: u64 = b.len as u64;
+    if at >= n {
+        return at;
+    }
+    const c: u8 = b[at as usize];
+    if c == 0x1b {
+        if n - at >= 2 {
+            const code: u8 = b[(at + 1) as usize];
+            if code == 0x5b { // CSI
+                const e: u64 = try_csi_end(b, at + 2, n);
+                if e != 0 {
+                    return e;
+                }
+            } else {
+                const sp: u8 = string_pending_for(code);
+                if sp != 0 {
+                    return string_end(b, at + 2, sp);
+                }
+                if (code - 0x30) <= 0x4e {
+                    return at + 2; // two-byte ESC sequence
+                }
+            }
+        }
+        return scan_ctrl_end(b, at);
+    }
+    if c == 0xc2 && n - at >= 2 && is_c1_trail(b[(at + 1) as usize]) {
+        return scan_ctrl_end(b, at);
+    }
+    return at;
+}
+
+/// End offset of the ESC/C1 sequence at `at`, spanning any embedded C0/DEL bytes
+/// through the terminating or abort byte (Upstream's `scan_ctrl(...).0`).
+fn scan_ctrl_end(b: str, at: u64) -> u64 {
+    const n: u64 = b.len as u64;
+    if n - at < 2 {
+        return n;
+    }
+    var first_b: u64 = at + 1;
+    const is_c1: bool = b[at as usize] == 0xc2;
+    if !is_c1 {
+        while first_b < n && is_seq_embedded(b[first_b as usize]) {
+            first_b = first_b + 1;
+        }
+        if first_b >= n {
+            return n;
+        }
+        if is_cancel(b[first_b as usize]) {
+            return first_b + 1;
+        }
+    }
+    // C1 U+0080..U+009F corresponds to ESC followed by 0x40..0x5F.
+    const code: u8 = if is_c1 { b[(at + 1) as usize] - 0x40 } else { b[first_b as usize] };
+    const body: u64 = if is_c1 { at + 2 } else { first_b + 1 };
+    if code == 0x5b { // CSI
+        var i: u64 = body;
+        while i < n {
+            const ci: u8 = b[i as usize];
+            if is_csi_param(ci) || is_seq_embedded(ci) {
+                i = i + 1;
+            } else {
+                break;
+            }
+        }
+        if i < n {
+            const ci: u8 = b[i as usize];
+            if is_csi_final(ci) || is_cancel(ci) {
+                i = i + 1;
+            }
+        }
+        return i;
+    }
+    const sp: u8 = string_pending_for(code);
+    if sp != 0 {
+        return string_end(b, body, sp);
+    }
+    if is_c1 {
+        return at + 2;
+    }
+    // ESC, zero or more intermediate/embedded bytes, then a final byte.
+    var j: u64 = first_b;
+    while j < n {
+        const cj: u8 = b[j as usize];
+        if (cj - 0x20) <= 0x0f || is_seq_embedded(cj) {
+            j = j + 1;
+        } else {
+            break;
+        }
+    }
+    if j < n && (b[j as usize] - 0x30) <= 0x4e {
+        return j + 1;
+    }
+    if j < n && is_cancel(b[j as usize]) {
+        return j + 1;
+    }
+    return j;
+}
+
+// ---- byte-buffer helpers ----------------------------------------------------
+
+/// Appends `s[lo..hi)` to `out`.
+fn push_byte_range(out: ^text.String, s: str, lo: u64, hi: u64) -> void {
+    var k: u64 = lo;
+    while k < hi {
+        out.push_byte(s[k as usize]);
+        k = k + 1;
+    }
+}
+
+/// Appends the lowercase hexadecimal of `v`, zero-padded to at least `width`
+/// digits (Upstream's `push_hex(v, width, Case.Lower)`).
+fn push_hex_lower(out: ^text.String, v: u64, width: u64) -> void {
+    var nd: u64 = 1;
+    var x: u64 = v >> 4;
+    while x > 0 {
+        nd = nd + 1;
+        x = x >> 4;
+    }
+    var total: u64 = nd;
+    if total < width {
+        total = width;
+    }
+    var i: u64 = total;
+    while i > 0 {
+        i = i - 1;
+        const sh: u64 = i * 4;
+        const d: u64 = (v >> sh) & 0xf;
+        const ch: u8 = if d < 10 { (0x30 + d) as u8 } else { (0x57 + d) as u8 };
+        out.push_byte(ch);
+    }
+}
+
+// ---- visible escaping -------------------------------------------------------
+
+/// Appends `s` visibly: doubled backslash for a backslash, literal `\n`, `\t`,
+/// `\r` and `\e` for those controls, `\xNN` for other C0, DEL and invalid raw
+/// bytes, and `\u{NNNN}` for the rest of `is_term_hazard`.
+pub fn push_visible(out: ^text.String, s: str) -> void {
+    const b: str = s;
+    const n: u64 = b.len as u64;
+    var at: u64 = 0;
+    var run: u64 = 0;
+    while at < n {
+        at = tsan_skip_visible_ascii(b, at);
+        if at >= n {
+            break;
+        }
+        const dec: (u32,u64,bool) = tsan_decode(b, at);
+        const c: u32 = dec.0;
+        const haz: bool = !dec.2 || c == 0x5c || is_term_hazard(c);
+        if haz {
+            if at > run {
+                push_byte_range(out, b, run, at);
+            }
+            if !dec.2 {
+                out.push_str("\\x");
+                push_hex_lower(out, c as u64, 2);
+            } else if c == 0x5c {
+                out.push_str("\\\\");
+            } else if c == 0x0a {
+                out.push_str("\\n");
+            } else if c == 0x09 {
+                out.push_str("\\t");
+            } else if c == 0x0d {
+                out.push_str("\\r");
+            } else if c == 0x1b {
+                out.push_str("\\e");
+            } else if c < 0x80 {
+                out.push_str("\\x");
+                push_hex_lower(out, c as u64, 2);
+            } else {
+                out.push_str("\\u{");
+                push_hex_lower(out, c as u64, 4);
+                out.push_byte(0x7d); // '}'
+            }
+            run = at + dec.1;
+        }
+        at = at + dec.1;
+    }
+    if run < n {
+        push_byte_range(out, b, run, n);
+    }
+}
+
+/// `push_visible` into a new string.
+pub fn sanitize_visible(s: str) -> text.String {
+    var out: text.String = text.String.with_capacity(s.len + 8);
+    push_visible(^out, s);
+    return out;
+}
+
+// ---- bounded sanitizer core -------------------------------------------------
+
+/// How `tsan_push_sanitized_bounded` handles invalid UTF-8 bytes in its input.
+pub enum TsanInvalid {
+    ReplaceChar,
+    Abort,
+}
+
+/// Outcome of `tsan_push_sanitized_bounded`.
+pub enum TsanResult {
+    Clean,
+    Overflow,
+    InvalidUtf8,
+}
+
+/// Strips complete CSI/OSC/DCS/SOS/PM/APC and two-byte ESC sequences, drops CR
+/// and other `is_term_hazard` scalars, maps TAB (and LF when `!allow_newlines`)
+/// to `' '`, and enforces `max_bytes` on the sanitized output without growing
+/// `out` past the cap. On `Overflow` or `InvalidUtf8`, `out` is truncated back
+/// to its entry length.
+pub fn tsan_push_sanitized_bounded(
+    out: ^text.String,
+    s: str,
+    allow_newlines: bool,
+    max_bytes: u64,
+    invalid: TsanInvalid,
+) -> TsanResult {
+    const b: str = s;
+    const start: usize = out.len();
+    const n: u64 = b.len as u64;
+    var at: u64 = 0;
+    var run: u64 = 0;
+    while at < n {
+        at = tsan_skip_ascii(b, at);
+        const rem: u64 = max_bytes - ((out.len() as u64) - (start as u64));
+        if at - run > rem {
+            out.truncate(start);
+            return TsanResult.Overflow;
+        }
+        if at >= n {
+            break;
+        }
+        const dec: (u32,u64,bool) = tsan_decode(b, at);
+        const c: u32 = dec.0;
+        const nn: u64 = dec.1;
+        const ok: bool = dec.2;
+        const clean: u64 = at - run;
+        if !ok {
+            if invalid == TsanInvalid.Abort {
+                out.truncate(start);
+                return TsanResult.InvalidUtf8;
+            }
+            if 3 > rem - clean {
+                out.truncate(start);
+                return TsanResult.Overflow;
+            }
+            if clean > 0 {
+                push_byte_range(out, b, run, at);
+            }
+            out.push_byte(0xef);
+            out.push_byte(0xbf);
+            out.push_byte(0xbd);
+            at = at + 1;
+            run = at;
+        } else if is_control(b, at) {
+            const end: u64 = sequence_end(b, at);
+            if invalid == TsanInvalid.Abort && !range_valid_utf8(b, at, end) {
+                out.truncate(start);
+                return TsanResult.InvalidUtf8;
+            }
+            if clean > 0 {
+                push_byte_range(out, b, run, at);
+            }
+            at = end;
+            run = at;
+        } else if c == 0x0d {
+            if clean > 0 {
+                push_byte_range(out, b, run, at);
+            }
+            at = at + nn;
+            run = at;
+        } else if c == 0x0a {
+            if 1 > rem - clean {
+                out.truncate(start);
+                return TsanResult.Overflow;
+            }
+            if clean > 0 {
+                push_byte_range(out, b, run, at);
+            }
+            out.push_byte(if allow_newlines { 0x0a } else { 0x20 });
+            at = at + nn;
+            run = at;
+        } else if c == 0x09 {
+            if 1 > rem - clean {
+                out.truncate(start);
+                return TsanResult.Overflow;
+            }
+            if clean > 0 {
+                push_byte_range(out, b, run, at);
+            }
+            out.push_byte(0x20);
+            at = at + nn;
+            run = at;
+        } else if is_term_hazard(c) {
+            if clean > 0 {
+                push_byte_range(out, b, run, at);
+            }
+            at = at + nn;
+            run = at;
+        } else {
+            if nn > rem - clean {
+                out.truncate(start);
+                return TsanResult.Overflow;
+            }
+            at = at + nn;
+        }
+    }
+    if run < n {
+        const rem2: u64 = max_bytes - ((out.len() as u64) - (start as u64));
+        if n - run > rem2 {
+            out.truncate(start);
+            return TsanResult.Overflow;
+        }
+        push_byte_range(out, b, run, n);
+    }
+    return TsanResult.Clean;
+}
+
+/// Whether `s[at..end)` is valid UTF-8, decoded scalar by scalar.
+fn range_valid_utf8(s: str, at: u64, end: u64) -> bool {
+    var i: u64 = at;
+    while i < end {
+        if i >= (s.len as u64) {
+            return false;
+        }
+        const dec: (u32,u64,bool) = tsan_decode(s, i);
+        if !dec.2 {
+            return false;
+        }
+        i = i + dec.1;
+    }
+    return true;
+}
+
+/// `push_sanitized` with newlines kept, into a new string. Hot callers should
+/// check `has_term_hazard(s)` first to stay borrowed; otherwise this clones `s`
+/// on the clean path.
+pub fn sanitize(s: str) -> text.String {
+    if !has_term_hazard(s) {
+        return text.String.from_str(s);
+    }
+    var out: text.String = text.String.with_capacity(s.len);
+    push_sanitized(^out, s, true);
+    return out;
+}
+
+/// Appends `s` for untrusted TUI text or an OSC 2 title: complete
+/// CSI/OSC/DCS/SOS/PM/APC and two-byte ESC sequences are stripped, CR is
+/// dropped, tab becomes a space, and when `allow_newlines` is false newline
+/// becomes a space too (true keeps it). Other `is_term_hazard` scalars are
+/// dropped; invalid UTF-8 bytes become U+FFFD.
+pub fn push_sanitized(out: ^text.String, s: str, allow_newlines: bool) -> void {
+    const _r: TsanResult = tsan_push_sanitized_bounded(out, s, allow_newlines, 0xffff_ffff_ffff_ffff, TsanInvalid.ReplaceChar);
+}
+
+/// Appends a well-formed copy of `s` with every invalid UTF-8 byte and every
+/// `is_term_hazard` scalar dropped (Upstream's `osc8_url_clean_into`). Used for
+/// OSC-8 hyperlink URLs, which must not carry terminal controls: unlike
+/// `push_sanitized` this does not strip escape sequences as units, it removes
+/// each hazardous scalar individually.
+pub fn push_clean_url(out: ^text.String, s: str) -> void {
+    const b: str = s;
+    const n: u64 = b.len as u64;
+    var at: u64 = 0;
+    var run: u64 = 0;
+    while at < n {
+        at = tsan_skip_ascii(b, at);
+        if at >= n {
+            break;
+        }
+        const dec: (u32,u64,bool) = tsan_decode(b, at);
+        if !dec.2 || is_term_hazard(dec.0) {
+            if at > run {
+                push_byte_range(out, b, run, at);
+            }
+            run = at + dec.1;
+        }
+        at = at + dec.1;
+    }
+    if run < n {
+        push_byte_range(out, b, run, n);
+    }
+}
+
+/// A copy of `s` with every `is_term_hazard` scalar and invalid UTF-8 byte
+/// removed (Upstream's `osc8_url_clean`); matches `!has_term_hazard` on the result.
+pub fn clean_url(s: str) -> text.String {
+    var out: text.String = text.String.with_capacity(s.len);
+    push_clean_url(^out, s);
+    return out;
+}

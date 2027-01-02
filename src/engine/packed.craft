@@ -1,0 +1,337 @@
+// packed.craft — internal 16-byte packed node style (`TuiStyle`) and the enum
+// bit-packing helpers for the tui engine.
+//
+// Port of the upstream tui/engine/packed (174 lines).
+//
+// Upstream keeps `Decl.style` cache-dense: `TuiStyle` is `size_of == 16`,
+// `align_of == 4`. The Craft port relies on Craft's layout contract for that:
+// a struct lowers to a C `struct` with the same field names and order, sized
+// and aligned by the C rules of the target (no field reordering; see
+// spec/language.md §14.3). With `fg: u32, bg: u32, attr: u16, border: u8,
+// gap: u8, align: u8, flags: u8` the natural C layout is offsets
+// 0/4/8/10/11/12/13 plus 2 bytes tail padding => size 16, alignment 4. The
+// demo (demos/p1_packed.craft) verifies both at runtime with `sizeof` and
+// `alignof`; a compile-time use of either form additionally emits a layout
+// cross-check against the C compiler.
+//
+// Port notes (Upstream -> Craft):
+//   * Upstream's `@derive(std.Eq, std.Show, Copy)` becomes
+//     `derive.derive_eq(TuiStyle)` + `derive.derive_format(TuiStyle)`;
+//     plain value structs are `Copy` in Craft already.
+//   * Upstream's all-zero field defaults are replaced by `TuiStyle.zero()`.
+//   * `id_mix` / `id_step` (the SplitMix64 helpers at the bottom of
+//     the upstream packed) already live in `src/id.craft` (private there, used by
+//     `Id.child` / `Id.index`); they are NOT duplicated here.
+//   * `raw_to_term_style` returns a `style.Style` instead of Upstream's
+//     `terminal.Style`: this port has no `terminal.Style`/`terminal.Attr`,
+//     and `PackedColor` carries the same lanes `terminal.unpack_color`
+//     would produce (see src/theme.craft), so the conversion only
+//     reassembles the lanes.
+//   * Upstream reads the packed nibbles/bytes inline in the engine; this port
+//     adds explicit `unpack_cross`, `unpack_justify`, `unpack_anchor` and
+//     `unpack_insets` helpers so every packed field round-trips back to its
+//     typed enum (`src/style.craft`). These are Craft-side additions.
+//   * `TuiStyle.from_pen` / `from_style` / `to_pen` / `to_style` bridge the
+//     packed word to the public `style.InkPen` / `style.Style` surfaces
+//     (Craft-side additions; Upstream builds `TuiStyle` field-by-field).
+
+use derive = include(std/derive.craft);
+use style = include(../style.craft);
+use color = include(../../tokens/src/cell_bits.craft);
+use keys = include(../../tokens/src/keys.craft);
+use tborder = include(../../terminal/src/border.craft);
+
+// ---- border discriminants ----------------------------------------------------
+
+/// Border glyph discriminant bytes stored in `TuiStyle.border`.
+pub const BORDER_NONE: u8 = 0;
+pub const BORDER_SINGLE: u8 = 1;
+pub const BORDER_ROUNDED: u8 = 2;
+pub const BORDER_DOUBLE: u8 = 3;
+pub const BORDER_THICK: u8 = 4;
+pub const BORDER_LEFT_THICK: u8 = 5;
+pub const BORDER_LEFT_THIN: u8 = 6;
+pub const BORDER_SPLIT_THICK: u8 = 7;
+pub const BORDER_TOP_THIN: u8 = 8;
+
+// ---- overlay anchor discriminants ---------------------------------------------
+
+/// Overlay anchor discriminant bytes (stored beside the node, not in
+/// `TuiStyle` itself; kept here as in Upstream).
+pub const OVERLAY_CENTER: u8 = 0;
+pub const OVERLAY_TOP_CENTER: u8 = 1;
+pub const OVERLAY_TOP_RIGHT: u8 = 2;
+pub const OVERLAY_RIGHT: u8 = 3;
+pub const OVERLAY_ABS: u8 = 4;
+
+// ---- keyboard modifier masks ----------------------------------------------------
+
+/// Full non-lock Kitty modifier mask (ignores CapsLock 64 / NumLock 128).
+pub const KEY_MOD_MASK: u8 = 0x3f;
+
+/// `KEY_MOD_MASK` without Shift and Ctrl (the "extra" mods the engine tracks).
+pub const KEY_EXTRA_MODS: u8 = KEY_MOD_MASK & ~(keys.MOD_SHIFT | keys.MOD_CTRL);
+
+// ---- alignment / justification nibbles ------------------------------------------
+
+/// Cross-axis alignment packed into the low nibble (`0..3`) of `TuiStyle.align`.
+pub const ALIGN_STRETCH: u8 = 0;
+pub const ALIGN_START: u8 = 1;
+pub const ALIGN_CENTER: u8 = 2;
+pub const ALIGN_END: u8 = 3;
+
+/// Main-axis justification packed into the high nibble (`0..4 << 4`) of
+/// `TuiStyle.align`.
+pub const JUSTIFY_START: u8 = 0;
+pub const JUSTIFY_CENTER: u8 = 16;
+pub const JUSTIFY_END: u8 = 32;
+pub const JUSTIFY_BETWEEN: u8 = 48;
+pub const JUSTIFY_AROUND: u8 = 64;
+
+// ---- style behavior flags ---------------------------------------------------------
+
+/// Style behavior flags stored in `TuiStyle.flags`.
+pub const SFLAG_WRAP: u8 = 1;
+pub const SFLAG_CLIP: u8 = 2;
+pub const SFLAG_OVERLAY: u8 = 4;
+pub const SFLAG_BACKDROP: u8 = 8;
+pub const SFLAG_CUT_LEFT: u8 = 16;
+pub const SFLAG_CUT_MIDDLE: u8 = 32;
+pub const SFLAG_TEXT_CENTER: u8 = 64;
+pub const SFLAG_TEXT_RIGHT: u8 = 128;
+
+// ---- TuiStyle ----------------------------------------------------------------------
+
+/// Packed 16-byte style attached to every engine node (`size_of == 16`,
+/// `align_of == 4`). Mirrors Upstream's `TuiStyle` field-for-field: `fg`/`bg`
+/// hold the packed 32-bit color lanes (`color.PackedColor.raw`), `attr` the
+/// 16-bit SGR mask, `border` a `BORDER_*` discriminant, `align` the
+/// cross/justify nibble pair, `flags` the `SFLAG_*` bits.
+pub struct TuiStyle {
+    pub fg: u32,
+    pub bg: u32,
+    pub attr: u16,
+    pub border: u8,
+    pub gap: u8,
+    pub align: u8,
+    pub flags: u8,
+}
+derive.derive_eq(TuiStyle);
+derive.derive_format(TuiStyle);
+
+/// The all-zero style (Upstream's field-default equivalent).
+pub fn TuiStyle.zero() -> TuiStyle {
+    return TuiStyle { fg: 0, bg: 0, attr: 0, border: 0, gap: 0, align: 0, flags: 0 };
+}
+
+/// Cross-axis alignment nibble (`0..3`, see `ALIGN_*`).
+pub fn TuiStyle.cross_align(s: TuiStyle) -> u8 {
+    return s.align & 0x0f;
+}
+
+/// Main-axis justification nibble (`0..4 << 4`, see `JUSTIFY_*`).
+pub fn TuiStyle.justify(s: TuiStyle) -> u8 {
+    return s.align & 0xf0;
+}
+
+/// Truncation side encoded in the `SFLAG_CUT_*` bits.
+pub fn TuiStyle.cut(s: TuiStyle) -> style.Cut {
+    if (s.flags & SFLAG_CUT_LEFT) != 0 {
+        return style.Cut.Left;
+    }
+    if (s.flags & SFLAG_CUT_MIDDLE) != 0 {
+        return style.Cut.Middle;
+    }
+    return style.Cut.Right;
+}
+
+// ---- pen / style bridges (Craft-side additions) -----------------------------------
+
+/// Packs a public `InkPen` (fg lane + attribute mask; pens carry no
+/// background) into the ink fields of a `TuiStyle`.
+pub fn TuiStyle.from_pen(pen: style.InkPen) -> TuiStyle {
+    return TuiStyle {
+        fg: pen.foreground.raw,
+        bg: 0,
+        attr: pen.attributes,
+        border: 0,
+        gap: 0,
+        align: 0,
+        flags: 0,
+    };
+}
+
+/// Packs a public `Style` (resolved attribute mask, both color lanes).
+pub fn TuiStyle.from_style(s: style.Style) -> TuiStyle {
+    return TuiStyle {
+        fg: s.foreground.raw,
+        bg: s.background.raw,
+        attr: style.Style.resolved_attributes(s),
+        border: 0,
+        gap: 0,
+        align: 0,
+        flags: 0,
+    };
+}
+
+/// Unpacks the ink fields back into an `InkPen` (background is always
+/// default; pens do not carry one).
+pub fn TuiStyle.to_pen(s: TuiStyle) -> style.InkPen {
+    return style.InkPen {
+        foreground: color.PackedColor.from_raw(s.fg),
+        attributes: s.attr,
+    };
+}
+
+/// Unpacks the ink fields back into a `Style`.
+pub fn TuiStyle.to_style(s: TuiStyle) -> style.Style {
+    var out: style.Style = style.Style.plain();
+    out.foreground = color.PackedColor.from_raw(s.fg);
+    out.background = color.PackedColor.from_raw(s.bg);
+    out.attributes = s.attr;
+    return out;
+}
+
+// ---- pack / unpack helpers ----------------------------------------------------------
+
+/// `tui.Border` -> `BORDER_*` discriminant byte.
+pub fn pack_border(b: style.Border) -> u8 {
+    return match b {
+        style.Border.None => { BORDER_NONE }
+        style.Border.Single => { BORDER_SINGLE }
+        style.Border.Rounded => { BORDER_ROUNDED }
+        style.Border.Double => { BORDER_DOUBLE }
+        style.Border.Thick => { BORDER_THICK }
+        style.Border.LeftThick => { BORDER_LEFT_THICK }
+        style.Border.LeftThin => { BORDER_LEFT_THIN }
+        style.Border.SplitThick => { BORDER_SPLIT_THICK }
+        style.Border.TopThin => { BORDER_TOP_THIN }
+    };
+}
+
+/// `BORDER_*` discriminant byte -> `tui.Border` (unknown codes read as `None`).
+pub fn unpack_border(code: u8) -> style.Border {
+    return match code {
+        1 => { style.Border.Single }
+        2 => { style.Border.Rounded }
+        3 => { style.Border.Double }
+        4 => { style.Border.Thick }
+        5 => { style.Border.LeftThick }
+        6 => { style.Border.LeftThin }
+        7 => { style.Border.SplitThick }
+        8 => { style.Border.TopThin }
+        _ => { style.Border.None }
+    };
+}
+
+/// Packs the cross-axis alignment (low nibble) and main-axis justification
+/// (high nibble) into the single `TuiStyle.align` byte.
+pub fn pack_align_enum(cross: style.Align, justify: style.Justify) -> u8 {
+    const c: u8 = match cross {
+        style.Align.Stretch => { ALIGN_STRETCH }
+        style.Align.Start => { ALIGN_START }
+        style.Align.Center => { ALIGN_CENTER }
+        style.Align.End => { ALIGN_END }
+    };
+    const j: u8 = match justify {
+        style.Justify.Start => { JUSTIFY_START }
+        style.Justify.Center => { JUSTIFY_CENTER }
+        style.Justify.End => { JUSTIFY_END }
+        style.Justify.SpaceBetween => { JUSTIFY_BETWEEN }
+        style.Justify.SpaceAround => { JUSTIFY_AROUND }
+    };
+    return c | j;
+}
+
+/// Low nibble of a packed `align` byte -> `tui.Align` (unknown codes read as
+/// `Stretch`). Craft-side addition; Upstream reads the nibble inline.
+pub fn unpack_cross(align: u8) -> style.Align {
+    return match align & 0x0f {
+        1 => { style.Align.Start }
+        2 => { style.Align.Center }
+        3 => { style.Align.End }
+        _ => { style.Align.Stretch }
+    };
+}
+
+/// High nibble of a packed `align` byte -> `tui.Justify` (unknown codes read
+/// as `Start`). Craft-side addition; Upstream reads the nibble inline.
+pub fn unpack_justify(align: u8) -> style.Justify {
+    return match align & 0xf0 {
+        16 => { style.Justify.Center }
+        32 => { style.Justify.End }
+        48 => { style.Justify.SpaceBetween }
+        64 => { style.Justify.SpaceAround }
+        _ => { style.Justify.Start }
+    };
+}
+
+/// `tui.Anchor` -> overlay anchor discriminant byte (`OVERLAY_*`).
+pub fn pack_anchor(a: style.Anchor) -> u8 {
+    return match a {
+        style.Anchor.Center => { OVERLAY_CENTER }
+        style.Anchor.TopCenter => { OVERLAY_TOP_CENTER }
+        style.Anchor.TopRight => { OVERLAY_TOP_RIGHT }
+        style.Anchor.Right => { OVERLAY_RIGHT }
+        style.Anchor.Absolute => { OVERLAY_ABS }
+    };
+}
+
+/// Overlay anchor discriminant byte -> `tui.Anchor` (unknown codes read as
+/// `Center`). Craft-side addition; Upstream reads the byte inline.
+pub fn unpack_anchor(code: u8) -> style.Anchor {
+    return match code {
+        1 => { style.Anchor.TopCenter }
+        2 => { style.Anchor.TopRight }
+        3 => { style.Anchor.Right }
+        4 => { style.Anchor.Absolute }
+        _ => { style.Anchor.Center }
+    };
+}
+
+/// Packs `(top, right, bottom, left)` cell insets directly into one `u32`
+/// (full `0..=255` range per side).
+pub fn pack_insets(ins: style.Insets) -> u32 {
+    return ((ins.top as u32) << 24) | ((ins.right as u32) << 16) | ((ins.bottom as u32) << 8) | (ins.left as u32);
+}
+
+/// Unpacks a `pack_insets` word back into `Insets`. Craft-side addition;
+/// Upstream reads the byte lanes inline.
+pub fn unpack_insets(word: u32) -> style.Insets {
+    return style.Insets {
+        top: ((word >> 24) & 0xff) as u8,
+        right: ((word >> 16) & 0xff) as u8,
+        bottom: ((word >> 8) & 0xff) as u8,
+        left: (word & 0xff) as u8,
+    };
+}
+
+// ---- border code helpers ---------------------------------------------------------------
+
+/// `BORDER_*` discriminant -> `terminal.Border` glyph family.
+pub fn border_kind(code: u8) -> tborder.Border {
+    return style.Border.to_term(unpack_border(code));
+}
+
+/// Whether the discriminant draws only a subset of sides.
+pub fn border_is_partial(code: u8) -> bool {
+    return style.Border.is_partial(unpack_border(code));
+}
+
+/// `(top, right, bottom, left)` cell thicknesses occupied by the discriminant.
+pub fn border_insets(code: u8) -> (u8, u8, u8, u8) {
+    const ins: style.Insets = style.Border.insets(unpack_border(code));
+    return (ins.top, ins.right, ins.bottom, ins.left);
+}
+
+/// Raw packed lanes + attribute mask assembled into a `style.Style`.
+/// (Upstream builds a `terminal.Style` with `terminal.unpack_color`; here the
+/// lanes are already in `PackedColor` form, so this only reassembles — see
+/// the file header.)
+pub fn raw_to_term_style(fg: u32, bg: u32, attr: u16) -> style.Style {
+    var s: style.Style = style.Style.plain();
+    s.foreground = color.PackedColor.from_raw(fg);
+    s.background = color.PackedColor.from_raw(bg);
+    s.attributes = attr;
+    return s;
+}

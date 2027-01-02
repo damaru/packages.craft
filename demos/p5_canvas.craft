@@ -1,0 +1,297 @@
+// p5_canvas.craft — P5.6 demo: the canvas layer (src/engine/canvas.craft,
+// port of the upstream tui/canvas).
+//
+// Two declared frames go through the real measure+place driver:
+//   * frame A — a 20x10 viewport holding a 12x6 "panel" and a 12x2 "strip",
+//     each registered as a declared canvas slot with its own `Id` and tag;
+//   * frame B — a 10x6 viewport holding a 8x3 Scroll with two 4x1 rows, given a
+//     recorded scroll offset of 1 row so the first row is scrolled out.
+//
+// Exercises:
+//   * `node_visible_rect`, `canvas_area`, `canvas_area_by_tag`,
+//     `canvas_origin` — plain, tag-selected, id-filtered and scrolled cases;
+//   * `paint_canvas` bracketing one canvas with its visible inner rect as a
+//     clip, drawing a fill + top rule + left rule + text and asserting every
+//     cell (inside and outside the clip) against hand-computed expectations;
+//   * `paint_each_canvas` walking both canvases, each call additionally
+//     narrowing the clip to a 4x2 band (a clipping-state change inside the
+//     bracket) and asserting both the band marker and the rest;
+//   * a scrolled-out canvas being skipped entirely.
+//
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use canvas = include(../src/engine/canvas.craft);
+use place = include(../src/engine/place.craft);
+use slab = include(../src/engine/slab.craft);
+use packed = include(../src/engine/packed.craft);
+use sty = include(../src/style.craft);
+use nid = include(../src/id.craft);
+use area = include(../tokens/src/area.craft);
+use cm = include(../terminal/src/cell.craft);
+use draw = include(../terminal/src/draw.craft);
+use grid = include(../terminal/src/grid.craft);
+use strb = include(std/str.craft);
+
+// ---- assertions ------------------------------------------------------------------------
+
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+// `None` becomes an impossible sentinel rect so the comparisons stay total.
+fn area_of(o: Option(area.Area)) -> area.Area {
+    match o {
+        Some(a) => {
+            return a;
+        }
+        None => {
+            return area.Area.new(0xFFFE, 0xFFFD, 0, 0);
+        }
+    }
+}
+
+fn area_is(a: area.Area, x: u32, y: u32, w: u32, h: u32) -> bool {
+    return a.x as u32 == x && a.y as u32 == y && a.w as u32 == w && a.h as u32 == h;
+}
+
+fn origin_of(o: Option((i64, i64))) -> (i64, i64) {
+    match o {
+        Some(p) => {
+            return p;
+        }
+        None => {
+            return (-9999, -9999);
+        }
+    }
+}
+
+// ---- Decl helpers ------------------------------------------------------------------------
+
+fn push_node(d: ^slab.Decl, kind: slab.NodeKind, w: sty.Sizing, h: sty.Sizing) -> u32 {
+    d.id.push(nid.Id.none());
+    d.kind.push(kind);
+    d.parent.push(slab.NO_NODE);
+    d.first_child.push(slab.NO_NODE);
+    d.last_child.push(slab.NO_NODE);
+    d.next_sibling.push(slab.NO_NODE);
+    d.style.push(packed.TuiStyle.zero());
+    d.w.push(w);
+    d.h.push(h);
+    d.min_w.push(0);
+    d.max_w.push(65535);
+    d.min_h.push(0);
+    d.max_h.push(65535);
+    d.text_off.push(0);
+    d.text_len.push(0);
+    d.span_off.push(0);
+    d.span_len.push(0);
+    d.aux_color.push(0);
+    d.slot.push(0);
+    d.msg_idx.push(slab.NO_MSG);
+    d.hover_msg_idx.push(slab.NO_MSG);
+    d.pad_sides.push(0);
+    d.focus_flags.push(0);
+    return d.kind.len() as u32 - 1;
+}
+
+fn add_child(d: ^slab.Decl, root: u32, kind: slab.NodeKind, w: sty.Sizing, h: sty.Sizing) -> u32 {
+    const idx: u32 = push_node(d, kind, w, h);
+    d.parent.set(idx as usize, root);
+    if d.first_child.get(root as usize) == slab.NO_NODE {
+        d.first_child.set(root as usize, idx);
+    } else {
+        d.next_sibling.set(d.last_child.get(root as usize) as usize, idx);
+    }
+    d.last_child.set(root as usize, idx);
+    return idx;
+}
+
+// ---- canvas visitors ---------------------------------------------------------------------
+
+// The ink style every visitor paints with: bright-white fg on an ansi-4 bg.
+fn ink() -> cm.Style {
+    return cm.style_full(cm.Color.Ansi(15), cm.Color.Ansi(4), cm.ATTR_NONE);
+}
+
+// Fills `r` with '#', puts a 1-cell rule along its top and left edge, and
+// writes `s` two cells in. Everything goes through the clip-bracketed grid.
+fn ink_block(g: ^grid.Grid, r: area.Area, s: str) -> void {
+    const x: u32 = r.x as u32;
+    const y: u32 = r.y as u32;
+    draw.fill_rect(g, r, 0x23, ink());
+    draw.fill_rect(g, area.Area.new(r.x, r.y, r.w, 1), 0x2D, ink());
+    draw.fill_rect(g, area.Area.new(r.x, r.y, 1, r.h), 0x7C, ink());
+    draw.put_str(g, x + 2, y + 2, s, ink());
+}
+
+// Visitor for `paint_canvas`: inks the one canvas it is bracketed onto. The
+// protocol hands the visitor a shared borrow, so both visitors are pure —
+// everything they do is observable in the grid cells the demo asserts.
+struct InkOnce {
+    pub label: u32,
+}
+
+fn InkOnce.paint_clipped(self: ref(InkOnce), r: area.Area, g: ^grid.Grid) {
+    ink_block(g, r, "canvas");
+}
+
+// Visitor for `paint_each_canvas`: inks the whole canvas with a tag-derived
+// glyph, then narrows the clip to a 4x2 band and marks it — a clipping-state
+// change inside one bracketed call.
+struct InkEach {
+    pub label: u32,
+}
+
+fn InkEach.walk_canvas(self: ref(InkEach), slot: slab.CanvasSlot, r: area.Area, g: ^grid.Grid) {
+    draw.fill_rect(g, r, 48 + slot.tag, ink());
+    const band: area.Area = area.Area.new(r.x, r.y, 4, 2);
+    g.push_clip(band);
+    draw.fill_rect(g, band, 43, ink());
+    g.pop_clip();
+}
+
+implement canvas.CanvasPainter(InkOnce) {
+    const paint_clipped = InkOnce.paint_clipped;
+}
+
+implement canvas.CanvasWalker(InkEach) {
+    const walk_canvas = InkEach.walk_canvas;
+}
+
+// ---- grid probes -------------------------------------------------------------------------
+
+fn ch_at(g: ^grid.Grid, x: u32, row: u32) -> u32 {
+    return g.get(x, row).ch;
+}
+
+fn bg_at(g: ^grid.Grid, x: u32, row: u32) -> u32 {
+    return g.get(x, row).bg;
+}
+
+fn dump_grid(g: ^grid.Grid) -> void {
+    var row: u32 = 0;
+    while row < g.h {
+        var line: strb.String = strb.String.new();
+        var col: u32 = 0;
+        while col < g.w {
+            const cp: u32 = g.get(col, row).ch;
+            if cp == 0 {
+                line.push_byte(32);
+            } else {
+                line.push_byte(cp as u8);
+            }
+            col = col + 1;
+        }
+        io.println(line.as_str());
+        row = row + 1;
+    }
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+
+    // ---- frame A: viewport + panel + strip -----------------------------------------------
+    var d: slab.Decl = slab.Decl.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Col, sty.Sizing.Fill, sty.Sizing.Fill);
+    const panel: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.Fixed(12), sty.Sizing.Fixed(6));
+    const strip: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.Fixed(12), sty.Sizing.Fixed(2));
+    var l: slab.Laid = slab.Laid.new(8);
+    place.layout(&d, 20, 10, ^l);
+    // Hand-computed: the root fills the 20x10 viewport; the two fixed children
+    // stack from the origin, so the panel is 12x6 at (0,0) and the strip is
+    // 12x2 at (0,6). Neither has a border, so inner == rect.
+    fails = fails + check(area_is(l.rect.get(panel as usize), 0, 0, 12, 6), "frame A: panel 12x6 at (0,0)");
+    fails = fails + check(area_is(l.rect.get(strip as usize), 0, 6, 12, 2), "frame A: strip 12x2 at (0,6)");
+
+    const id_panel: nid.Id = nid.Id.child(nid.Id.root(), "panel");
+    const id_strip: nid.Id = nid.Id.child(nid.Id.root(), "strip");
+    d.canvases.push(slab.CanvasSlot { id: id_panel, node: panel, tag: 7 });
+    d.canvases.push(slab.CanvasSlot { id: id_strip, node: strip, tag: 9 });
+
+    // ---- visible-rect queries -------------------------------------------------------------
+    fails = fails + check(area_of(canvas.canvas_area(&d, &l, id_panel)).w == 12, "canvas_area: panel inner is 12 wide");
+    fails = fails + check(area_of(canvas.canvas_area(&d, &l, id_panel)).h == 6, "canvas_area: panel inner is 6 tall");
+    fails = fails + check(area_of(canvas.canvas_area(&d, &l, id_strip)).y == 6, "canvas_area: strip inner starts at y=6");
+    fails = fails + check(area_of(canvas.canvas_area(&d, &l, nid.Id.none())).w == 0, "canvas_area: unknown id is None");
+    fails = fails + check(area_of(canvas.canvas_area_by_tag(&d, &l, 9)).x == 0, "canvas_area_by_tag: strip found by tag");
+    fails = fails + check(area_of(canvas.canvas_area_by_tag(&d, &l, 999)).w == 0, "canvas_area_by_tag: unknown tag is None");
+    fails = fails + check(canvas.node_visible_rect(&d, &l, panel as u64).h == 6, "node_visible_rect: panel h 6");
+    const o_strip: (i64, i64) = origin_of(canvas.canvas_origin(&d, &l, id_strip));
+    fails = fails + check(o_strip.0 == 0 && o_strip.1 == 6, "canvas_origin: strip origin (0,6)");
+
+    // Filtering: with a slot selected, only that canvas is in the active pass.
+    d.active_canvas_slot = 0;
+    const o_filt: (i64, i64) = origin_of(canvas.canvas_origin(&d, &l, id_strip));
+    fails = fails + check(o_filt.0 == -9999 && o_filt.1 == -9999, "canvas_origin: filtered-out canvas is None");
+    d.active_canvas_slot = slab.NO_NODE;
+
+    // ---- clipped paint: one canvas -----------------------------------------------------------
+    var g1: grid.Grid = grid.Grid.new(20, 10);
+    var once: InkOnce = InkOnce { label: 1 };
+    canvas.paint_canvas(InkOnce, &d, &l, id_panel, ^g1, &once);
+    fails = fails + check(ch_at(^g1, 1, 0) == 45 && ch_at(^g1, 10, 0) == 45, "paint: top rule overwrote the fill");
+    fails = fails + check(ch_at(^g1, 0, 3) == 124 && ch_at(^g1, 0, 5) == 124, "paint: left rule");
+    fails = fails + check(ch_at(^g1, 2, 2) == 99 && ch_at(^g1, 3, 2) == 97 && ch_at(^g1, 7, 2) == 115, "paint: text at inner (2,2)");
+    fails = fails + check(ch_at(^g1, 11, 5) == 35, "paint: fill reached the inner corner");
+    fails = fails + check(bg_at(^g1, 6, 4) == ((1 << 24) | 4), "paint: bg lane is ansi 4");
+    fails = fails + check(ch_at(^g1, 12, 0) == 32, "clip: column 12 (outside the canvas) untouched");
+    fails = fails + check(ch_at(^g1, 0, 6) == 32, "clip: the strip row below is untouched");
+    fails = fails + check(ch_at(^g1, 19, 9) == 32, "clip: far corner untouched");
+    fails = fails + check(g1.clip_rect().w == 20 && g1.clip_rect().h == 10, "clip: stack restored after paint_canvas");
+
+    // ---- clipped paint: every active canvas --------------------------------------------------
+    var g2: grid.Grid = grid.Grid.new(20, 10);
+    var each: InkEach = InkEach { label: 2 };
+    canvas.paint_each_canvas(InkEach, &d, &l, ^g2, &each);
+    fails = fails + check(ch_at(^g2, 0, 0) == 43 && ch_at(^g2, 3, 1) == 43, "each: panel 4x2 band marker");
+    fails = fails + check(ch_at(^g2, 4, 0) == 55, "each: panel body carries its tag glyph");
+    fails = fails + check(ch_at(^g2, 0, 6) == 43, "each: strip band marker");
+    fails = fails + check(ch_at(^g2, 11, 7) == 57, "each: strip body carries its tag glyph");
+    fails = fails + check(ch_at(^g2, 11, 5) == 55 && ch_at(^g2, 11, 7) == 57, "each: the two canvases stayed separate");
+    fails = fails + check(g2.clip_rect().w == 20 && g2.clip_rect().h == 10, "each: clip stack restored");
+
+    // ---- a scrolled-out canvas -------------------------------------------------------------------
+    var d2: slab.Decl = slab.Decl.new(8);
+    const r2: u32 = push_node(^d2, slab.NodeKind.Col, sty.Sizing.Fill, sty.Sizing.Fill);
+    const sc2: u32 = add_child(^d2, r2, slab.NodeKind.Scroll, sty.Sizing.Fixed(8), sty.Sizing.Fixed(3));
+    const c_a: u32 = add_child(^d2, sc2, slab.NodeKind.Box, sty.Sizing.Fixed(4), sty.Sizing.Fixed(1));
+    const c_b: u32 = add_child(^d2, sc2, slab.NodeKind.Box, sty.Sizing.Fixed(4), sty.Sizing.Fixed(1));
+    var l2: slab.Laid = slab.Laid.new(6);
+    place.layout(&d2, 10, 6, ^l2);
+    d2.canvases.push(slab.CanvasSlot { id: id_panel, node: c_a, tag: 3 });
+    d2.canvases.push(slab.CanvasSlot { id: id_strip, node: c_b, tag: 4 });
+    fails = fails + check(area_of(canvas.canvas_area(&d2, &l2, id_panel)).w == 4, "scroll tree: row A is 4 wide unscrolled");
+    fails = fails + check(area_of(canvas.canvas_area(&d2, &l2, id_panel)).y == 0, "scroll tree: row A at y=0 unscrolled");
+    // With a 1-row offset the first row scrolls out of the clip entirely.
+    d2.scrolls.push(slab.ScrollSlot {
+        id: nid.Id.none(),
+        node: sc2,
+        offset_y: 1,
+        offset_x: 0,
+        scrollbar: false,
+    });
+    d2.slot.set(sc2 as usize, 0);
+    fails = fails + check(area_of(canvas.canvas_area(&d2, &l2, id_panel)).w == 0, "scroll tree: scrolled-out row A is None");
+    const o_a: (i64, i64) = origin_of(canvas.canvas_origin(&d2, &l2, id_panel));
+    fails = fails + check(o_a.0 == 0 && o_a.1 == -1, "canvas_origin: scrolled-out row origin (0,-1)");
+    fails = fails + check(area_of(canvas.canvas_area(&d2, &l2, id_strip)).y == 0, "canvas_area: row B scrolled up to y=0");
+    fails = fails + check(canvas.node_visible_rect(&d2, &l2, c_a as u64).w == 0, "node_visible_rect: scrolled-out row has no visible rect");
+    // A canvas scrolled out of view paints nothing even though it is declared.
+    var g3: grid.Grid = grid.Grid.new(10, 6);
+    var lost: InkOnce = InkOnce { label: 3 };
+    canvas.paint_canvas(InkOnce, &d2, &l2, id_panel, ^g3, &lost);
+    fails = fails + check(ch_at(^g3, 0, 0) == 32, "paint_canvas: nothing painted for the skipped canvas");
+
+    dump_grid(^g1);
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

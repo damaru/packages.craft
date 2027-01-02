@@ -1,0 +1,292 @@
+// p3_text.craft — P3.2 demo: text wrapping / truncation utilities (text.craft).
+//
+// Exercises every public function of packages/tokens/src/text.craft:
+// is_hidden_or_control, wrap_break, wrap_break_with, next_wrapped_line,
+// next_wrapped_line_with, fit, fit_with (plus the LineBreak / TextLine
+// records). Mirrors the wrap/fit cases of
+// the upstream ui/tokens/text_tests that fall inside the
+// representative Unicode tables (Prepend/SpacingMark/Hangul-jamo classes are
+// outside them — see measure.craft's header). Prints PASS and exits 0, or
+// prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use text = include(std/str.craft);
+use utf8 = include(std/utf8.craft);
+use t = include(../tokens/src/text.craft);
+use meas = include(../tokens/src/measure.craft);
+
+// Append the UTF-8 encoding of code point `c` to `out`.
+fn push_cp(out: ^text.String, c: char) -> void {
+    const enc: ([4]u8, usize) = utf8.encode(c);
+    var i: usize = 0;
+    while i < enc.1 {
+        out.push_byte(enc.0[i]);
+        i = i + 1;
+    }
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+
+    // ---- build representative test strings --------------------------------
+    // "e" + combining acute + "tude" (one cluster for e+mark).
+    var s_etude: text.String = text.String.new();
+    s_etude.push_str("e");
+    push_cp(^s_etude, '\u{0301}');
+    s_etude.push_str("tude");
+    // A lone combining mark (zero cells).
+    var s_mark: text.String = text.String.new();
+    push_cp(^s_mark, '\u{0301}');
+    // ZWJ family: man + ZWJ + woman + ZWJ + girl (2 cells under Unicode).
+    var s_fam: text.String = text.String.new();
+    push_cp(^s_fam, '\u{1F468}');
+    push_cp(^s_fam, '\u{200D}');
+    push_cp(^s_fam, '\u{1F469}');
+    push_cp(^s_fam, '\u{200D}');
+    push_cp(^s_fam, '\u{1F467}');
+    const fam: str = s_fam.as_str();
+    // "a" + space carrying a combining mark + "b".
+    var s_awb: text.String = text.String.new();
+    s_awb.push_str("a");
+    s_awb.push_str(" ");
+    push_cp(^s_awb, '\u{0301}');
+    s_awb.push_str("b");
+    const awb: str = s_awb.as_str();
+    const awb_len: u64 = awb.len as u64;
+    // 3 spaces + combining mark + "x" (mark lands right at a cutoff).
+    var s_markx: text.String = text.String.new();
+    s_markx.push_str("   ");
+    push_cp(^s_markx, '\u{0301}');
+    s_markx.push_str("x");
+    const markx: str = s_markx.as_str();
+    // 40 standalone spaces (leading-space cap path).
+    var s_spaces: text.String = text.String.new();
+    var si: u64 = 0;
+    while si < 40 {
+        s_spaces.push_str(" ");
+        si = si + 1;
+    }
+    const spaces: str = s_spaces.as_str();
+    const spaces_len: u64 = s_spaces.len as u64;
+    // "hi " + ZWJ family (wrap_break_with honours WidthMethod).
+    var s_both: text.String = text.String.new();
+    s_both.push_str("hi ");
+    s_both.push_str(fam);
+    const both: str = s_both.as_str();
+    const both_len: u64 = both.len as u64;
+
+    // ---- is_hidden_or_control ---------------------------------------------
+    const hid: [23]u32 = [
+        0x00, 0x1F, 0x7F, 0x80, 0x9F, 0x00AD, 0x061C, 0x180E, 0x200B, 0x200C,
+        0x200D, 0x2028, 0x2029, 0x202A, 0x202E, 0x2060, 0x2066, 0x2069, 0x206A,
+        0xFEFF, 0xFFF9, 0xE0000, 0xE007F,
+    ];
+    var hi: usize = 0;
+    while hi < 23 {
+        if !t.is_hidden_or_control(hid[hi]) {
+            io.println("FAIL: hidden cp", hid[hi]);
+            fails = fails + 1;
+        }
+        hi = hi + 1;
+    }
+    const nonhid: [6]u32 = [0x20, 0x41, 0x4E16, 0x1F600, 0x2065, 0xE0080];
+    var ni: usize = 0;
+    while ni < 6 {
+        if t.is_hidden_or_control(nonhid[ni]) {
+            io.println("FAIL: not hidden cp", nonhid[ni]);
+            fails = fails + 1;
+        }
+        ni = ni + 1;
+    }
+
+    // ---- fit / fit_with ----------------------------------------------------
+    {
+        const got: text.String = t.fit("toolong", 0, meas.Cut.Right);
+        if !text.equal(got.as_str(), "") { io.println("FAIL: fit w=0 Right"); fails = fails + 1; }
+    }
+    {
+        const got: text.String = t.fit("toolong", 0, meas.Cut.Left);
+        if !text.equal(got.as_str(), "") { io.println("FAIL: fit w=0 Left"); fails = fails + 1; }
+    }
+    {
+        const got: text.String = t.fit("toolong", 0, meas.Cut.Middle);
+        if !text.equal(got.as_str(), "") { io.println("FAIL: fit w=0 Middle"); fails = fails + 1; }
+    }
+    {
+        const got: text.String = t.fit("", 0, meas.Cut.Right);
+        if !text.equal(got.as_str(), "") { io.println("FAIL: fit empty"); fails = fails + 1; }
+    }
+    {
+        const got: text.String = t.fit("short", 5, meas.Cut.Middle);
+        if !text.equal(got.as_str(), "short") { io.println("FAIL: fit whole"); fails = fails + 1; }
+    }
+    {
+        const got: text.String = t.fit("toolong", 1, meas.Cut.Middle);
+        if !text.equal(got.as_str(), "…") { io.println("FAIL: fit Middle w=1"); fails = fails + 1; }
+    }
+    {
+        const got: text.String = t.fit("one two three", 9, meas.Cut.Right);
+        if !text.equal(got.as_str(), "one two…") { io.println("FAIL: fit Right 9"); fails = fails + 1; }
+    }
+    {
+        const got: text.String = t.fit("one two three", 8, meas.Cut.Left);
+        if !text.equal(got.as_str(), "…o three") { io.println("FAIL: fit Left 8"); fails = fails + 1; }
+    }
+    {
+        const got: text.String = t.fit("one two three", 7, meas.Cut.Left);
+        if !text.equal(got.as_str(), "…three") { io.println("FAIL: fit Left 7"); fails = fails + 1; }
+    }
+    {
+        const got: text.String = t.fit("one two three", 7, meas.Cut.Middle);
+        if !text.equal(got.as_str(), "one…ree") { io.println("FAIL: fit Middle 7"); fails = fails + 1; }
+    }
+    // Wide / combined clusters kept whole or dropped whole.
+    {
+        const got: text.String = t.fit("ab東京", 5, meas.Cut.Right);
+        if !text.equal(got.as_str(), "ab東…") { io.println("FAIL: fit wide Right 5"); fails = fails + 1; }
+    }
+    {
+        const got: text.String = t.fit("ab東京", 4, meas.Cut.Right);
+        if !text.equal(got.as_str(), "ab…") { io.println("FAIL: fit wide Right 4"); fails = fails + 1; }
+    }
+    {
+        const got: text.String = t.fit("ab東京", 4, meas.Cut.Left);
+        if !text.equal(got.as_str(), "…京") { io.println("FAIL: fit wide Left 4"); fails = fails + 1; }
+    }
+    // e + combining acute is one cluster: cut to 3 keeps "e"+mark+"t"+"…".
+    {
+        const got: text.String = t.fit(s_etude.as_str(), 3, meas.Cut.Right);
+        var want: text.String = text.String.new();
+        want.push_str("e");
+        push_cp(^want, '\u{0301}');
+        want.push_str("t…");
+        if !text.equal(got.as_str(), want.as_str()) {
+            io.println("FAIL: fit combining Right 3");
+            fails = fails + 1;
+        }
+    }
+    // Width zero returns empty even for a zero-cell combining mark.
+    {
+        const got: text.String = t.fit(s_mark.as_str(), 0, meas.Cut.Right);
+        if !text.equal(got.as_str(), "") { io.println("FAIL: fit mark w=0"); fails = fails + 1; }
+    }
+    // fit_with honours WidthMethod on a ZWJ family (2 cells Unicode, 6 Wcwidth).
+    {
+        const got: text.String = t.fit_with(fam, 2, meas.Cut.Right, meas.WidthMethod.Unicode);
+        if !text.equal(got.as_str(), fam) { io.println("FAIL: fit_with family Unicode 2"); fails = fails + 1; }
+    }
+    {
+        const got: text.String = t.fit_with(fam, 6, meas.Cut.Right, meas.WidthMethod.Unicode);
+        if !text.equal(got.as_str(), fam) { io.println("FAIL: fit_with family Unicode 6"); fails = fails + 1; }
+    }
+    {
+        const got: text.String = t.fit_with(fam, 2, meas.Cut.Right, meas.WidthMethod.Wcwidth);
+        if !text.equal(got.as_str(), "…") { io.println("FAIL: fit_with Wcwidth 2"); fails = fails + 1; }
+    }
+    {
+        const got: text.String = t.fit_with(fam, 6, meas.Cut.Right, meas.WidthMethod.Wcwidth);
+        if !text.equal(got.as_str(), fam) { io.println("FAIL: fit_with Wcwidth 6"); fails = fails + 1; }
+    }
+
+    // ---- wrap_break ---------------------------------------------------------
+    {
+        const wb1: t.LineBreak = t.wrap_break(awb, 0, awb_len, 1);
+        if wb1.end != 1 || wb1.next != 1 || wb1.cols != 1 { io.println("FAIL: awb 1"); fails = fails + 1; }
+        const wb2: t.LineBreak = t.wrap_break(awb, wb1.next, awb_len, 1);
+        if wb2.end != 4 || wb2.next != 4 || wb2.cols != 1 { io.println("FAIL: wb awb 2"); fails = fails + 1; }
+        const wb3: t.LineBreak = t.wrap_break(awb, wb2.next, awb_len, 1);
+        if wb3.end != 5 || wb3.next != 5 || wb3.cols != 1 { io.println("FAIL: awb line3"); fails = fails + 1; }
+        // max_cols == 0 advances by a whole cluster (space + mark), never inside it.
+        const wb0: t.LineBreak = t.wrap_break(awb, 1, awb_len, 0);
+        if wb0.end != 1 || wb0.next != 4 || wb0.cols != 0 { io.println("FAIL: awb cols=0"); fails = fails + 1; }
+    }
+    // Bounds clamp: limit past the end, and a reversed range.
+    {
+        const g: t.LineBreak = t.wrap_break("abc", 0, 99, 10);
+        if g.end != 3 || g.next != 3 || g.cols != 3 { io.println("FAIL: clamp"); fails = fails + 1; }
+    }
+    {
+        const got: t.LineBreak = t.wrap_break("abc", 5, 2, 10);
+        if got.end != 2 || got.next != 2 || got.cols != 0 { io.println("FAIL: reversed"); fails = fails + 1; }
+    }
+    {
+        var at_sp: u64 = 0;
+        var sp_count: u64 = 0;
+        var sp_ok: bool = true;
+        while at_sp < spaces.len as u64 {
+            const b: t.LineBreak = t.wrap_break(spaces, at_sp, spaces.len as u64, 1);
+            if b.cols != 1 || b.end != at_sp + 1 || b.next != at_sp + 1 {
+                sp_ok = false;
+            }
+            at_sp = b.next;
+            sp_count = sp_count + 1;
+        }
+        if !sp_ok || sp_count != 40 { io.println("FAIL: leading-space cap"); fails = fails + 1; }
+    }
+    {
+        const mx1: t.LineBreak = t.wrap_break(markx, 0, markx.len as u64, 2);
+        if mx1.end != 2 || mx1.next != 2 || mx1.cols != 2 { io.println("FAIL: markx 1"); fails = fails + 1; }
+        const mx2: t.LineBreak = t.wrap_break(markx, mx1.next, markx.len as u64, 2);
+        if mx2.end != 6 || mx2.next != 6 || mx2.cols != 2 { io.println("FAIL: markx 2"); fails = fails + 1; }
+    }
+
+    // ---- wrap_break_with honours WidthMethod -------------------------------
+    {
+        const wb_u: t.LineBreak = t.wrap_break_with(both, 0, both.len as u64, 6, meas.WidthMethod.Unicode);
+        if wb_u.end != both.len as u64 || wb_u.cols != 5 { io.println("FAIL: with Unicode family"); fails = fails + 1; }
+    }
+    {
+        const wb_wc: t.LineBreak = t.wrap_break_with(both, 0, both.len as u64, 6, meas.WidthMethod.Wcwidth);
+        if wb_wc.end != 2 || wb_wc.next != 3 || wb_wc.cols != 2 { io.println("FAIL: with Wcwidth"); fails = fails + 1; }
+    }
+
+    // ---- next_wrapped_line / next_wrapped_line_with ------------------------
+    {
+        var at: u64 = 0;
+        const l: t.TextLine = t.next_wrapped_line("x\r", 12, ^at);
+        if l.start != 0 || l.end != 2 || at != 3 { io.println("FAIL: bare CR"); fails = fails + 1; }
+    }
+    {
+        var at: u64 = 0;
+        const l1: t.TextLine = t.next_wrapped_line("x\r\ny", 12, ^at);
+        if l1.start != 0 || l1.end != 1 || at != 3 { io.println("FAIL: CRLF l1"); fails = fails + 1; }
+        const l2: t.TextLine = t.next_wrapped_line("x\r\ny", 12, ^at);
+        if l2.start != 3 || l2.end != 4 || at != 5 { io.println("FAIL: CRLF l2"); fails = fails + 1; }
+    }
+    {
+        // A multi-line CRLF paragraph wraps word by word at max_cols=6.
+        var at: u64 = 0;
+        const a1: t.TextLine = t.next_wrapped_line("abcd efgh\r\nij\r\n", 6, ^at);
+        if a1.start != 0 || a1.end != 4 || a1.cols != 4 || at != 5 { io.println("FAIL: para a1"); fails = fails + 1; }
+        const a2: t.TextLine = t.next_wrapped_line("abcd efgh\r\nij\r\n", 6, ^at);
+        if a2.start != 5 || a2.end != 9 || a2.cols != 4 || at != 11 { io.println("FAIL: para a2"); fails = fails + 1; }
+        const a3: t.TextLine = t.next_wrapped_line("abcd efgh\r\nij\r\n", 6, ^at);
+        if a3.start != 11 || a3.end != 13 || a3.cols != 2 || at != 15 { io.println("FAIL: para a3"); fails = fails + 1; }
+        const a4: t.TextLine = t.next_wrapped_line("abcd efgh\r\nij\r\n", 6, ^at);
+        if a4.start != 15 || a4.end != 15 || a4.cols != 0 || at != 16 { io.println("FAIL: para a4"); fails = fails + 1; }
+    }
+    // max_cols == 0 returns each unwrapped paragraph, stripping CR only before LF.
+    {
+        var at: u64 = 0;
+        const f1: t.TextLine = t.next_wrapped_line("ab\r\ncd\r", 0, ^at);
+        if f1.start != 0 || f1.end != 2 || f1.cols != 2 || at != 4 { io.println("FAIL: cols0 f1"); fails = fails + 1; }
+        const f2: t.TextLine = t.next_wrapped_line("ab\r\ncd\r", 0, ^at);
+        if f1.start != 0 || f1.end != 2 || f2.start != 4 || f2.end != 7 || f2.cols != 2 || at != 8 {
+            io.println("FAIL: cols0 f2");
+            fails = fails + 1;
+        }
+    }
+    // next_wrapped_line_with honours an explicit WidthMethod.
+    {
+        var at: u64 = 0;
+        const lw: t.TextLine = t.next_wrapped_line_with("hi there", 20, ^at, meas.WidthMethod.Unicode);
+        if lw.start != 0 || lw.end != 8 || lw.cols != 8 || at != 9 { io.println("FAIL: with method"); fails = fails + 1; }
+    }
+
+    if fails != 0 {
+        io.println("FAIL count:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

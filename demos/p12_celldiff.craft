@@ -1,0 +1,278 @@
+// p12_celldiff.craft — P12.7 demo: golden-byte tests for the per-cell diff
+// encoder upgrade (tea parity item 6).
+//
+// The P12.3 encoder selected work by damage regions (the per-row damage
+// bitset); the P12.7 upgrade selects by content: `diff` compares `front`
+// against `next` cell by cell (`row_differs` per row, `lane_differs` per
+// cell), splits runs, and minimizes cursor moves — so what gets drawn depends
+// only on content, never on how the content was produced. This demo proves
+// the granularity with scripted screen mutations and hand-written expected
+// byte sequences:
+//   C1  single-cell edit: one CUB + one glyph, nothing else touched
+//   C2  sparse changes across rows: only the changed cells are drawn
+//   C3  full clears: clear + identical repaint emits nothing; clear alone
+//       erases per row with EL
+//   C4  raw lane mutation that bypasses the damage bitset is still encoded
+//       (a damage-region encoder would have missed it)
+//   C5  run splitting survives: a changed run is priced print vs REP
+// plus the byte-accounting invariant (stats_accounted == bytes).
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use text = include(std/str.craft);
+use grid = include(../terminal/src/grid.craft);
+use cm = include(../terminal/src/cell.craft);
+use enc = include(../terminal/src/encode.craft);
+
+fn bytes_eq(a: ref text.String, b: str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var i: usize = 0;
+    while i < a.len() {
+        if a.as_str()[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Escapes a byte string for diagnostics: ESC as \e, non-printables as \xNN.
+fn dump_bytes(b: str) -> text.String {
+    var out: text.String = text.String.new();
+    var i: usize = 0;
+    while i < b.len() {
+        const c: u8 = b[i];
+        if c == 27 {
+            out.push_str("\\e");
+        } else if c >= 32 && c < 127 {
+            out.push_byte(c);
+        } else {
+            out.push_str("\\x");
+            const hi: u8 = (c >> 4) & 0x0f;
+            const lo: u8 = c & 0x0f;
+            out.push_byte(if hi < 10 { 48 + hi } else { 87 + hi });
+            out.push_byte(if lo < 10 { 48 + lo } else { 87 + lo });
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn check_bytes(fails: u32, label: str, got: ref text.String, want: str) -> u32 {
+    if bytes_eq(got, want) {
+        return fails;
+    }
+    var g: text.String = dump_bytes(got.as_str());
+    var w: text.String = dump_bytes(want);
+    var msg: text.String = text.String.new();
+    msg.push_str(label);
+    msg.push_str(": FAIL\n  got:  ");
+    msg.push_str(g.as_str());
+    msg.push_str("\n  want: ");
+    msg.push_str(w.as_str());
+    io.println(msg.as_str());
+    return fails + 1;
+}
+
+fn push_num(s: ^text.String, n: u64) -> void {
+    if n == 0 {
+        s.push_byte(48);
+        return;
+    }
+    var buf: [20]u8;
+    var k: usize = 0;
+    var x: u64 = n;
+    while x > 0 {
+        buf[k] = 48 + ((x % 10) as u8);
+        k = k + 1;
+        x = x / 10;
+    }
+    var i: usize = k;
+    while i > 0 {
+        i = i - 1;
+        s.push_byte(buf[i]);
+    }
+}
+
+fn check_u64(fails: u32, label: str, got: u64, want: u64) -> u32 {
+    if got == want {
+        return fails;
+    }
+    var msg: text.String = text.String.new();
+    msg.push_str(label);
+    msg.push_str(": FAIL\n  got:  ");
+    push_num(^msg, got);
+    msg.push_str("\n  want: ");
+    push_num(^msg, want);
+    io.println(msg.as_str());
+    return fails + 1;
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+    var out: text.String = text.String.new();
+
+    // ---- C1: single-cell edit -------------------------------------------------
+    {
+        var g: grid.Grid = grid.Grid.new(12, 1);
+        var e: enc.Encoder = enc.new_encoder(true);
+        const w: str = "hello world";
+        var i: usize = 0;
+        while i < w.len() {
+            g.put_char(i as u32, 0, w[i] as u32, cm.default_style());
+            i = i + 1;
+        }
+        enc.diff(^g, ^e, ^out);
+        fails = check_u64(fails, "C1 frame1 bytes", e.stats.bytes, out.len() as u64);
+        out.clear();
+        const cells0: u64 = e.stats.cells;
+        g.put_char(5, 0, 87, cm.default_style());   // 'w' -> 'W' at col 5
+        enc.diff(^g, ^e, ^out);
+        // one cell changed: CUB 6 back to col 5, print 'W'; nothing else.
+        fails = check_bytes(fails, "C1 frame2", &out, "\x1b[?2026h\x1b[6DW\x1b[?2026l");
+        fails = check_u64(fails, "C1 frame2 cells", e.stats.cells - cells0, 1);
+        out.clear();
+    }
+
+    // ---- C2: sparse changes across rows ---------------------------------------
+    {
+        var g: grid.Grid = grid.Grid.new(6, 3);
+        var e: enc.Encoder = enc.new_encoder(true);
+        const r0: str = "abcdef";
+        const r1: str = "123456";
+        const r2: str = "XYZUVW";
+        var c: u32 = 0;
+        while c < 6 {
+            g.put_char(c, 0, r0[c as usize] as u32, cm.default_style());
+            g.put_char(c, 1, r1[c as usize] as u32, cm.default_style());
+            g.put_char(c, 2, r2[c as usize] as u32, cm.default_style());
+            c = c + 1;
+        }
+        enc.diff(^g, ^e, ^out);
+        out.clear();
+        const cells0: u64 = e.stats.cells;
+        g.put_char(2, 1, 56, cm.default_style());   // row 1 col 2: '3' -> '8'
+        g.put_char(5, 2, 81, cm.default_style());   // row 2 col 5: 'W' -> 'Q'
+        enc.diff(^g, ^e, ^out);
+        // Row 0 is untouched: the frame only addresses rows 1 and 2. The
+        // first frame ended on the last column, so the cursor place is
+        // unknown: CUP to row 2 col 3, print '8'; LF keeps the column on
+        // row 3, print-through steps over 'U','V', then 'Q'.
+        fails = check_bytes(fails, "C2 frame2", &out,
+            "\x1b[?2026h\x1b[2;3H8\nUVQ\x1b[?2026l");
+        fails = check_u64(fails, "C2 frame2 cells", e.stats.cells - cells0, 2);
+        out.clear();
+    }
+
+    // ---- C3: full clears -------------------------------------------------------
+    {
+        var g: grid.Grid = grid.Grid.new(5, 2);
+        var e: enc.Encoder = enc.new_encoder(true);
+        const r0: str = "abcde";
+        const r1: str = "12345";
+        var c: u32 = 0;
+        while c < 5 {
+            g.put_char(c, 0, r0[c as usize] as u32, cm.default_style());
+            g.put_char(c, 1, r1[c as usize] as u32, cm.default_style());
+            c = c + 1;
+        }
+        enc.diff(^g, ^e, ^out);
+        out.clear();
+        const skipped0: u64 = e.stats.frames_skipped;
+        // clear + repaint the identical content: nothing may be emitted.
+        g.clear();
+        c = 0;
+        while c < 5 {
+            g.put_char(c, 0, r0[c as usize] as u32, cm.default_style());
+            g.put_char(c, 1, r1[c as usize] as u32, cm.default_style());
+            c = c + 1;
+        }
+        const n: u64 = enc.diff(^g, ^e, ^out);
+        fails = check_u64(fails, "C3 identical repaint bytes", n, 0);
+        fails = check_u64(fails, "C3 identical repaint skipped", e.stats.frames_skipped - skipped0, 1);
+        out.clear();
+        // clear alone: every cell reverts to a blank; each row erases with EL.
+        g.clear();
+        enc.diff(^g, ^e, ^out);
+        fails = check_bytes(fails, "C3 clear only", &out,
+            "\x1b[?2026h\x1b[H\x1b[K\n\x1b[K\x1b[?2026l");
+        out.clear();
+    }
+
+    // ---- C4: raw lane mutation without a damage bit ---------------------------
+    {
+        var g: grid.Grid = grid.Grid.new(9, 1);
+        var e: enc.Encoder = enc.new_encoder(true);
+        var c: u32 = 0;
+        while c < 8 {
+            g.put_char(c, 0, 65, cm.default_style());   // "AAAAAAAA"
+            c = c + 1;
+        }
+        enc.diff(^g, ^e, ^out);
+        out.clear();
+        // Write lane 'B' at col 3 directly, bypassing set_lanes/put_char:
+        // no damage bit is set, so a damage-region encoder would skip it.
+        g.next_a.set(3, cm.pack_cell_a(66, cm.ATTR_NONE, 1));
+        fails = check_u64(fails, "C4 row not damaged", if g.is_row_damaged(0) { 1 } else { 0 }, 0);
+        const cells0: u64 = e.stats.cells;
+        enc.diff(^g, ^e, ^out);
+        // The per-cell encoder still sees it: CUB 5 from col 8, print 'B'.
+        fails = check_bytes(fails, "C4 frame2", &out, "\x1b[?2026h\x1b[5DB\x1b[?2026l");
+        fails = check_u64(fails, "C4 frame2 cells", e.stats.cells - cells0, 1);
+        out.clear();
+    }
+
+    // ---- C5: run splitting (changed run priced print vs REP) -------------------
+    {
+        var g: grid.Grid = grid.Grid.new(10, 1);
+        var e: enc.Encoder = enc.new_encoder(true);
+        e.rep = true;
+        var c: u32 = 0;
+        while c < 10 {
+            g.put_char(c, 0, 120, cm.default_style());   // "xxxxxxxxxx"
+            c = c + 1;
+        }
+        enc.diff(^g, ^e, ^out);
+        fails = check_bytes(fails, "C5 frame1", &out,
+            "\x1b[?2026h\x1b[H\x1b[0mx\x1b[9b\x1b[?25l\x1b[?2026l");
+        out.clear();
+        c = 2;
+        while c < 6 {
+            g.put_char(c, 0, 121, cm.default_style());   // cols 2..5 -> 'yyyy'
+            c = c + 1;
+        }
+        enc.diff(^g, ^e, ^out);
+        // CUP to col 2, then the four changed cells printed (the run is not
+        // blank, so ECH cannot price below printing it; REP would cost more).
+        fails = check_bytes(fails, "C5 frame2", &out, "\x1b[?2026h\x1b[1;3Hyyyy\x1b[?2026l");
+        fails = check_u64(fails, "C5 frame2 cells", e.stats.cells, 5);
+        out.clear();
+    }
+
+    // ---- accounting invariant across everything above -------------------------
+    {
+        var g: grid.Grid = grid.Grid.new(6, 2);
+        var e: enc.Encoder = enc.new_encoder(true);
+        var c: u32 = 0;
+        while c < 12 {
+            g.put_char(c as u32 % 6, c as u32 / 6, 65 + c as u32, cm.default_style());
+            c = c + 1;
+        }
+        enc.diff(^g, ^e, ^out);
+        out.clear();
+        g.put_char(0, 0, 90, cm.default_style());
+        g.put_char(5, 1, 66, cm.default_style());
+        enc.diff(^g, ^e, ^out);
+        fails = check_u64(fails, "accounting", enc.stats_accounted(&e.stats), e.stats.bytes);
+        out.clear();
+    }
+
+    if fails != 0 {
+        io.println("FAILED:");
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

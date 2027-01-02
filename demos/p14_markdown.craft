@@ -1,0 +1,308 @@
+// p14_markdown.craft — P14.3 demo: the markdown → rich-spans renderer.
+//
+// Drives examples/tui/src/kit/markdown.craft headlessly. That module ports the
+// Claw `tea` plugin markdown renderer (../claw/plugins/tea/tea_markdown.c):
+//
+//   * tea_markdown_render_in block dispatch -> markdown.parse (an MdDoc node
+//     arena + span arena, referenced by u32 index)
+//   * tea parse_inline grammar              -> markdown.parse_inline
+//   * tea's styled ANSI output              -> markdown.render (theme pens)
+//
+// Every expectation is hand-computed from tea's semantics and the module docs.
+// The kitchen-sink document exercises a heading, emphasis, a code span, an
+// unordered list with a nested item, a blockquote, a fenced code block and a
+// horizontal rule; a second document exercises links and autolinks.
+//
+// Prints PASS and exits 0, or FAIL lines and a non-zero status.
+
+use io = include(std/io.craft);
+use vec = include(std/vec.craft);
+use view = include(../src/view.craft);
+use theme = include(../src/theme.craft);
+use slab = include(../src/engine/slab.craft);
+use md = include(../src/kit/markdown.craft);
+
+pub enum Msg {
+    Tick,
+}
+
+// ---- helpers --------------------------------------------------------------------------------------
+
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn check_u64(got: u64, want: u64, label: str) -> u32 {
+    if got != want {
+        io.println("FAIL:", label, "(got", got, "want", want, ")");
+        return 1;
+    }
+    return 0;
+}
+
+fn check_str(got: str, want: str, label: str) -> u32 {
+    if got != want {
+        io.println("FAIL:", label, "(got", got, "want", want, ")");
+        return 1;
+    }
+    return 0;
+}
+
+fn fresh(cols: u16, rows: u16) -> view.View(Msg) {
+    return view.View(Msg).new(32, cols, rows, theme.Theme.dark(theme.ColorDepth.Truecolor));
+}
+
+fn leaf_text(v: ^view.View(Msg), node: u32) -> str {
+    const off: usize = v.decl.text_off.get(node as usize) as usize;
+    const len: usize = v.decl.text_len.get(node as usize) as usize;
+    return v.decl.text.as_str()[off..off + len];
+}
+
+// The text of one rich span: its slice of the contiguous decl text buffer.
+fn span_text(v: ^view.View(Msg), span_ix: usize) -> str {
+    const sp: slab.RichSpan = v.decl.spans.get(span_ix);
+    const off: usize = sp.off as usize;
+    const len: usize = sp.len as usize;
+    return v.decl.text.as_str()[off..off + len];
+}
+
+// The kitchen-sink document: heading, paragraph, nested list, quote, code, rule.
+const KITCHEN: str = "# Head\n\nA **bold** word.\n\n- one\n- two\n  - nested\n\n> quoted\n\n```rust\nfn main() {}\n```\n\n---\n";
+
+// ---- case: parse tree ---------------------------------------------------------------------------
+
+fn case_tree() -> u32 {
+    var fails: u32 = 0;
+    const doc: md.MdDoc = md.parse(KITCHEN);
+
+    // Six top-level blocks; the arena also holds the three list items.
+    fails = fails + check_u64(doc.top.len() as u64, 6, "tree: six top-level blocks");
+    fails = fails + check_u64(doc.nodes.len() as u64, 9, "tree: nine arena nodes");
+
+    // top[0] = heading level 1, one plain span "Head".
+    const h: ref(md.MdNode) = doc.nodes.get_ref(doc.top.get(0) as usize);
+    fails = fails + check(h.kind == md.MdKind.Heading, "tree: top[0] heading");
+    fails = fails + check_u64(h.level, 1, "tree: heading level");
+    fails = fails + check_u64(h.spans.len() as u64, 1, "tree: heading one span");
+    const h0: ref(md.MdSpan) = doc.spans.get_ref(h.spans.get(0) as usize);
+    fails = fails + check_str(h0.text.as_str(), "Head", "tree: heading text");
+    fails = fails + check(!h0.bold && !h0.italic && !h0.code && !h0.strike, "tree: heading plain");
+
+    // top[1] = paragraph "A **bold** word." -> "A ", bold "bold", " word.".
+    const p: ref(md.MdNode) = doc.nodes.get_ref(doc.top.get(1) as usize);
+    fails = fails + check(p.kind == md.MdKind.Paragraph, "tree: top[1] paragraph");
+    fails = fails + check_u64(p.spans.len() as u64, 3, "tree: paragraph three spans");
+    const p1: ref(md.MdSpan) = doc.spans.get_ref(p.spans.get(1) as usize);
+    fails = fails + check(p1.bold, "tree: paragraph bold span");
+    fails = fails + check_str(p1.text.as_str(), "bold", "tree: paragraph bold text");
+
+    // top[2] = list: [one, two]; two nests [nested].
+    const list: ref(md.MdNode) = doc.nodes.get_ref(doc.top.get(2) as usize);
+    fails = fails + check(list.kind == md.MdKind.List, "tree: top[2] list");
+    fails = fails + check_u64(list.children.len() as u64, 2, "tree: list two items");
+    const one: ref(md.MdNode) = doc.nodes.get_ref(list.children.get(0) as usize);
+    fails = fails + check(one.kind == md.MdKind.Item, "tree: first child item");
+    fails = fails + check(!one.ordered && one.task < 0, "tree: unordered bullet");
+    const two: ref(md.MdNode) = doc.nodes.get_ref(list.children.get(1) as usize);
+    fails = fails + check_u64(two.children.len() as u64, 1, "tree: second item nests one");
+    const nested: ref(md.MdNode) = doc.nodes.get_ref(two.children.get(0) as usize);
+    fails = fails + check(nested.kind == md.MdKind.Item, "tree: nested child item");
+
+    // top[3] = quote, top[4] = code (rust), top[5] = rule.
+    const q: ref(md.MdNode) = doc.nodes.get_ref(doc.top.get(3) as usize);
+    fails = fails + check(q.kind == md.MdKind.Quote, "tree: top[3] quote");
+    const c: ref(md.MdNode) = doc.nodes.get_ref(doc.top.get(4) as usize);
+    fails = fails + check(c.kind == md.MdKind.Code, "tree: top[4] code");
+    fails = fails + check_str(c.lang, "rust", "tree: code lang");
+    fails = fails + check_str(c.body.as_str(), "fn main() {}", "tree: code body");
+    const r: ref(md.MdNode) = doc.nodes.get_ref(doc.top.get(5) as usize);
+    fails = fails + check(r.kind == md.MdKind.Rule, "tree: top[5] rule");
+    return fails;
+}
+
+// ---- case: inline grammar ------------------------------------------------------------------------
+
+fn case_inline() -> u32 {
+    var fails: u32 = 0;
+    const b: vec.Vec(md.MdSpan) = md.parse_inline("**b**");
+    fails = fails + check_u64(b.len() as u64, 1, "inline: bold one span");
+    fails = fails + check(b.get_ref(0).bold, "inline: bold flag");
+    fails = fails + check_str(b.get_ref(0).text.as_str(), "b", "inline: bold text");
+
+    const i: vec.Vec(md.MdSpan) = md.parse_inline("*i*");
+    fails = fails + check(i.get_ref(0).italic, "inline: italic flag");
+
+    const c: vec.Vec(md.MdSpan) = md.parse_inline("`c`");
+    fails = fails + check(c.get_ref(0).code, "inline: code flag");
+
+    const s: vec.Vec(md.MdSpan) = md.parse_inline("~~s~~");
+    fails = fails + check(s.get_ref(0).strike, "inline: strike flag");
+
+    const bi: vec.Vec(md.MdSpan) = md.parse_inline("***bi***");
+    fails = fails + check(bi.get_ref(0).bold && bi.get_ref(0).italic, "inline: bold+italic");
+
+    const l: vec.Vec(md.MdSpan) = md.parse_inline("[L](https://x.y)");
+    fails = fails + check_u64(l.len() as u64, 1, "inline: link one span");
+    fails = fails + check(l.get_ref(0).link, "inline: link flag");
+    fails = fails + check_str(l.get_ref(0).text.as_str(), "L", "inline: link label");
+    fails = fails + check_str(l.get_ref(0).url.as_str(), "https://x.y", "inline: link url");
+
+    const a: vec.Vec(md.MdSpan) = md.parse_inline("<https://a.b>");
+    fails = fails + check(a.get_ref(0).link, "inline: autolink flag");
+    fails = fails + check_str(a.get_ref(0).url.as_str(), "https://a.b", "inline: autolink url");
+
+    // a bare url trims trailing sentence punctuation.
+    const bare: vec.Vec(md.MdSpan) = md.parse_inline("see https://c.d.");
+    fails = fails + check_u64(bare.len() as u64, 3, "inline: bare url three spans");
+    fails = fails + check(bare.get_ref(1).link, "inline: bare url link span");
+    fails = fails + check_str(bare.get_ref(1).url.as_str(), "https://c.d", "inline: bare url trimmed");
+    return fails;
+}
+
+// ---- case: render ------------------------------------------------------------------------------
+
+fn case_render() -> u32 {
+    var fails: u32 = 0;
+    const doc: md.MdDoc = md.parse(KITCHEN);
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    var v: view.View(Msg) = fresh(60, 24);
+    const re: view.ViewErr = md.render(Msg, ^v, "doc", &doc);
+    fails = fails + check(re == view.ViewErr.Done, "render: build done");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "render: finish");
+
+    // Col + heading + paragraph + three items + quote + code + rule = 9 nodes.
+    fails = fails + check_u64(v.decl.kind.len() as u64, 9, "render: nine nodes");
+    fails = fails + check(v.decl.kind.get(0) == slab.NodeKind.Col, "render: root Col");
+    fails = fails + check(v.decl.kind.get(1) == slab.NodeKind.RichText, "render: heading rich");
+    fails = fails + check(v.decl.kind.get(7) == slab.NodeKind.Text, "render: code text");
+    fails = fails + check(v.decl.kind.get(8) == slab.NodeKind.Divider, "render: rule divider");
+    // the quote is a rich leaf: a `│ ` gutter span then the quoted text.
+    fails = fails + check(v.decl.kind.get(6) == slab.NodeKind.RichText, "render: quote rich");
+    fails = fails + check_str(span_text(^v, v.decl.span_off.get(6) as usize), "│ ", "render: quote gutter");
+    fails = fails + check_str(span_text(^v, v.decl.span_off.get(6) as usize + 1), "quoted", "render: quote text");
+    fails = fails + check(
+        v.decl.spans.get(v.decl.span_off.get(6) as usize).fg == th.quiet.foreground.raw,
+        "render: quote gutter ink",
+    );
+
+    // the heading and code leaves carry their text.
+    fails = fails + check_str(span_text(^v, v.decl.span_off.get(1) as usize), "Head", "render: heading text");
+    fails = fails + check_str(leaf_text(^v, 7), "fn main() {}", "render: code text");
+
+    // list items: a marker span (indent + glyph) then the content span.
+    const one_off: usize = v.decl.span_off.get(3) as usize;
+    fails = fails + check_str(span_text(^v, one_off), "• ", "render: item one marker");
+    fails = fails + check_str(span_text(^v, one_off + 1), "one", "render: item one content");
+    const two_off: usize = v.decl.span_off.get(4) as usize;
+    fails = fails + check_str(span_text(^v, two_off), "• ", "render: item two marker");
+    fails = fails + check_str(span_text(^v, two_off + 1), "two", "render: item two content");
+    const nest_off: usize = v.decl.span_off.get(5) as usize;
+    fails = fails + check_str(span_text(^v, nest_off), "  • ", "render: nested indent");
+    fails = fails + check_str(span_text(^v, nest_off + 1), "nested", "render: nested content");
+
+    // the heading span takes the title ink, the bullet the accent ink.
+    fails = fails + check(
+        v.decl.spans.get(v.decl.span_off.get(1) as usize).fg == th.title.foreground.raw,
+        "render: heading title ink",
+    );
+    fails = fails + check(
+        v.decl.spans.get(v.decl.span_off.get(3) as usize).fg == th.accent.foreground.raw,
+        "render: bullet accent ink",
+    );
+    return fails;
+}
+
+// ---- case: links render as OSC 8 hyperlinks -----------------------------------------------------
+
+fn case_links() -> u32 {
+    var fails: u32 = 0;
+    const doc: md.MdDoc = md.parse("See [the docs](https://example.invalid) now.\n");
+    var v: view.View(Msg) = fresh(60, 24);
+    const re: view.ViewErr = md.render(Msg, ^v, "links", &doc);
+    fails = fails + check(re == view.ViewErr.Done, "links: build done");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "links: finish");
+    fails = fails + check_u64(v.decl.span_links.len() as u64, 1, "links: one link span");
+    fails = fails + check_str(
+        v.decl.link_text.as_str(),
+        "https://example.invalid",
+        "links: link url text",
+    );
+    return fails;
+}
+
+// ---- case: setext headings, ordered/task lists, escapes ------------------------------------------
+
+fn case_blocks_extra() -> u32 {
+    var fails: u32 = 0;
+
+    // setext: `===` under a line makes it level 1, `---` level 2 (tea `setext`).
+    const sx: md.MdDoc = md.parse("Title\n=====\n\nSub\n---\n");
+    fails = fails + check_u64(sx.top.len() as u64, 2, "setext: two blocks");
+    const h1: ref(md.MdNode) = sx.nodes.get_ref(sx.top.get(0) as usize);
+    fails = fails + check(h1.kind == md.MdKind.Heading, "setext: first is a heading");
+    fails = fails + check_u64(h1.level, 1, "setext: === is level 1");
+    const h2: ref(md.MdNode) = sx.nodes.get_ref(sx.top.get(1) as usize);
+    fails = fails + check(h2.kind == md.MdKind.Heading, "setext: second is a heading");
+    fails = fails + check_u64(h2.level, 2, "setext: --- is level 2");
+    const h2t: ref(md.MdSpan) = sx.spans.get_ref(h2.spans.get(0) as usize);
+    fails = fails + check_str(h2t.text.as_str(), "Sub", "setext: heading text");
+
+    // ordered items keep tea's number and render an `N. ` marker.
+    const ord: md.MdDoc = md.parse("1. first\n2. second\n");
+    fails = fails + check_u64(ord.top.len() as u64, 1, "ordered: one top block");
+    const ol: ref(md.MdNode) = ord.nodes.get_ref(ord.top.get(0) as usize);
+    fails = fails + check(ol.kind == md.MdKind.List, "ordered: list kind");
+    fails = fails + check_u64(ol.children.len() as u64, 2, "ordered: two items");
+    const o0: ref(md.MdNode) = ord.nodes.get_ref(ol.children.get(0) as usize);
+    const o1: ref(md.MdNode) = ord.nodes.get_ref(ol.children.get(1) as usize);
+    fails = fails + check(o0.ordered && o1.ordered, "ordered: both items ordered");
+    fails = fails + check_u64(o0.num, 1, "ordered: first number");
+    fails = fails + check_u64(o1.num, 2, "ordered: second number");
+    fails = fails + check_str(md.item_prefix(o0, 0).as_str(), "1. ", "ordered: first prefix");
+    fails = fails + check_str(md.item_prefix(o1, 0).as_str(), "2. ", "ordered: second prefix");
+
+    // task items: `[ ]` is unchecked (task 0), `[x]` checked (task 1).
+    const tdoc: md.MdDoc = md.parse("- [ ] todo\n- [x] done\n");
+    const tl: ref(md.MdNode) = tdoc.nodes.get_ref(tdoc.top.get(0) as usize);
+    fails = fails + check_u64(tl.children.len() as u64, 2, "task: two items");
+    const t0: ref(md.MdNode) = tdoc.nodes.get_ref(tl.children.get(0) as usize);
+    const t1: ref(md.MdNode) = tdoc.nodes.get_ref(tl.children.get(1) as usize);
+    fails = fails + check(t0.task == 0, "task: first unchecked");
+    fails = fails + check(t1.task == 1, "task: second checked");
+    fails = fails + check_str(md.item_prefix(t0, 0).as_str(), "[ ] ", "task: unchecked prefix");
+    fails = fails + check_str(md.item_prefix(t1, 0).as_str(), "[x] ", "task: checked prefix");
+    // tea inks a checked marker `;42;1` (ok) and an unchecked one `;244` (quiet).
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    fails = fails + check(md.marker_pen(t1, th) == th.ok, "task: checked ink is ok");
+    fails = fails + check(md.marker_pen(t0, th) == th.quiet, "task: unchecked ink is quiet");
+    fails = fails + check(md.marker_bold(t1), "task: checked marker is bold");
+    fails = fails + check(!md.marker_bold(t0), "task: unchecked marker is not bold");
+
+    // a backslash escape copies the next scalar literally, so `\*` is not emphasis.
+    const esc: vec.Vec(md.MdSpan) = md.parse_inline("\\*not bold\\*");
+    fails = fails + check_u64(esc.len() as u64, 3, "escape: three spans");
+    fails = fails + check_str(esc.get_ref(0).text.as_str(), "*", "escape: leading star");
+    fails = fails + check_str(esc.get_ref(1).text.as_str(), "not bold", "escape: middle run");
+    fails = fails + check_str(esc.get_ref(2).text.as_str(), "*", "escape: trailing star");
+    fails = fails + check(!esc.get_ref(1).bold, "escape: middle is not bold");
+    return fails;
+}
+
+pub fn main() -> i32 {
+    var fails: u32 = 0;
+    fails = fails + case_tree();
+    fails = fails + case_inline();
+    fails = fails + case_render();
+    fails = fails + case_links();
+    fails = fails + case_blocks_extra();
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

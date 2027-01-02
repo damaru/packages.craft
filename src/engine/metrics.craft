@@ -1,0 +1,556 @@
+// metrics.craft — bounded layout-probe cache and text/rich measurement
+// helpers for the tui engine.
+//
+// Port of the upstream tui/engine/metrics (331 lines).
+//
+// Two halves, mirroring Upstream:
+//
+//   * The bounded layout-probe memo (`probe_key` / `probe_get` / `probe_put`,
+//     stored in `Laid.probe_keys` / `probe_vals` / `probe_gens` +
+//     `Laid.probe_gen`): an open-addressing u64 -> u64 table whose slots
+//     carry a per-frame generation tag, so a generation bump invalidates the
+//     whole memo in O(1) and the 0xFFFF_FFFF wrap re-zeros the table
+//     (handled by `Laid.clear` / `Laid.prepare` in slab.craft). The table
+//     grows on demand up to `PROBE_MAX_CAP` and drops inserts at half
+//     capacity once capped, so warm frames do zero heap allocations: the
+//     slab vecs keep their capacity across frames and only amortised growth
+//     steps allocate.
+//
+//   * The text/rich measurement helpers (`range_metrics`,
+//     `range_wrapped_height`, `line_bounds`, `tui_rich_text_span`,
+//     `tui_is_printable_ascii`, `layout_insets`, ...) consumed by the
+//     Phase-4 layout passes. Integer-only: zero floating-point coordinates,
+//     zero temporary allocations on the warm path (the ported SIMD scan and
+//     `std.bytes.find_byte` are scalar loops, and the token width/wrap
+//     helpers allocate nothing).
+//
+// Port notes (Upstream -> Craft):
+//   * Upstream's by-value `d: Decl` / `mut l: Laid` params become `d: &slab.Decl` /
+//     `l: ^slab.Laid` (read-only `l: &slab.Laid` for probes). Craft has no `mut` value
+//     params and these structs own Vecs, so they are not Copy — Upstream passed
+//     them by value as cheap views.
+//   * Upstream's `std.simd.u8x32` lane scan in `tui_is_printable_ascii` is a
+//     plain scalar 32-byte-lane loop (same semantics; SIMD-free per the
+//     P2.3/P3.1 precedent).
+//   * `std.bytes.find_byte(bs, from, to, b)` becomes the module-private
+//     `find_byte_in_range` (same contract: first index in `[from, to)` or
+//     `to` when absent).
+//   * Upstream's priv helpers `span_range` (the upstream engine/measure) and
+//     `has_w_dep_h` (the upstream engine/place) used to live here as local copies
+//     while P4.2/P4.3 were unported; P4.2 converged on these as the single
+//     definitions, now consumed by src/engine/measure.craft.
+//   * Craft visibility is per module and the P3.6 demo exercises the probe
+//     cache and the measurement helpers directly, so the functions Upstream
+//     kept `priv` (probe_key/probe_get/probe_put, layout_to_u16, clamp_axis,
+//     layout_insets, is_container, range_metrics, range_wrapped_height,
+//     text_metrics, wrapped_height, rich_wrapped_height,
+//     row_has_width_dependent_child, row_has_w_dep) are `pub` here. They
+//     remain engine-internal by convention, like the P3.4 rich_text kernel
+//     helpers. `probe_hash`, `probe_grow`, and `find_byte_in_range` stay
+//     module-private; `text_bounds`, `span_range`, and `has_w_dep_h` became
+//     `pub` in P4.2 so measure.craft shares them instead of copying.
+//   * `tui_is_printable_ascii` takes `str` (not Upstream's `[u8]`): Craft has
+//     no str -> byte-slice coercion, and `str` indexes to u8 bytes anyway.
+//   * `@inline` (lower_ascii) and `@overflow(wrap)` (tui_is_printable_ascii)
+//     have no Craft counterpart; the overflow annotation is unnecessary
+//     because every index is bounds-checked before use.
+//   * `lower_ascii`'s `'A'..'Z'` range is the numeric range 65..=90.
+
+use vec = include(std/vec.craft);
+use slab = include(./slab.craft);
+use packed = include(./packed.craft);
+use sty = include(../style.craft);
+use meas = include(../../tokens/src/measure.craft);
+use wrap = include(../../tokens/src/text.craft);
+
+// ---- bounded layout-probe memo ------------------------------------------------
+
+const PROBE_INIT_CAP: usize = 256;
+const PROBE_MAX_CAP: usize = 262144;
+
+/// Packs `(is_wfh, depth, c, alloc)` into a memo key, or `None` when the
+/// tuple does not fit the key layout (bit 63: width-for-height tag; bits
+/// 56..62: depth; bits 16..54: node index; bits 0..15: allocated width).
+pub fn probe_key(is_wfh: bool, c: u64, alloc: u64, depth: u64) -> Option(u64) {
+    if c < (1 << 39) && alloc <= 65535 && depth < 128 {
+        const tag: u64 = if is_wfh { 1 << 63 } else { 0 };
+        return Option.Some(tag | (depth << 56) | (c << 16) | alloc);
+    }
+    return Option.None;
+}
+
+/// Splitmix-style finaliser for probe keys (Upstream's `probe_hash`).
+fn probe_hash(k: u64) -> u64 {
+    const x: u64 = k ^ (k >> 30);
+    const y: u64 = x ^ (x >> 17) ^ (x << 13);
+    return y ^ (y >> 23) ^ (y << 7);
+}
+
+/// Open-addressing lookup of `key` in `l`'s probe memo, gated on the current
+/// generation: a stale slot reads as a miss.
+pub fn probe_get(l: &slab.Laid, key: u64) -> Option(u64) {
+    const cap: usize = l.probe_keys.len();
+    if cap == 0 {
+        return Option.None;
+    }
+    const mask: u64 = (cap - 1) as u64;
+    const gen: u32 = l.probe_gen;
+    var slot: usize = (probe_hash(key) & mask) as usize;
+    var step: usize = 0;
+    while step < cap {
+        if l.probe_gens.get(slot) != gen {
+            return Option.None;
+        }
+        if l.probe_keys.get(slot) == key {
+            return Option.Some(l.probe_vals.get(slot));
+        }
+        slot = (slot + 1) & (cap - 1);
+        step = step + 1;
+    }
+    return Option.None;
+}
+
+/// Grows the probe table (capped at `PROBE_MAX_CAP`), rehashing every live
+/// entry of the current generation into the new table.
+fn probe_grow(l: ^slab.Laid) {
+    const old_cap: usize = l.probe_keys.len();
+    if old_cap >= PROBE_MAX_CAP {
+        return;
+    }
+    var new_cap: usize = PROBE_INIT_CAP;
+    if old_cap != 0 {
+        new_cap = old_cap * 2;
+        if new_cap > PROBE_MAX_CAP {
+            new_cap = PROBE_MAX_CAP;
+        }
+    }
+    var new_keys: vec.Vec(u64) = vec.Vec(u64).filled(new_cap, 0);
+    var new_vals: vec.Vec(u64) = vec.Vec(u64).filled(new_cap, 0);
+    var new_gens: vec.Vec(u32) = vec.Vec(u32).filled(new_cap, 0);
+    const mask: u64 = (new_cap - 1) as u64;
+    const gen: u32 = l.probe_gen;
+    var kept: u64 = 0;
+    var i: usize = 0;
+    while i < old_cap {
+        if l.probe_gens.get(i) == gen {
+            const k: u64 = l.probe_keys.get(i);
+            const v: u64 = l.probe_vals.get(i);
+            var slot: usize = (probe_hash(k) & mask) as usize;
+            var step: usize = 0;
+            while step < new_cap {
+                if new_gens.get(slot) != gen {
+                    new_keys.set(slot, k);
+                    new_vals.set(slot, v);
+                    new_gens.set(slot, gen);
+                    kept = kept + 1;
+                    break;
+                }
+                slot = (slot + 1) & (new_cap - 1);
+                step = step + 1;
+            }
+        }
+        i = i + 1;
+    }
+    l.probe_keys = new_keys;
+    l.probe_vals = new_vals;
+    l.probe_gens = new_gens;
+    l.probe_len = kept;
+}
+
+/// Inserts or updates `key` in the probe memo for the current generation.
+/// Inserts are dropped (keeping the table bounded) once the table is at
+/// `PROBE_MAX_CAP` and at least half full.
+pub fn probe_put(l: ^slab.Laid, key: u64, val: u64) -> void {
+    const hash: u64 = probe_hash(key);
+    const gen: u32 = l.probe_gen;
+    var cap: usize = l.probe_keys.len();
+    if cap > 0 {
+        var slot: usize = (hash & ((cap - 1) as u64)) as usize;
+        var step: usize = 0;
+        while step < cap {
+            if l.probe_gens.get(slot) != gen {
+                if l.probe_len < (cap as u64) >> 1 {
+                    l.probe_keys.set(slot, key);
+                    l.probe_vals.set(slot, val);
+                    l.probe_gens.set(slot, gen);
+                    l.probe_len = l.probe_len + 1;
+                    return;
+                }
+                if cap >= PROBE_MAX_CAP {
+                    return;
+                }
+                break;
+            }
+            if l.probe_keys.get(slot) == key {
+                l.probe_vals.set(slot, val);
+                return;
+            }
+            slot = (slot + 1) & (cap - 1);
+        }
+    }
+    if cap >= PROBE_MAX_CAP {
+        return;
+    }
+    probe_grow(l);
+    cap = l.probe_keys.len();
+    if cap == 0 {
+        return;
+    }
+    const mask: usize = cap - 1;
+    var slot: usize = (hash & (mask as u64)) as usize;
+    var step: usize = 0;
+    while step < cap {
+        if l.probe_gens.get(slot) != gen {
+            if cap >= PROBE_MAX_CAP && l.probe_len >= (cap as u64) >> 1 {
+                return;
+            }
+            l.probe_keys.set(slot, key);
+            l.probe_vals.set(slot, val);
+            l.probe_gens.set(slot, gen);
+            l.probe_len = l.probe_len + 1;
+            return;
+        }
+        if l.probe_keys.get(slot) == key {
+            l.probe_vals.set(slot, val);
+            return;
+        }
+        slot = (slot + 1) & mask;
+        step = step + 1;
+    }
+}// ---- layout measurement helpers ------------------------------------------------
+
+/// Converts a `u64` intermediate to `u16`, saturating at 65535.
+pub fn layout_to_u16(v: u64) -> u16 {
+    if v > 65535 {
+        return 65535;
+    }
+    return v as u16;
+}
+
+/// Clamps `v` into `minv..=maxv`, tolerating malformed bounds where
+/// `minv > maxv` (the upper bound collapses onto the lower bound).
+pub fn clamp_axis(v: u64, minv: u64, maxv: u64) -> u64 {
+    const lo: u64 = if minv > 65535 { 65535 } else { minv };
+    const hi0: u64 = if maxv > 65535 { 65535 } else { maxv };
+    const hi: u64 = if hi0 < lo { lo } else { hi0 };
+    if v < lo {
+        return lo;
+    }
+    if v > hi {
+        return hi;
+    }
+    return v;
+}
+
+/// Returns `(top, right, bottom, left)` total chrome (border + padding) of
+/// node `i`, in cells.
+pub fn layout_insets(d: &slab.Decl, i: u64) -> (u64, u64, u64, u64) {
+    const pad: (u8, u8, u8, u8) = d.node_pad_sides(i as usize);
+    const k: slab.NodeKind = d.kind.get(i as usize);
+    if k == slab.NodeKind.Divider || k == slab.NodeKind.DividerV {
+        return (pad.0 as u64, pad.1 as u64, pad.2 as u64, pad.3 as u64);
+    }
+    const st: packed.TuiStyle = d.style.get(i as usize);
+    const bi: (u8, u8, u8, u8) = packed.border_insets(st.border);
+    return (
+        bi.0 as u64 + pad.0 as u64,
+        bi.1 as u64 + pad.1 as u64,
+        bi.2 as u64 + pad.2 as u64,
+        bi.3 as u64 + pad.3 as u64,
+    );
+}
+
+/// Whether `kind` is a container that stretches across an `ALIGN_STRETCH`
+/// cross axis.
+pub fn is_container(kind: slab.NodeKind) -> bool {
+    return kind == slab.NodeKind.Box
+        || kind == slab.NodeKind.Row
+        || kind == slab.NodeKind.Col
+        || kind == slab.NodeKind.Scroll;
+}
+
+/// Whether `s[from..to]` is entirely printable single-cell ASCII
+/// (`0x20..=0x7e`). Port of Upstream's SIMD u8x32 scan as a scalar loop.
+pub fn tui_is_printable_ascii(s: str, from: u64, to: u64) -> bool {
+    const n: u64 = s.len as u64;
+    if to > n || from > to {
+        return false;
+    }
+    var p: u64 = from;
+    if to - p >= 32 {
+        const lim32: u64 = to - 32;
+        while p <= lim32 {
+            // One 32-byte lane, scalarised.
+            var j: u64 = 0;
+            while j < 32 {
+                const b: u8 = s[(p + j) as usize];
+                if b < 0x20 || b > 0x7e {
+                    return false;
+                }
+                j = j + 1;
+            }
+            p = p + 32;
+        }
+    }
+    while p < to {
+        const b: u8 = s[p as usize];
+        if b < 0x20 || b > 0x7e {
+            return false;
+        }
+        p = p + 1;
+    }
+    return true;
+}
+
+// ---- text / rich measurement helpers -------------------------------------------
+
+/// Clamped byte range `start..end` of node `i`'s text slice inside `d.text`.
+pub fn text_bounds(d: &slab.Decl, i: u64) -> (u64, u64) {
+    const total: u64 = d.text.len() as u64;
+    const raw_start: u64 = d.text_off.get(i as usize) as u64;
+    const start: u64 = if raw_start > total { total } else { raw_start };
+    const raw_end: u64 = raw_start + d.text_len.get(i as usize) as u64;
+    const end: u64 = if raw_end > total {
+        total
+    } else if raw_end < start {
+        start
+    } else {
+        raw_end
+    };
+    return (start, end);
+}
+
+/// Clamped `(off, end)` span slice bounds for node `idx` inside `d.spans`.
+/// The single definition Upstream kept priv in the upstream engine/measure; P4.2's
+/// measure.craft consumes it from here (P3.6 convergence note).
+pub fn span_range(d: &slab.Decl, idx: u64) -> (u64, u64) {
+    const total: u64 = d.spans.len() as u64;
+    const raw_off: u64 = d.span_off.get(idx as usize) as u64;
+    const off: u64 = if raw_off > total { total } else { raw_off };
+    const len: u64 = d.span_len.get(idx as usize) as u64;
+    const end: u64 = if len > total - off { total } else { off + len };
+    return (off, end);
+}
+
+/// Returns `(contiguous, start, end)` covering all spans of `RichText` node
+/// `i` inside `d.text`. Nodes built via `View.open_rich`/`View.span` are
+/// always contiguous.
+pub fn tui_rich_text_span(d: &slab.Decl, i: u64) -> (bool, u64, u64) {
+    const total_t: u64 = d.text.len() as u64;
+    const sp: (u64, u64) = span_range(d, i);
+    const sp0: u64 = sp.0;
+    const sp_end: u64 = sp.1;
+    var has_any: bool = false;
+    var first: u64 = 0;
+    var prev: u64 = 0;
+    var k: u64 = sp0;
+    while k < sp_end {
+        const rsp: slab.RichSpan = d.spans.get(k as usize);
+        const so: u64 = rsp.off as u64;
+        const so_cl: u64 = if so > total_t { total_t } else { so };
+        const sl: u64 = rsp.len as u64;
+        const se_cl: u64 = if sl > total_t - so_cl { total_t } else { so_cl + sl };
+        if !has_any {
+            has_any = true;
+            first = so_cl;
+            prev = se_cl;
+        } else if so_cl == prev {
+            prev = se_cl;
+        } else {
+            return (false, 0, 0);
+        }
+        k = k + 1;
+    }
+    return (true, first, prev);
+}
+
+/// Range-limited byte scan standing in for Upstream's
+/// `std.bytes.find_byte(bs, from, to, b)`: the first index `>= from` where
+/// `s[i] == b` within `s[from..min(to, s.len)]`, or `min(to, s.len)` if none.
+fn find_byte_in_range(s: str, from: u64, to: u64, b: u8) -> u64 {
+    const n: u64 = s.len as u64;
+    const hi: u64 = if to > n { n } else { to };
+    var i: u64 = if from > n { n } else { from };
+    while i < hi {
+        if s[i as usize] == b {
+            return i;
+        }
+        i = i + 1;
+    }
+    return hi;
+}
+
+/// Returns `(content_end, nl_pos)` for the line starting at `start` within
+/// `text[..limit]`. Strips a single `'\r'` only when it is immediately
+/// followed by `'\n'` within `limit`, matching `ui.tokens.next_wrapped_line`,
+/// so a lone trailing `'\r'` at EOF is preserved as-is.
+pub fn line_bounds(text: str, start: u64, limit: u64) -> (u64, u64) {
+    const n: u64 = text.len as u64;
+    const lim: u64 = if limit > n { n } else { limit };
+    const p: u64 = if start > lim { lim } else { start };
+    const nl: u64 = find_byte_in_range(text, p, lim, 10);
+    const ce: u64 = if nl < lim && nl > p && text[(nl - 1) as usize] == 13 {
+        nl - 1
+    } else {
+        nl
+    };
+    return (ce, nl);
+}
+
+/// Intrinsic single-line measurement of `s[start..end]`:
+/// `(max line width in columns, line count)`.
+pub fn range_metrics(s: str, start: u64, end: u64, wm: meas.WidthMethod) -> (u64, u64) {
+    const slen: u64 = s.len as u64;
+    const lim: u64 = if end > slen { slen } else { end };
+    const from: u64 = if start > lim { lim } else { start };
+    if tui_is_printable_ascii(s, from, lim) {
+        return (lim - from, 1);
+    }
+    var maxw: u64 = 0;
+    var lines: u64 = 0;
+    var at: u64 = from;
+    while true {
+        const lb: (u64, u64) = line_bounds(s, at, lim);
+        const w: u64 = meas.str_width_range_with(s, at, lb.0, wm, 0);
+        if w > maxw {
+            maxw = w;
+        }
+        lines = lines + 1;
+        if lb.1 >= lim {
+            break;
+        }
+        at = lb.1 + 1;
+    }
+    var out_lines: u64 = lines;
+    if out_lines == 0 {
+        out_lines = 1;
+    }
+    return (maxw, out_lines);
+}
+
+/// Number of wrapped lines for `s[start..end]` at a width of `width` text
+/// cells, using `ui.tokens.wrap_break_with`. Returns `0` when `width == 0`,
+/// because zero-width text cannot draw any cells.
+pub fn range_wrapped_height(s: str, start: u64, end: u64, width: u64, wm: meas.WidthMethod) -> u64 {
+    if width == 0 {
+        return 0;
+    }
+    const slen: u64 = s.len as u64;
+    const lim: u64 = if end > slen { slen } else { end };
+    const from: u64 = if start > lim { lim } else { start };
+    var lines: u64 = 0;
+    var at: u64 = from;
+    while true {
+        const lb: (u64, u64) = line_bounds(s, at, lim);
+        const pe0: u64 = lb.0;
+        const nl: u64 = lb.1;
+        if at >= pe0 {
+            lines = lines + 1;
+        } else {
+            var cur: u64 = at;
+            while true {
+                const b: wrap.LineBreak = wrap.wrap_break_with(s, cur, pe0, width, wm);
+                lines = lines + 1;
+                if b.next >= pe0 || b.next <= cur {
+                    break;
+                }
+                cur = b.next;
+            }
+        }
+        if nl >= lim {
+            break;
+        }
+        at = nl + 1;
+    }
+    if lines == 0 {
+        return 1;
+    }
+    return lines;
+}
+
+/// Intrinsic measurement `(max line column count, line count)` of the text
+/// slice of node `i`.
+pub fn text_metrics(d: &slab.Decl, i: u64, wm: meas.WidthMethod) -> (u64, u64) {
+    const tb: (u64, u64) = text_bounds(d, i);
+    return range_metrics(d.text.as_str(), tb.0, tb.1, wm);
+}
+
+/// Number of lines after wrapping the text slice of node `i` to `width`
+/// cells.
+pub fn wrapped_height(d: &slab.Decl, i: u64, width: u64, wm: meas.WidthMethod) -> u64 {
+    const tb: (u64, u64) = text_bounds(d, i);
+    return range_wrapped_height(d.text.as_str(), tb.0, tb.1, width, wm);
+}
+
+/// Number of lines after wrapping the spans of rich-text node `i` to `width`
+/// cells. Non-contiguous span layouts collapse to a single line.
+pub fn rich_wrapped_height(d: &slab.Decl, i: u64, width: u64, wm: meas.WidthMethod) -> u64 {
+    if width == 0 {
+        return 0;
+    }
+    const sp: (bool, u64, u64) = tui_rich_text_span(d, i);
+    if sp.0 {
+        return range_wrapped_height(d.text.as_str(), sp.1, sp.2, width, wm);
+    }
+    return 1;
+}
+
+/// Whether any child in the sibling chain starting at `first` is a
+/// hug-height `Text`/`RichText` with wrapping enabled, or a hug-height
+/// container.
+pub fn row_has_width_dependent_child(d: &slab.Decl, first: u32) -> bool {
+    var ch: u32 = first;
+    while ch != slab.NO_NODE {
+        const cu: usize = ch as usize;
+        const k: slab.NodeKind = d.kind.get(cu);
+        if k != slab.NodeKind.Overlay && d.h.get(cu) == sty.Sizing.Hug {
+            if (k == slab.NodeKind.Text || k == slab.NodeKind.RichText)
+                && (d.style.get(cu).flags & packed.SFLAG_WRAP) != 0
+            {
+                return true;
+            }
+            if k == slab.NodeKind.Box
+                || k == slab.NodeKind.Row
+                || k == slab.NodeKind.Col
+                || k == slab.NodeKind.Scroll
+            {
+                return true;
+            }
+        }
+        ch = d.next_sibling.get(cu);
+    }
+    return false;
+}
+
+/// Whether the intrinsic width of node `i` can vary with the allocated outer
+/// height (the `w_dep_h` flag computed by the measure pass). The single
+/// definition Upstream kept priv in the upstream engine/place; P4.2's measure.craft
+/// consumes it from here (P3.6 convergence note); P4.3 may too.
+pub fn has_w_dep_h(l: &slab.Laid, i: u64) -> bool {
+    return i < l.w_dep_h.len() as u64 && l.w_dep_h.get(i as usize) != 0;
+}
+
+/// Whether any child in the sibling chain starting at `first` is a
+/// hug-width node whose intrinsic width depends on height.
+pub fn row_has_w_dep(d: &slab.Decl, l: &slab.Laid, first: u32) -> bool {
+    var ch: u32 = first;
+    while ch != slab.NO_NODE {
+        const cu: usize = ch as usize;
+        if d.kind.get(cu) != slab.NodeKind.Overlay
+            && d.w.get(cu) == sty.Sizing.Hug
+            && has_w_dep_h(l, ch as u64)
+        {
+            return true;
+        }
+        ch = d.next_sibling.get(cu as usize);
+    }
+    return false;
+}
+
+/// Lowercases an ASCII scalar; other scalars are left unchanged.
+pub fn lower_ascii(c: u32) -> u32 {
+    if c >= 65 && c <= 90 {
+        return c + 32;
+    }
+    return c;
+}

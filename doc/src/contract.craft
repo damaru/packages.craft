@@ -1,0 +1,90 @@
+// contract.craft — port of the upstream ui/doc/contract.
+//
+// The value types that cross the package boundary: selections, byte spans,
+// edit intents, committed splice records and undo/redo limits.
+//
+// Port note: in Upstream `contract` (upstream) and `doc` (upstream) share one namespace, so
+// `Document`/`EditorSession` could sit next to these types while calling into
+// `doc` (upstream). Craft rejects import cycles, so the leaf types live here and the
+// document engine (Document, EditorSession, undo/redo storage, offset remapping
+// and the `boundary` / `remap_*` entry points) lives in `doc.craft`, which
+// includes this module. Every public name and semantic is preserved.
+
+use derive = include(std/derive.craft);
+use text = include(std/str.craft);
+
+/// Committed UTF-8 only. Marked text, fonts, hit testing and OS policies live outside.
+pub struct Selection {
+    pub anchor: u64,
+    pub caret: u64,
+}
+derive.derive_eq(Selection);
+
+/// Lower UTF-8 byte offset of `s`; reversed selections (`anchor > caret`) are legal.
+pub fn Selection.start(s: Selection) -> u64 {
+    if s.anchor < s.caret {
+        return s.anchor;
+    }
+    return s.caret;
+}
+
+/// Upper UTF-8 byte offset of `s`; reversed selections (`anchor > caret`) are legal.
+pub fn Selection.end(s: Selection) -> u64 {
+    if s.anchor > s.caret {
+        return s.anchor;
+    }
+    return s.caret;
+}
+
+/// Returns `true` when `s` is a collapsed caret (`anchor == caret`).
+pub fn Selection.is_empty(s: Selection) -> bool {
+    return s.anchor == s.caret;
+}
+
+/// Half-open UTF-8 byte span `[start, end)` in a `Document`.
+pub struct ByteSpan {
+    pub start: u64,
+    pub end: u64,
+}
+derive.derive_eq(ByteSpan);
+
+/// Byte length of `span` (`0` when empty or inverted).
+pub fn ByteSpan.len(span: ByteSpan) -> u64 {
+    if span.end > span.start {
+        return span.end - span.start;
+    }
+    return 0 as u64;
+}
+
+pub enum Edge {
+    Before,
+    After,
+}
+
+/// Byte offsets in the pre-edit document. Reversed selections are legal.
+pub enum Edit {
+    Replace(Selection, text.String),
+    Undo,
+    Redo,
+}
+
+/// One committed splice. `rev` names the resulting document, including after undo/redo.
+pub struct EditDelta {
+    pub at: u64,
+    pub deleted_len: u64,
+    pub inserted_len: u64,
+    pub rev: u64,
+}
+derive.derive_eq(EditDelta);
+
+pub struct HistoryLimit {
+    pub edits: u64,
+    pub bytes: u64,
+}
+
+/// The default limit: at most 64 edits and 1 MiB of retained undo bytes.
+/// Craft has no struct field defaults, so Upstream's `HistoryLimit { }` default
+/// literal becomes this explicit constructor.
+pub fn HistoryLimit.new() -> HistoryLimit {
+    return HistoryLimit { edits: 64, bytes: 1048576 };
+}

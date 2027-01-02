@@ -1,0 +1,748 @@
+// style.craft — typed whole-cell layout and styling vocabulary.
+//
+// Port of the upstream tui/style (plus the small `InkPen` from the upstream theme and the
+// `Cut` / `TextAlign` enums from pkg/ui/tokens that `TextOptions` references).
+//
+// These are the flat, value-typed option structs callers pass to the view builders:
+// `Sizing`, `Insets`, `Style`, `Box`, `Scroll`, `Overlay`, and the leaf `*Options`.
+//
+// Port notes (Upstream -> Craft):
+//   * Upstream structs carry field defaults (`pub top: u8 = 0`) and support struct-spread
+//     (`.{ width: .Fill, ..base }`). Craft structs have neither, so every literal spells out
+//     all fields and a private `*_base()` constructor plus field mutation replaces spread.
+//   * Upstream enum variants with named fields (`Fixed { cells: u16 }`) become Craft positional
+//     variants (`Fixed(u16)`).
+//   * `Border.to_term` maps to `terminal.Border` (pkg/terminal/src/border.craft), a minimal
+//     port of the Upstream enum; the partial tui borders fold to `Thick`, everything else to
+//     `Single`, exactly as in Upstream.
+
+use derive = include(std/derive.craft);
+use color = include(../tokens/src/cell_bits.craft);
+use term_border = include(../terminal/src/border.craft);
+
+// ---- enums ------------------------------------------------------------------
+
+// Visual emphasis level for buttons and compact action pills (`Secondary` by default).
+pub enum Emphasis {
+    Secondary,
+    Primary,
+}
+
+// Orientation for 1-cell dividers.
+pub enum Axis {
+    Horizontal,
+    Vertical,
+}
+
+// Border glyph style drawn around or along edges of a node.
+pub enum Border {
+    None,
+    Single,
+    Rounded,
+    Double,
+    Thick,
+    LeftThick,
+    LeftThin,
+    SplitThick,
+    TopThin,
+}
+
+// Converts `b` to `terminal.Border` (defaults to `Single` for everything else).
+pub fn Border.to_term(b: Border) -> term_border.Border {
+    return match b {
+        Border.Rounded => { term_border.Border.Rounded }
+        Border.Double => { term_border.Border.Double }
+        Border.Thick => { term_border.Border.Thick }
+        Border.LeftThick => { term_border.Border.Thick }
+        Border.SplitThick => { term_border.Border.Thick }
+        _ => { term_border.Border.Single }
+    };
+}
+
+// Whether `b` draws only a subset of sides (`LeftThick`, `LeftThin`, `SplitThick`, `TopThin`).
+pub fn Border.is_partial(b: Border) -> bool {
+    return match b {
+        Border.LeftThick => { true }
+        Border.LeftThin => { true }
+        Border.SplitThick => { true }
+        Border.TopThin => { true }
+        _ => { false }
+    };
+}
+
+// Returns the `(top, right, bottom, left)` cell thicknesses occupied by `b`.
+pub fn Border.insets(b: Border) -> Insets {
+    return match b {
+        Border.None => { Insets.zero() }
+        Border.LeftThick => { Insets { top: 0, right: 0, bottom: 0, left: 1 } }
+        Border.LeftThin => { Insets { top: 0, right: 0, bottom: 0, left: 1 } }
+        Border.SplitThick => { Insets { top: 0, right: 1, bottom: 0, left: 1 } }
+        Border.TopThin => { Insets { top: 1, right: 0, bottom: 0, left: 0 } }
+        _ => { Insets.all(1) }
+    };
+}
+
+// Cross-axis alignment of children inside a container.
+pub enum Align {
+    Stretch,
+    Start,
+    Center,
+    End,
+}
+
+// Main-axis distribution of children when extra room remains.
+pub enum Justify {
+    Start,
+    Center,
+    End,
+    SpaceBetween,
+    SpaceAround,
+}
+
+// Viewport anchor mode for an `Overlay` container.
+pub enum Anchor {
+    Center,
+    TopCenter,
+    TopRight,
+    Right,
+    Absolute,
+}
+
+// Whole-cell sizing along one axis. (`Fixed`, `FillWeight`, `Percent` carry payloads.)
+pub enum Sizing {
+    Hug,
+    Fixed(u16),
+    Fill,
+    FillWeight(u8),
+    Percent(u8),
+}
+derive.derive_eq(Sizing);
+
+pub fn Sizing.hug() -> Sizing {
+    return Sizing.Hug;
+}
+
+pub fn Sizing.fixed(cells: u16) -> Sizing {
+    return Sizing.Fixed(cells);
+}
+
+pub fn Sizing.fill() -> Sizing {
+    return Sizing.Fill;
+}
+
+pub fn Sizing.fill_weight(weight: u8) -> Sizing {
+    return Sizing.FillWeight(weight);
+}
+
+pub fn Sizing.percent(percent: u8) -> Sizing {
+    return Sizing.Percent(percent);
+}
+
+// Text truncation side (from `ui.tokens.Cut`).
+pub enum Cut {
+    Right,
+    Left,
+    Middle,
+}
+
+// Horizontal text alignment (from `ui.tokens.TextAlign`).
+pub enum TextAlign {
+    Start,
+    Center,
+    End,
+}
+
+// Per-side padding or border thickness in whole terminal cells.
+pub struct Insets {
+    pub top: u8,
+    pub right: u8,
+    pub bottom: u8,
+    pub left: u8,
+}
+derive.derive_eq(Insets);
+
+pub fn Insets.zero() -> Insets {
+    return Insets { top: 0, right: 0, bottom: 0, left: 0 };
+}
+
+pub fn Insets.all(cells: u8) -> Insets {
+    return Insets { top: cells, right: cells, bottom: cells, left: cells };
+}
+
+pub fn Insets.xy(horizontal: u8, vertical: u8) -> Insets {
+    return Insets { top: vertical, right: horizontal, bottom: vertical, left: horizontal };
+}
+
+pub fn Insets.x(horizontal: u8) -> Insets {
+    return Insets { top: 0, right: horizontal, bottom: 0, left: horizontal };
+}
+
+pub fn Insets.y(vertical: u8) -> Insets {
+    return Insets { top: vertical, right: 0, bottom: vertical, left: 0 };
+}
+
+// Packed text pen (color + ATTR_* bits) pre-resolved for the terminal's color depth.
+// (From the upstream theme; the full `Theme` resolver needs pkg/terminal and is not ported.)
+pub struct InkPen {
+    pub foreground: color.PackedColor,
+    pub attributes: u16,
+}
+derive.derive_eq(InkPen);
+
+pub fn InkPen.default() -> InkPen {
+    return InkPen { foreground: color.PackedColor.default(), attributes: 0 };
+}
+
+// ---- Style --------------------------------------------------------------------
+
+// Inline text and ink style passed to `span`, `badge`, and `input_span`.
+// The boolean flags are OR'd with `attributes` when emitted; equality compares the resolved mask.
+pub struct Style {
+    pub foreground: color.PackedColor,
+    pub background: color.PackedColor,
+    pub attributes: u16,
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub reverse: bool,
+    pub strike: bool,
+}
+
+fn style_base() -> Style {
+    return Style {
+        foreground: color.PackedColor.default(),
+        background: color.PackedColor.default(),
+        attributes: 0,
+        bold: false,
+        dim: false,
+        italic: false,
+        underline: false,
+        reverse: false,
+        strike: false,
+    };
+}
+
+pub fn Style.plain() -> Style {
+    return style_base();
+}
+
+pub fn Style.from_pen(pen: InkPen) -> Style {
+    var s: Style = style_base();
+    s.foreground = pen.foreground;
+    s.attributes = pen.attributes;
+    return s;
+}
+
+// The resolved attribute mask: `attributes` OR'd with the boolean emphasis flags.
+pub fn Style.resolved_attributes(s: Style) -> u16 {
+    var attrs: u16 = s.attributes;
+    if s.bold {
+        attrs = attrs | color.ATTR_BOLD;
+    }
+    if s.dim {
+        attrs = attrs | color.ATTR_DIM;
+    }
+    if s.italic {
+        attrs = attrs | color.ATTR_ITALIC;
+    }
+    if s.underline {
+        attrs = attrs | color.ATTR_UNDERLINE;
+    }
+    if s.reverse {
+        attrs = attrs | color.ATTR_REVERSE;
+    }
+    if s.strike {
+        attrs = attrs | color.ATTR_STRIKE;
+    }
+    return attrs;
+}
+
+// Semantic equality (compares the resolved mask, not the raw flags).
+pub fn Style.equal(a: Style, b: Style) -> bool {
+    return a.foreground.raw == b.foreground.raw
+        && a.background.raw == b.background.raw
+        && Style.resolved_attributes(a) == Style.resolved_attributes(b);
+}
+
+// ---- Leaf option structs ------------------------------------------------------
+
+// Flat sizing, wrapping, truncation, alignment, and ink options for text leaves.
+pub struct TextOptions {
+    pub foreground: color.PackedColor,
+    pub background: color.PackedColor,
+    pub width: Sizing,
+    pub height: Sizing,
+    pub attributes: u16,
+    pub cut: Cut,
+    pub align: TextAlign,
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub reverse: bool,
+    pub strike: bool,
+    pub wrap: bool,
+}
+
+pub fn TextOptions.resolved_attributes(o: TextOptions) -> u16 {
+    var attrs: u16 = o.attributes;
+    if o.bold {
+        attrs = attrs | color.ATTR_BOLD;
+    }
+    if o.dim {
+        attrs = attrs | color.ATTR_DIM;
+    }
+    if o.italic {
+        attrs = attrs | color.ATTR_ITALIC;
+    }
+    if o.underline {
+        attrs = attrs | color.ATTR_UNDERLINE;
+    }
+    if o.reverse {
+        attrs = attrs | color.ATTR_REVERSE;
+    }
+    if o.strike {
+        attrs = attrs | color.ATTR_STRIKE;
+    }
+    return attrs;
+}
+
+pub fn TextOptions.equal(a: TextOptions, b: TextOptions) -> bool {
+    return a.foreground.raw == b.foreground.raw
+        && a.background.raw == b.background.raw
+        && a.width == b.width
+        && a.height == b.height
+        && TextOptions.resolved_attributes(a) == TextOptions.resolved_attributes(b)
+        && a.cut == b.cut
+        && a.align == b.align
+        && a.wrap == b.wrap;
+}
+
+// Projects a `TextOptions` back onto a `Style` (resolved attributes, hug-independent).
+pub fn TextOptions.to_style(o: TextOptions) -> Style {
+    var s: Style = style_base();
+    s.foreground = o.foreground;
+    s.background = o.background;
+    s.attributes = TextOptions.resolved_attributes(o);
+    return s;
+}
+
+// Flat options for `divider`.
+pub struct DividerOptions {
+    pub foreground: color.PackedColor,
+    pub background: color.PackedColor,
+    pub attributes: u16,
+    pub border: Border,
+    pub axis: Axis,
+}
+derive.derive_eq(DividerOptions);
+
+// Flat options for `button`.
+pub struct ButtonOptions {
+    pub foreground: color.PackedColor,
+    pub background: color.PackedColor,
+    pub border_color: color.PackedColor,
+    pub padding: Insets,
+    pub width: Sizing,
+    pub attributes: u16,
+    pub border: Border,
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub reverse: bool,
+    pub strike: bool,
+    pub emphasis: Emphasis,
+    pub disabled: bool,
+}
+
+pub fn ButtonOptions.resolved_attributes(o: ButtonOptions) -> u16 {
+    var attrs: u16 = o.attributes;
+    if o.bold {
+        attrs = attrs | color.ATTR_BOLD;
+    }
+    if o.dim {
+        attrs = attrs | color.ATTR_DIM;
+    }
+    if o.italic {
+        attrs = attrs | color.ATTR_ITALIC;
+    }
+    if o.underline {
+        attrs = attrs | color.ATTR_UNDERLINE;
+    }
+    if o.reverse {
+        attrs = attrs | color.ATTR_REVERSE;
+    }
+    if o.strike {
+        attrs = attrs | color.ATTR_STRIKE;
+    }
+    return attrs;
+}
+
+pub fn ButtonOptions.equal(a: ButtonOptions, b: ButtonOptions) -> bool {
+    return a.foreground.raw == b.foreground.raw
+        && a.background.raw == b.background.raw
+        && a.border_color.raw == b.border_color.raw
+        && a.padding == b.padding
+        && a.width == b.width
+        && ButtonOptions.resolved_attributes(a) == ButtonOptions.resolved_attributes(b)
+        && a.border == b.border
+        && a.emphasis == b.emphasis
+        && a.disabled == b.disabled;
+}
+
+// Flat options for `progress` (`permille` in `0..=1000` for integer smoothness).
+pub struct ProgressOptions {
+    pub foreground: color.PackedColor,
+    pub background: color.PackedColor,
+    pub track_color: color.PackedColor,
+    pub width: Sizing,
+    pub attributes: u16,
+    pub permille: u16,
+}
+derive.derive_eq(ProgressOptions);
+
+// Flat options for `canvas` (caller draws directly after layout).
+pub struct CanvasOptions {
+    pub background: color.PackedColor,
+    pub tag: u32,
+    pub width: Sizing,
+    pub height: Sizing,
+    pub focusable: bool,
+}
+derive.derive_eq(CanvasOptions);
+
+// Flat options for `input_box` (rendered text box with optional hardware cursor position).
+pub struct InputOptions {
+    pub foreground: color.PackedColor,
+    pub background: color.PackedColor,
+    pub border_color: color.PackedColor,
+    pub placeholder_color: color.PackedColor,
+    pub padding: Insets,
+    pub cursor_col: u32,
+    pub cursor_row: u32,
+    pub scroll_x: u32,
+    pub scroll_y: u32,
+    pub width: Sizing,
+    pub height: Sizing,
+    pub attributes: u16,
+    pub border: Border,
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub reverse: bool,
+    pub strike: bool,
+    pub multiline: bool,
+    pub is_placeholder: bool,
+    pub disabled: bool,
+}
+
+pub fn InputOptions.resolved_attributes(o: InputOptions) -> u16 {
+    var attrs: u16 = o.attributes;
+    if o.bold {
+        attrs = attrs | color.ATTR_BOLD;
+    }
+    if o.dim {
+        attrs = attrs | color.ATTR_DIM;
+    }
+    if o.italic {
+        attrs = attrs | color.ATTR_ITALIC;
+    }
+    if o.underline {
+        attrs = attrs | color.ATTR_UNDERLINE;
+    }
+    if o.reverse {
+        attrs = attrs | color.ATTR_REVERSE;
+    }
+    if o.strike {
+        attrs = attrs | color.ATTR_STRIKE;
+    }
+    return attrs;
+}
+
+pub fn InputOptions.equal(a: InputOptions, b: InputOptions) -> bool {
+    return a.foreground.raw == b.foreground.raw
+        && a.background.raw == b.background.raw
+        && a.border_color.raw == b.border_color.raw
+        && a.placeholder_color.raw == b.placeholder_color.raw
+        && a.padding == b.padding
+        && a.cursor_col == b.cursor_col
+        && a.cursor_row == b.cursor_row
+        && a.scroll_x == b.scroll_x
+        && a.scroll_y == b.scroll_y
+        && a.width == b.width
+        && a.height == b.height
+        && InputOptions.resolved_attributes(a) == InputOptions.resolved_attributes(b)
+        && a.border == b.border
+        && a.multiline == b.multiline
+        && a.is_placeholder == b.is_placeholder
+        && a.disabled == b.disabled;
+}
+
+// ---- container option structs -------------------------------------------------
+
+// Projects a `Style` onto the text-leaf options (hug sizing, start alignment, right cut).
+pub fn Style.to_text(s: Style) -> TextOptions {
+    return TextOptions {
+        foreground: s.foreground,
+        background: s.background,
+        width: Sizing.Hug,
+        height: Sizing.Hug,
+        attributes: Style.resolved_attributes(s),
+        cut: Cut.Right,
+        align: TextAlign.Start,
+        bold: false,
+        dim: false,
+        italic: false,
+        underline: false,
+        reverse: false,
+        strike: false,
+        wrap: false,
+    };
+}
+
+// Flat layout and surface options for `box`, `row`, `col`, `kit.panel`, and `kit.card`.
+// Defaults to hug sizing with stretch alignment so nested stacks hug their contents.
+pub struct Box {
+    pub background: color.PackedColor,
+    pub hover_background: color.PackedColor,
+    pub border_color: color.PackedColor,
+    pub padding: Insets,
+    pub width: Sizing,
+    pub height: Sizing,
+    pub min_width: u16,
+    pub max_width: u16,
+    pub min_height: u16,
+    pub max_height: u16,
+    pub gap: u8,
+    pub align: Align,
+    pub justify: Justify,
+    pub border: Border,
+    pub clip: bool,
+    pub focusable: bool,
+    pub selected: bool,
+}
+derive.derive_eq(Box);
+
+fn box_base() -> Box {
+    return Box {
+        background: color.PackedColor.default(),
+        hover_background: color.PackedColor.default(),
+        border_color: color.PackedColor.default(),
+        padding: Insets.zero(),
+        width: Sizing.Hug,
+        height: Sizing.Hug,
+        min_width: 0,
+        max_width: 65535,
+        min_height: 0,
+        max_height: 65535,
+        gap: 0,
+        align: Align.Stretch,
+        justify: Justify.Start,
+        border: Border.None,
+        clip: false,
+        focusable: false,
+        selected: false,
+    };
+}
+
+pub fn Box.hug() -> Box {
+    return box_base();
+}
+
+pub fn Box.fill() -> Box {
+    var b: Box = box_base();
+    b.width = Sizing.Fill;
+    b.height = Sizing.Fill;
+    return b;
+}
+
+pub fn Box.fixed(width: u16, height: u16) -> Box {
+    var b: Box = box_base();
+    b.width = Sizing.Fixed(width);
+    b.height = Sizing.Fixed(height);
+    return b;
+}
+
+pub fn Box.row(gap: u8) -> Box {
+    var b: Box = box_base();
+    b.gap = gap;
+    b.align = Align.Center;
+    return b;
+}
+
+pub fn Box.to_scroll(b: Box) -> Scroll {
+    return Scroll {
+        background: b.background,
+        border_color: b.border_color,
+        padding: b.padding,
+        offset_x: 0,
+        offset_y: 0,
+        width: b.width,
+        height: b.height,
+        min_width: b.min_width,
+        max_width: b.max_width,
+        min_height: b.min_height,
+        max_height: b.max_height,
+        gap: b.gap,
+        align: b.align,
+        justify: b.justify,
+        border: b.border,
+        focusable: b.focusable,
+        selected: b.selected,
+        scrollbar: true,
+    };
+}
+
+pub fn Box.to_overlay(b: Box) -> Overlay {
+    return Overlay {
+        background: b.background,
+        border_color: b.border_color,
+        padding: b.padding,
+        width: b.width,
+        height: b.height,
+        min_width: b.min_width,
+        max_width: b.max_width,
+        min_height: b.min_height,
+        max_height: b.max_height,
+        offset_x: 0,
+        offset_y: 0,
+        gap: b.gap,
+        align: b.align,
+        justify: b.justify,
+        border: b.border,
+        anchor: Anchor.Center,
+        backdrop_alpha: 0,
+        focusable: b.focusable,
+        selected: b.selected,
+        backdrop: true,
+        trap_focus: true,
+    };
+}
+
+// Flat layout, surface, and scroll viewport options for scroll containers.
+// Scroll containers always clip their children.
+pub struct Scroll {
+    pub background: color.PackedColor,
+    pub border_color: color.PackedColor,
+    pub padding: Insets,
+    pub offset_x: u32,
+    pub offset_y: u32,
+    pub width: Sizing,
+    pub height: Sizing,
+    pub min_width: u16,
+    pub max_width: u16,
+    pub min_height: u16,
+    pub max_height: u16,
+    pub gap: u8,
+    pub align: Align,
+    pub justify: Justify,
+    pub border: Border,
+    pub focusable: bool,
+    pub selected: bool,
+    pub scrollbar: bool,
+}
+derive.derive_eq(Scroll);
+
+pub fn Scroll.to_box(s: Scroll) -> Box {
+    return Box {
+        background: s.background,
+        hover_background: color.PackedColor.default(),
+        border_color: s.border_color,
+        padding: s.padding,
+        width: s.width,
+        height: s.height,
+        min_width: s.min_width,
+        max_width: s.max_width,
+        min_height: s.min_height,
+        max_height: s.max_height,
+        gap: s.gap,
+        align: s.align,
+        justify: s.justify,
+        border: s.border,
+        clip: true,
+        focusable: s.focusable,
+        selected: s.selected,
+    };
+}
+
+// Flat layout, surface, anchoring, backdrop, and focus-trap options for overlay containers.
+// Overlay containers always clip their children.
+pub struct Overlay {
+    pub background: color.PackedColor,
+    pub border_color: color.PackedColor,
+    pub padding: Insets,
+    pub width: Sizing,
+    pub height: Sizing,
+    pub min_width: u16,
+    pub max_width: u16,
+    pub min_height: u16,
+    pub max_height: u16,
+    pub offset_x: i16,
+    pub offset_y: i16,
+    pub gap: u8,
+    pub align: Align,
+    pub justify: Justify,
+    pub border: Border,
+    pub anchor: Anchor,
+    pub backdrop_alpha: u8,
+    pub focusable: bool,
+    pub selected: bool,
+    pub backdrop: bool,
+    pub trap_focus: bool,
+}
+derive.derive_eq(Overlay);
+
+/// The all-defaults `Overlay` (Upstream's `tui.Overlay {}`): hug sizing, no
+/// border, centered anchor, backdrop dimming and the focus trap on. Added
+/// for the P11.2 kit dialog port, which mirrors Upstream's `Overlay {}` field
+/// defaults (Craft structs have no field defaults).
+pub fn Overlay.default() -> Overlay {
+    return Overlay {
+        background: color.PackedColor.default(),
+        border_color: color.PackedColor.default(),
+        padding: Insets.zero(),
+        width: Sizing.Hug,
+        height: Sizing.Hug,
+        min_width: 0,
+        max_width: 65535,
+        min_height: 0,
+        max_height: 65535,
+        offset_x: 0,
+        offset_y: 0,
+        gap: 0,
+        align: Align.Stretch,
+        justify: Justify.Start,
+        border: Border.None,
+        anchor: Anchor.Center,
+        backdrop_alpha: 0,
+        focusable: false,
+        selected: false,
+        backdrop: true,
+        trap_focus: true,
+    };
+}
+
+pub fn Overlay.to_box(o: Overlay) -> Box {
+    return Box {
+        background: o.background,
+        hover_background: color.PackedColor.default(),
+        border_color: o.border_color,
+        padding: o.padding,
+        width: o.width,
+        height: o.height,
+        min_width: o.min_width,
+        max_width: o.max_width,
+        min_height: o.min_height,
+        max_height: o.max_height,
+        gap: o.gap,
+        align: o.align,
+        justify: o.justify,
+        border: o.border,
+        clip: true,
+        focusable: o.focusable,
+        selected: o.selected,
+    };
+}

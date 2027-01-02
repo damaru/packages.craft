@@ -1,0 +1,119 @@
+// area.craft — port of the upstream ui/tokens/area.
+// A whole-cell integer rectangle (x..x+w, y..y+h) with origin at the top left.
+
+use derive = include(std/derive.craft);
+
+fn umin(a: u64, b: u64) -> u64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+fn umax(a: u64, b: u64) -> u64 {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+pub struct Area {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+}
+derive.derive_eq(Area);
+
+pub fn Area.zero() -> Area {
+    return Area { x: 0, y: 0, w: 0, h: 0 };
+}
+
+pub fn Area.new(x: u16, y: u16, w: u16, h: u16) -> Area {
+    return Area { x: x, y: y, w: w, h: h };
+}
+
+pub fn Area.is_empty(a: Area) -> bool {
+    return a.w == 0 || a.h == 0;
+}
+
+// Right edge (exclusive), computed in u64 to avoid u16 overflow.
+pub fn Area.right(a: Area) -> u64 {
+    return (a.x as u64) + (a.w as u64);
+}
+
+// Bottom edge (exclusive), computed in u64 to avoid u16 overflow.
+pub fn Area.bottom(a: Area) -> u64 {
+    return (a.y as u64) + (a.h as u64);
+}
+
+// Whether cell (col, row) lies inside a.
+pub fn Area.contains(a: Area, col: u64, row: u64) -> bool {
+    return col >= (a.x as u64) && row >= (a.y as u64) && col < Area.right(a) && row < Area.bottom(a);
+}
+
+// Returns a shrunk by px horizontally and py vertically on each side, clamping to empty.
+pub fn Area.inset(a: Area, px: u16, py: u16) -> Area {
+    const dx: u64 = (px as u64) * 2;
+    const dy: u64 = (py as u64) * 2;
+    const raw_nx: u64 = (a.x as u64) + (px as u64);
+    const raw_ny: u64 = (a.y as u64) + (py as u64);
+    var nw: u64 = 0;
+    if raw_nx <= 65535 && (a.w as u64) > dx {
+        nw = (a.w as u64) - dx;
+    }
+    var nh: u64 = 0;
+    if raw_ny <= 65535 && (a.h as u64) > dy {
+        nh = (a.h as u64) - dy;
+    }
+    const nx: u64 = umin(raw_nx, 65535);
+    const ny: u64 = umin(raw_ny, 65535);
+    return Area { x: nx as u16, y: ny as u16, w: nw as u16, h: nh as u16 };
+}
+
+// Intersection of two whole-cell rectangles, or Area.zero() when disjoint.
+pub fn Area.intersect(a: Area, b: Area) -> Area {
+    const x0: u64 = umax(a.x as u64, b.x as u64);
+    const y0: u64 = umax(a.y as u64, b.y as u64);
+    const x1: u64 = umin(Area.right(a), Area.right(b));
+    const y1: u64 = umin(Area.bottom(a), Area.bottom(b));
+    if x1 <= x0 || y1 <= y0 {
+        return Area.zero();
+    }
+    return Area { x: x0 as u16, y: y0 as u16, w: (x1 - x0) as u16, h: (y1 - y0) as u16 };
+}
+
+// Splits a horizontally into a left slice of width at most left_w and the remaining right
+// slice after gap columns.
+pub fn Area.split_left(a: Area, left_w: u16, gap: u16) -> (Area, Area) {
+    const aw: u64 = a.w as u64;
+    const lw: u64 = umin(aw, left_w as u64);
+    const skip: u64 = umin(aw, lw + (gap as u64));
+    const raw_rx: u64 = (a.x as u64) + skip;
+    const rx: u64 = umin(raw_rx, 65535);
+    var rw: u64 = 0;
+    if raw_rx <= 65535 {
+        rw = aw - skip;
+    }
+    return (
+        Area { x: a.x, y: a.y, w: lw as u16, h: a.h },
+        Area { x: rx as u16, y: a.y, w: rw as u16, h: a.h },
+    );
+}
+
+// Splits a vertically into a top slice of height at most top_h and the remaining bottom slice.
+pub fn Area.split_top(a: Area, top_h: u16, gap: u16) -> (Area, Area) {
+    const ah: u64 = a.h as u64;
+    const th: u64 = umin(ah, top_h as u64);
+    const skip: u64 = umin(ah, th + (gap as u64));
+    const raw_ry: u64 = (a.y as u64) + skip;
+    const ry: u64 = umin(raw_ry, 65535);
+    var rh: u64 = 0;
+    if raw_ry <= 65535 {
+        rh = ah - skip;
+    }
+    return (
+        Area { x: a.x, y: a.y, w: a.w, h: th as u16 },
+        Area { x: a.x, y: ry as u16, w: a.w, h: rh as u16 },
+    );
+}

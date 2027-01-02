@@ -1,0 +1,67 @@
+// border.craft — terminal box-drawing border styles.
+//
+// Minimal port of the `Border` enum and `border_glyphs` mapping from
+// the upstream terminal/cell (the full cell model lands in P2.1).
+// `tui/style` (upstream)'s `Border.to_term` converts to this type.
+
+// Box-drawing line weight and corner style.
+pub enum Border {
+    Single,
+    Rounded,
+    Double,
+    Thick,
+}
+
+// Unicode box-drawing scalars (`U+2500..U+2570`) for a `Border` variant,
+// including tees and cross.
+pub struct BorderGlyphs {
+    pub top_left: u32,
+    pub top_right: u32,
+    pub bottom_left: u32,
+    pub bottom_right: u32,
+    pub horizontal: u32,
+    pub vertical: u32,
+    pub tee_left: u32,
+    pub tee_right: u32,
+    pub tee_top: u32,
+    pub tee_bottom: u32,
+    pub cross: u32,
+}
+
+// Unicode box-drawing code points for `Single`, `Rounded`, `Double`, and `Thick` borders.
+pub fn glyphs(b: Border) -> BorderGlyphs {
+    return match b {
+        Border.Single => {
+            BorderGlyphs {
+                top_left: 0x250c, top_right: 0x2510, bottom_left: 0x2514, bottom_right: 0x2518,
+                horizontal: 0x2500, vertical: 0x2502,
+                tee_left: 0x251c, tee_right: 0x2524, tee_top: 0x252c, tee_bottom: 0x2534,
+                cross: 0x253c,
+            }
+        }
+        Border.Rounded => {
+            BorderGlyphs {
+                top_left: 0x256d, top_right: 0x256e, bottom_left: 0x2570, bottom_right: 0x256f,
+                horizontal: 0x2500, vertical: 0x2502,
+                tee_left: 0x251c, tee_right: 0x2524, tee_top: 0x252c, tee_bottom: 0x2534,
+                cross: 0x253c,
+            }
+        }
+        Border.Double => {
+            BorderGlyphs {
+                top_left: 0x2554, top_right: 0x2557, bottom_left: 0x255a, bottom_right: 0x255d,
+                horizontal: 0x2550, vertical: 0x2551,
+                tee_left: 0x2560, tee_right: 0x2564, tee_top: 0x2566, tee_bottom: 0x2569,
+                cross: 0x256c,
+            }
+        }
+        Border.Thick => {
+            BorderGlyphs {
+                top_left: 0x250f, top_right: 0x2513, bottom_left: 0x2517, bottom_right: 0x251b,
+                horizontal: 0x2501, vertical: 0x2503,
+                tee_left: 0x2523, tee_right: 0x252b, tee_top: 0x2533, tee_bottom: 0x253b,
+                cross: 0x254b,
+            }
+        }
+    };
+}

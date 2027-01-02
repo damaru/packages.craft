@@ -1,0 +1,413 @@
+// p3_bidi.craft — P3.5 demo: UAX #9 bidirectional level resolution and
+// visual reordering (bidi.craft, task P3.5).
+//
+// Drives the ported `bidi` (upstream) public surface over LTR, RTL, and
+// mixed-direction strings (Latin + Hebrew + Arabic + European and Arabic-Indic
+// digits + override/isolate controls): packs every scalar with `bidi_class` /
+// `bidi_pack_class` / `bidi_is_isolate_formatter`, resolves implicit embedding
+// levels with `bidi_resolve_implicit_in_place` (W1..W7, N1..N2, I1..I2, L1),
+// then coalesces and L2-reorders into `BidiRun`s with
+// `bidi_coalesce_and_reorder`. Expected levels, runs, and visual column orders
+// are taken from the upstream vt/bidi_tests (the behavioural reference
+// for `ui.tokens.bidi`). Prints PASS and exits 0, or prints FAIL lines and
+// exits non-zero.
+
+use io = include(std/io.craft);
+use vec = include(std/vec.craft);
+use bidi = include(../tokens/src/bidi.craft);
+
+// Labelled check: prints FAIL with the label when `ok` is false.
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+// ---- pipeline helpers ------------------------------------------------------------
+
+/// Pack one scalar the way pkg/vt's `bidi_resolve_levels` does: the raw UAX #9
+/// class plus the `L1` reset flag for isolate formatters (`U+2066..=U+2069`).
+fn pack_cp(cp: u32) -> u8 {
+    return bidi.bidi_pack_class(bidi.bidi_class(cp), bidi.bidi_is_isolate_formatter(cp));
+}
+
+/// The packed-class entry buffer for `cps` (resolver input).
+fn packed(cps: []u32) -> vec.Vec(u8) {
+    var levels: vec.Vec(u8) = vec.Vec(u8).new();
+    var i: usize = 0;
+    while i < cps.len() {
+        levels.push(pack_cp(cps[i]));
+        i = i + 1;
+    }
+    return levels;
+}
+
+fn lvls_eq(got: ^vec.Vec(u8), want: []u8) -> bool {
+    if got.len() != want.len() {
+        return false;
+    }
+    var i: usize = 0;
+    while i < want.len() {
+        if got.get(i) != want[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn runs_eq(
+    got: ^vec.Vec(bidi.BidiRun),
+    starts: []u64,
+    lens: []u64,
+    lvls: []u8,
+) -> bool {
+    if got.len() != starts.len() {
+        return false;
+    }
+    if starts.len() != lens.len() || starts.len() != lvls.len() {
+        return false;
+    }
+    var i: usize = 0;
+    while i < starts.len() {
+        const r: bidi.BidiRun = got.get(i);
+        if r.start != starts[i] || r.len != lens[i] || r.level != lvls[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn cols_eq(got: ^vec.Vec(u64), want: []u64) -> bool {
+    if got.len() != want.len() {
+        return false;
+    }
+    var i: usize = 0;
+    while i < want.len() {
+        if got.get(i) != want[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// The logical codepoint index of every visual column, left to right, derived
+/// from the reordered runs: an LTR run emits its range forward, an RTL run
+/// (odd level) emits it reversed — the same derivation pkg/vt's
+/// `bidi_reorder_line` performs over `bidi_coalesce_and_reorder` output.
+fn visual_cols(runs: ^vec.Vec(bidi.BidiRun)) -> vec.Vec(u64) {
+    var cols: vec.Vec(u64) = vec.Vec(u64).new();
+    var i: usize = 0;
+    while i < runs.len() {
+        const r: bidi.BidiRun = runs.get(i);
+        if bidi.BidiRun.is_rtl(r) {
+            var cur: u64 = r.start + r.len;
+            while cur > r.start {
+                cur = cur - 1;
+                cols.push(cur);
+            }
+        } else {
+            var c: u64 = r.start;
+            const stop: u64 = r.start + r.len;
+            while c < stop {
+                cols.push(c);
+                c = c + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return cols;
+}
+
+/// Resolve `cps` at base direction `base_rtl`, coalesce + L2-reorder into runs,
+/// and assert resolved levels, run layout, and visual column order against the
+/// Upstream-derived expectations. Returns the number of failed checks.
+fn check_case(
+    name: str,
+    cps: []u32,
+    base_rtl: bool,
+    want_lvls: []u8,
+    want_starts: []u64,
+    want_lens: []u64,
+    want_run_lvls: []u8,
+    want_cols: []u64,
+) -> u32 {
+    var f: u32 = 0;
+    var levels: vec.Vec(u8) = packed(cps);
+    bidi.bidi_resolve_implicit_in_place(^levels, base_rtl);
+    if !lvls_eq(^levels, want_lvls) {
+        io.println("FAIL:", name, "- resolved levels");
+        f = f + 1;
+    }
+    var runs: vec.Vec(bidi.BidiRun) = vec.Vec(bidi.BidiRun).new();
+    bidi.bidi_coalesce_and_reorder(^levels, ^runs);
+    if !runs_eq(^runs, want_starts, want_lens, want_run_lvls) {
+        io.println("FAIL:", name, "- coalesced runs");
+        f = f + 1;
+    }
+    var cols: vec.Vec(u64) = visual_cols(^runs);
+    if !cols_eq(^cols, want_cols) {
+        io.println("FAIL:", name, "- visual order");
+        f = f + 1;
+    }
+    return f;
+}
+
+// ---- cases ---------------------------------------------------------------------------
+
+fn check_all() -> u32 {
+    var f: u32 = 0;
+
+    // Constants and run-level parity (mirrors upstream vt/bidi_tests).
+    f = f + check(bidi.MAX_BIDI_LEVEL == 2, "MAX_BIDI_LEVEL is 2");
+    const r0: bidi.BidiRun = bidi.BidiRun { start: 0, len: 1, level: 0 };
+    const r1: bidi.BidiRun = bidi.BidiRun { start: 0, len: 1, level: 1 };
+    const r2: bidi.BidiRun = bidi.BidiRun { start: 0, len: 1, level: 2 };
+    f = f + check(!bidi.BidiRun.is_rtl(r0), "level 0 run is LTR");
+    f = f + check(bidi.BidiRun.is_rtl(r1), "level 1 run is RTL");
+    f = f + check(!bidi.BidiRun.is_rtl(r2), "level 2 run is LTR");
+
+    // Empty input resolves and coalesces to nothing.
+    var empty_lv: vec.Vec(u8) = vec.Vec(u8).new();
+    bidi.bidi_resolve_implicit_in_place(^empty_lv, false);
+    f = f + check(empty_lv.len() == 0, "empty levels resolve to empty");
+    var empty_runs: vec.Vec(bidi.BidiRun) = vec.Vec(bidi.BidiRun).new();
+    bidi.bidi_coalesce_and_reorder(^empty_lv, ^empty_runs);
+    f = f + check(empty_runs.len() == 0, "empty levels coalesce to no runs");
+
+    // 1. Pure ASCII LTR ("hello!"): all level 0, one run, identity columns.
+    {
+        const cps: [6]u32 = [0x68, 0x65, 0x6C, 0x6C, 0x6F, 0x21];
+        const wl: [6]u8 = [0, 0, 0, 0, 0, 0];
+        const ws: [1]u64 = [0];
+        const wn: [1]u64 = [6];
+        const zl: [1]u8 = [0];
+        const wc: [6]u64 = [0, 1, 2, 3, 4, 5];
+        f = f + check_case("ascii-ltr", cps[..], false, wl[..], ws[..], wn[..], zl[..], wc[..]);
+    }
+
+    // 2. Pure Hebrew under an RTL base: one level-1 run, fully reversed.
+    {
+        const cps: [4]u32 = [0x05E9, 0x05DC, 0x05D5, 0x05DD];
+        const wl: [4]u8 = [1, 1, 1, 1];
+        const ws: [1]u64 = [0];
+        const wn: [1]u64 = [4];
+        const rl: [1]u8 = [1];
+        const wc: [4]u64 = [3, 2, 1, 0];
+        f = f + check_case("hebrew-rtl", cps[..], true, wl[..], ws[..], wn[..], rl[..], wc[..]);
+    }
+
+    // 3. "hi שלום!" LTR: Hebrew reverses in place, the trailing '!' stays right.
+    {
+        const cps: [8]u32 = [0x68, 0x69, 0x20, 0x05E9, 0x05DC, 0x05D5, 0x05DD, 0x21];
+        const wl: [8]u8 = [0, 0, 0, 1, 1, 1, 1, 0];
+        const ws: [3]u64 = [0, 3, 7];
+        const wn: [3]u64 = [3, 4, 1];
+        const rl: [3]u8 = [0, 1, 0];
+        const wc: [8]u64 = [0, 1, 2, 6, 5, 4, 3, 7];
+        f = f + check_case("mixed-ltr", cps[..], false, wl[..], ws[..], wn[..], rl[..], wc[..]);
+    }
+
+    // 4. "שלום hi" RTL base: the Latin run keeps level 2 to the left.
+    {
+        const cps: [7]u32 = [0x05E9, 0x05DC, 0x05D5, 0x05DD, 0x20, 0x68, 0x69];
+        const wl: [7]u8 = [1, 1, 1, 1, 1, 2, 2];
+        const ws: [2]u64 = [5, 0];
+        const wn: [2]u64 = [2, 5];
+        const rl: [2]u8 = [2, 1];
+        const wc: [7]u64 = [5, 6, 4, 3, 2, 1, 0];
+        f = f + check_case("rtl-latin", cps[..], true, wl[..], ws[..], wn[..], rl[..], wc[..]);
+    }
+
+    // 5. "שלום 123" RTL: EN stays LTR (level 2) left of the reversed Hebrew.
+    {
+        const cps: [8]u32 = [0x05E9, 0x05DC, 0x05D5, 0x05DD, 0x20, 0x31, 0x32, 0x33];
+        const wl: [8]u8 = [1, 1, 1, 1, 1, 2, 2, 2];
+        const ws: [2]u64 = [5, 0];
+        const wn: [2]u64 = [3, 5];
+        const rl: [2]u8 = [2, 1];
+        const wc: [8]u64 = [5, 6, 7, 4, 3, 2, 1, 0];
+        f = f + check_case("rtl-digits", cps[..], true, wl[..], ws[..], wn[..], rl[..], wc[..]);
+    }
+
+    // 6. "a ש 123 ם b" LTR: nested levels 0/1/2, five-run L2 reordering.
+    {
+        const cps: [11]u32 = [0x61, 0x20, 0x05E9, 0x20, 0x31, 0x32, 0x33, 0x20, 0x05DD, 0x20, 0x62];
+        const wl: [11]u8 = [0, 0, 1, 1, 2, 2, 2, 1, 1, 0, 0];
+        const ws: [5]u64 = [0, 7, 4, 2, 9];
+        const wn: [5]u64 = [2, 2, 3, 2, 2];
+        const rl: [5]u8 = [0, 1, 2, 1, 0];
+        const wc: [11]u64 = [0, 1, 8, 7, 4, 5, 6, 3, 2, 9, 10];
+        f = f + check_case("multi-ltr", cps[..], false, wl[..], ws[..], wn[..], rl[..], wc[..]);
+    }
+
+    // 7. Arabic-Indic digits under an LTR base resolve to level 2 (AN).
+    {
+        const cps: [3]u32 = [0x0661, 0x0662, 0x0663];
+        const wl: [3]u8 = [2, 2, 2];
+        const ws: [1]u64 = [0];
+        const wn: [1]u64 = [3];
+        const rl: [1]u8 = [2];
+        const wc: [3]u64 = [0, 1, 2];
+        f = f + check_case("an-ltr", cps[..], false, wl[..], ws[..], wn[..], rl[..], wc[..]);
+    }
+
+    // 8. An even level-2-only line skips L2 reversal (min_odd sentinel).
+    {
+        const cps: [2]u32 = [0x0661, 0x0662];
+        const wl: [2]u8 = [2, 2];
+        const ws: [1]u64 = [0];
+        const wn: [1]u64 = [2];
+        const rl: [1]u8 = [2];
+        const wc: [2]u64 = [0, 1];
+        f = f + check_case("an-even-no-reverse", cps[..], false, wl[..], ws[..], wn[..], rl[..], wc[..]);
+    }
+
+    // 9. "١+٢" LTR: the ES stays neutral between ANs and resolves R (level 1),
+    //    so the single-cell run lands between the two level-2 digits visually.
+    {
+        const cps: [3]u32 = [0x0661, 0x2B, 0x0662];
+        const wl: [3]u8 = [2, 1, 2];
+        const ws: [3]u64 = [2, 1, 0];
+        const wn: [3]u64 = [1, 1, 1];
+        const rl: [3]u8 = [2, 1, 2];
+        const wc: [3]u64 = [2, 1, 0];
+        f = f + check_case("an-plus-ltr", cps[..], false, wl[..], ws[..], wn[..], rl[..], wc[..]);
+    }
+
+    // 9. W2/W3: Arabic letter + "$12" under RTL — the AL makes the following
+    //    EN become AN, so "$" does not bind as EN and the digits sit at level 2.
+    {
+        const cps: [5]u32 = [0x0627, 0x20, 0x24, 0x31, 0x32];
+        const wl: [5]u8 = [1, 1, 1, 2, 2];
+        const ws: [2]u64 = [3, 0];
+        const wn: [2]u64 = [2, 3];
+        const rl: [2]u8 = [2, 1];
+        const wc: [5]u64 = [3, 4, 2, 1, 0];
+        f = f + check_case("ar-dollar-rtl", cps[..], true, wl[..], ws[..], wn[..], rl[..], wc[..]);
+    }
+
+    // 10. W4: a single CS between two EN joins them ("ש 12.34" RTL: the '.'
+    //     becomes EN, so the whole numeric tail sits at level 2).
+    {
+        const cps: [7]u32 = [0x05E9, 0x20, 0x31, 0x32, 0x2E, 0x33, 0x34];
+        const wl: [7]u8 = [1, 1, 2, 2, 2, 2, 2];
+        const ws: [2]u64 = [2, 0];
+        const wn: [2]u64 = [5, 2];
+        const rl: [2]u8 = [2, 1];
+        const wc: [7]u64 = [2, 3, 4, 5, 6, 1, 0];
+        f = f + check_case("w4-cs-join", cps[..], true, wl[..], ws[..], wn[..], rl[..], wc[..]);
+    }
+
+    // 11. W5: ET runs adjacent to EN become EN ("$$12%%" after the Hebrew).
+    {
+        const cps: [8]u32 = [0x05E9, 0x20, 0x24, 0x24, 0x31, 0x32, 0x25, 0x25];
+        const wl: [8]u8 = [1, 1, 2, 2, 2, 2, 2, 2];
+        const ws: [2]u64 = [2, 0];
+        const wn: [2]u64 = [6, 2];
+        const rl: [2]u8 = [2, 1];
+        const wc: [8]u64 = [2, 3, 4, 5, 6, 7, 1, 0];
+        f = f + check_case("w5-et-bind", cps[..], true, wl[..], ws[..], wn[..], rl[..], wc[..]);
+    }
+
+    // 12. L1: trailing whitespace resets to the paragraph level and stays put
+    //     ("שלום   " LTR: Hebrew reversed at level 1, trailing spaces at 0).
+    {
+        const cps: [7]u32 = [0x05E9, 0x05DC, 0x05D5, 0x05DD, 0x20, 0x20, 0x20];
+        const wl: [7]u8 = [1, 1, 1, 1, 0, 0, 0];
+        const ws: [2]u64 = [0, 4];
+        const wn: [2]u64 = [4, 3];
+        const rl: [2]u8 = [1, 0];
+        const wc: [7]u64 = [3, 2, 1, 0, 4, 5, 6];
+        f = f + check_case("l1-trailing-ws", cps[..], false, wl[..], ws[..], wn[..], rl[..], wc[..]);
+    }
+
+    // 13. Override control: RLO (U+202E) is a boundary neutral — explicit
+    //     embedding/override controls do not push an isolate stack in this
+    //     model, so it is skipped by W1..W7/N1..N2 (X9) and inherits the
+    //     preceding level in I1/I2 ("a‮ש" LTR).
+    {
+        const cps: [3]u32 = [0x61, 0x202E, 0x05E9];
+        const wl: [3]u8 = [0, 0, 1];
+        const ws: [2]u64 = [0, 2];
+        const wn: [2]u64 = [2, 1];
+        const rl: [2]u8 = [0, 1];
+        const wc: [3]u64 = [0, 1, 2];
+        f = f + check_case("rlo-transparent", cps[..], false, wl[..], ws[..], wn[..], rl[..], wc[..]);
+    }
+
+    // 14. Trailing isolate formatter (LRI): L1 resets it and the preceding BN
+    //     to the paragraph level ("ש‏LRI" LTR -> [1, 0, 0]).
+    {
+        const cps: [3]u32 = [0x05E9, 0x200C, 0x2066];
+        const wl: [3]u8 = [1, 0, 0];
+        const ws: [2]u64 = [0, 1];
+        const wn: [2]u64 = [1, 2];
+        const rl: [2]u8 = [1, 0];
+        const wc: [3]u64 = [0, 1, 2];
+        f = f + check_case("lri-l1-reset", cps[..], false, wl[..], ws[..], wn[..], rl[..], wc[..]);
+    }
+
+    // 15. A whole LRI..PDI isolate sequence at line end: both formatters and
+    //     the interior reset to the paragraph level under L1.
+    {
+        const cps: [5]u32 = [0x05E9, 0x200C, 0x2066, 0x20, 0x2069];
+        const wl: [5]u8 = [1, 0, 0, 0, 0];
+        const ws: [2]u64 = [0, 1];
+        const wn: [2]u64 = [1, 4];
+        const rl: [2]u8 = [1, 0];
+        const wc: [5]u64 = [0, 1, 2, 3, 4];
+        f = f + check_case("lri-pdi-seq", cps[..], false, wl[..], ws[..], wn[..], rl[..], wc[..]);
+    }
+
+    // 16. Isolate formatters inside an RTL paragraph: "h ZWNJ LRI PDI" RTL ->
+    //     the Latin letter sits at level 2, the reset tail at level 1.
+    {
+        const cps: [4]u32 = [0x68, 0x200C, 0x2066, 0x2069];
+        const wl: [4]u8 = [2, 1, 1, 1];
+        const ws: [2]u64 = [1, 0];
+        const wn: [2]u64 = [3, 1];
+        const rl: [2]u8 = [1, 2];
+        const wc: [4]u64 = [3, 2, 1, 0];
+        f = f + check_case("hi-iso-rtl", cps[..], true, wl[..], ws[..], wn[..], rl[..], wc[..]);
+    }
+
+    // 17. A trailing ordinary ON ('!') does NOT reset under L1 (only WS/BN and
+    //     isolate formatters do): "ש ZWNJ !" LTR -> [1, 1, 0].
+    {
+        const cps: [3]u32 = [0x05E9, 0x200C, 0x21];
+        const wl: [3]u8 = [1, 1, 0];
+        const ws: [2]u64 = [0, 2];
+        const wn: [2]u64 = [2, 1];
+        const rl: [2]u8 = [1, 0];
+        const wc: [3]u64 = [1, 0, 2];
+        f = f + check_case("on-no-reset", cps[..], false, wl[..], ws[..], wn[..], rl[..], wc[..]);
+    }
+
+    // 17b. Same shape under an RTL base: "h ZWNJ !" RTL -> [2, 2, 1].
+    {
+        const cps: [3]u32 = [0x68, 0x200C, 0x21];
+        const wl: [3]u8 = [2, 2, 1];
+        const ws: [2]u64 = [2, 0];
+        const wn: [2]u64 = [1, 2];
+        const rl: [2]u8 = [1, 2];
+        const wc: [3]u64 = [2, 0, 1];
+        f = f + check_case("rtl-on-tail", cps[..], true, wl[..], ws[..], wn[..], rl[..], wc[..]);
+    }
+
+    return f;
+}
+
+fn main() -> i32 {
+    const f: u32 = check_all();
+    if f != 0 {
+        io.println("FAIL count:", f);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

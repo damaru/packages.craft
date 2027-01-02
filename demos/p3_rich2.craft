@@ -1,0 +1,618 @@
+// p3_rich2.craft — P3.4 demo: rich-text layout kernel (rich_text.craft, part 2).
+//
+// Lays rich documents out with the deterministic FixedMeasurer and asserts the
+// produced lines and runs: multi-span styling, inline atoms, word wrapping at
+// narrow widths, `Anywhere` scalar breaking, hard newlines, Clip / EllipsisEnd /
+// EllipsisStart / EllipsisMiddle / FadeEnd overflow, `max_lines` capping, text
+// alignment, and RTL reordering. Prints PASS and exits 0, or prints FAIL lines
+// and exits non-zero.
+//
+// Every width below is in raw `Pt64` units (1/64 pt). The measurer charges
+// `char_width` per Unicode scalar plus `letter_spacing` between adjacent
+// scalars, so with `char_width = 64` an n-scalar run measures `64 * n`.
+
+use io = include(std/io.craft);
+use text = include(std/str.craft);
+use rich = include(../tokens/src/rich_text.craft);
+
+// Labelled check: prints FAIL with the label when `ok` is false.
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+// 64 units per scalar, ascent 80 / descent 20 / leading 0 => every laid-out
+// text line is 100 units tall with its baseline 80 below the line top.
+fn fm() -> rich.FixedMeasurer {
+    return rich.FixedMeasurer.new(64, rich.RichFontMetrics {
+        ascent: 80,
+        descent: 20,
+        leading: 0,
+        cap_height: 0,
+        x_height: 0,
+    });
+}
+
+/// A document whose style slot 0 carries the paragraph policy and slot 1 the
+/// per-run body style.
+fn doc_with(
+    wrap: rich.TextWrap,
+    overflow: rich.TextOverflow,
+    align: rich.TextAlign,
+    direction: rich.TextDirection,
+    max_lines: u16,
+) -> rich.RichDoc {
+    var doc: rich.RichDoc = rich.RichDoc.new();
+    var para: rich.TextStyle = rich.TextStyle.default();
+    para.wrap = wrap;
+    para.overflow = overflow;
+    para.align = align;
+    para.direction = direction;
+    para.max_lines = max_lines;
+    const body: rich.TextStyle = rich.TextStyle.default();
+    doc.push_style(para);
+    doc.push_style(body);
+    return doc;
+}
+
+fn lay(doc: &rich.RichDoc, max_width: i64, out: ^rich.RichLayout) -> bool {
+    const m: rich.FixedMeasurer = fm();
+    match rich.layout_rich(rich.FixedMeasurer, doc, max_width, &m, out) {
+        Ok(_) => {
+            return true;
+        }
+        Err(_) => {
+            return false;
+        }
+    }
+}
+
+fn eqs(a: str, b: str) -> bool {
+    if a.len != b.len {
+        return false;
+    }
+    var i: usize = 0;
+    while i < a.len {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// The visible text of laid-out line `li`, rebuilt from its run byte ranges.
+fn line_text(doc: &rich.RichDoc, out: &rich.RichLayout, li: usize) -> text.String {
+    var acc: text.String = text.String.new();
+    if li >= out.lines.len() {
+        return acc;
+    }
+    const line: rich.RichLine = out.lines.get(li);
+    const body: str = doc.text.as_str();
+    var i: usize = line.run_start as usize;
+    const stop: usize = i + (line.run_len as usize);
+    while i < stop {
+        const r: rich.PositionedRun = out.runs.get(i);
+        const s: usize = r.byte_start as usize;
+        acc.push_str(body[s..(s + (r.byte_len as usize))]);
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn line_eq(doc: &rich.RichDoc, out: &rich.RichLayout, li: usize, want: str) -> bool {
+    const got: text.String = line_text(doc, out, li);
+    return eqs(got.as_str(), want);
+}
+
+/// The text covered by run `ix`.
+fn run_text(doc: &rich.RichDoc, out: &rich.RichLayout, ix: usize) -> str {
+    const body: str = doc.text.as_str();
+    const r: rich.PositionedRun = out.runs.get(ix);
+    const s: usize = r.byte_start as usize;
+    return body[s..(s + (r.byte_len as usize))];
+}
+
+// ---- word wrapping ---------------------------------------------------------------
+
+fn check_words_wrap() -> u32 {
+    var f: u32 = 0;
+    var doc: rich.RichDoc = doc_with(
+        rich.TextWrap.Words,
+        rich.TextOverflow.Clip,
+        rich.TextAlign.Start,
+        rich.TextDirection.Ltr,
+        0,
+    );
+    doc.push_text("hello world foo", 1);
+    var out: rich.RichLayout = rich.RichLayout.new();
+    f = f + check(lay(&doc, 320, ^out), "words wrap lays out");
+    f = f + check(out.lines.len() == 3, "320-wide words wrap makes 3 lines");
+    f = f + check(out.total_width == 320, "the widest line is 320");
+    f = f + check(out.total_height == 300, "three 100-unit lines total 300");
+    f = f + check(!out.truncated, "a clean wrap is not truncated");
+    f = f + check(line_eq(&doc, &out, 0, "hello"), "line 0 is 'hello'");
+    f = f + check(line_eq(&doc, &out, 1, "world"), "line 1 is 'world'");
+    f = f + check(line_eq(&doc, &out, 2, "foo"), "line 2 is 'foo'");
+    f = f + check(out.runs.len() == 3, "one run per line");
+    f = f + check(out.runs.get(0).line == 0, "run 0 belongs to line 0");
+    f = f + check(out.runs.get(1).line == 1, "run 1 belongs to line 1");
+    f = f + check(out.runs.get(2).line == 2, "run 2 belongs to line 2");
+    f = f + check(out.runs.get(0).width == 320, "'hello' measures 320");
+    f = f + check(out.runs.get(2).width == 192, "'foo' measures 192");
+    f = f + check(out.lines.get(0).y == 0, "line 0 starts at y 0");
+    f = f + check(out.lines.get(1).y == 100, "line 1 starts at y 100");
+    f = f + check(out.lines.get(2).y == 200, "line 2 starts at y 200");
+    f = f + check(out.lines.get(0).baseline_y == 80, "the baseline is 80 below the line top");
+    f = f + check(!out.truncated, "a clean wrap is not truncated");
+    return f;
+}
+
+// ---- NoWrap + Clip ---------------------------------------------------------------
+
+fn check_no_wrap_clip() -> u32 {
+    var f: u32 = 0;
+    var doc: rich.RichDoc = doc_with(
+        rich.TextWrap.NoWrap,
+        rich.TextOverflow.Clip,
+        rich.TextAlign.Start,
+        rich.TextDirection.Ltr,
+        0,
+    );
+    doc.push_text("abcdefgh", 1);
+    var out: rich.RichLayout = rich.RichLayout.new();
+    f = f + check(lay(&doc, 320, ^out), "no-wrap clip lays out");
+    f = f + check(out.lines.len() == 1, "NoWrap keeps one line");
+    f = f + check(out.truncated, "Clip past the limit marks the layout truncated");
+    const line: rich.RichLine = out.lines.get(0);
+    f = f + check(line.width == 320, "the clipped line measures exactly the limit");
+    f = f + check(line.truncated, "the clipped line is flagged");
+    f = f + check(line.fade_width == 0, "Clip carries no fade width");
+    f = f + check(out.runs.len() == 1, "one run survives the clip");
+    const r: rich.PositionedRun = out.runs.get(0);
+    f = f + check(r.byte_len == 5, "5 of 8 scalars fit in 320 units");
+    f = f + check(r.width == 320, "the clipped run measures 320");
+    f = f + check(!r.is_ellipsis, "Clip appends no ellipsis");
+    f = f + check(line_eq(&doc, &out, 0, "abcde"), "the surviving text is the prefix 'abcde'");
+    return f;
+}
+
+// ---- ellipsis modes --------------------------------------------------------------
+
+fn check_ellipsis_end() -> u32 {
+    var f: u32 = 0;
+    var doc: rich.RichDoc = doc_with(
+        rich.TextWrap.NoWrap,
+        rich.TextOverflow.EllipsisEnd,
+        rich.TextAlign.Start,
+        rich.TextDirection.Ltr,
+        0,
+    );
+    doc.push_text("abcdefgh", 1);
+    var out: rich.RichLayout = rich.RichLayout.new();
+    f = f + check(lay(&doc, 320, ^out), "ellipsis-end lays out");
+    f = f + check(out.runs.len() == 2, "EllipsisEnd keeps the text run plus the ellipsis");
+    const last: rich.PositionedRun = out.runs.get(1);
+    f = f + check(last.is_ellipsis, "the trailing run is the ellipsis");
+    f = f + check(last.width == 64, "the ellipsis measures one scalar");
+    f = f + check(out.lines.get(0).width == 320, "text + ellipsis fill the limit");
+    f = f + check(out.truncated, "EllipsisEnd marks the layout truncated");
+    f = f + check(line_eq(&doc, &out, 0, "abcd"), "EllipsisEnd keeps the head prefix");
+    return f;
+}
+
+fn check_ellipsis_start() -> u32 {
+    var f: u32 = 0;
+    var doc: rich.RichDoc = doc_with(
+        rich.TextWrap.NoWrap,
+        rich.TextOverflow.EllipsisStart,
+        rich.TextAlign.Start,
+        rich.TextDirection.Ltr,
+        0,
+    );
+    doc.push_text("abcdefgh", 1);
+    var out: rich.RichLayout = rich.RichLayout.new();
+    f = f + check(lay(&doc, 320, ^out), "ellipsis-start lays out");
+    f = f + check(out.lines.len() == 1, "EllipsisStart keeps one line");
+    f = f + check(out.runs.len() == 2, "EllipsisStart keeps two runs");
+    f = f + check(out.runs.get(0).is_ellipsis, "EllipsisStart leads with the ellipsis");
+    f = f + check(out.runs.get(1).byte_start == 4, "the tail run starts at byte 4");
+    f = f + check(line_eq(&doc, &out, 0, "efgh"), "EllipsisStart keeps the tail 'efgh'");
+    f = f + check(out.lines.get(0).truncated, "the line is marked truncated");
+    return f;
+}
+
+fn check_ellipsis_middle() -> u32 {
+    var f: u32 = 0;
+    var doc: rich.RichDoc = doc_with(
+        rich.TextWrap.NoWrap,
+        rich.TextOverflow.EllipsisMiddle,
+        rich.TextAlign.Start,
+        rich.TextDirection.Ltr,
+        0,
+    );
+    doc.push_text("abcdefgh", 1);
+    var out: rich.RichLayout = rich.RichLayout.new();
+    f = f + check(lay(&doc, 320, ^out), "ellipsis-middle lays out");
+    f = f + check(out.runs.len() == 3, "EllipsisMiddle yields head + ellipsis + tail");
+    f = f + check(run_text(&doc, &out, 0) == "ab", "the head is 'ab'");
+    f = f + check(out.runs.get(1).is_ellipsis, "the middle run is the ellipsis");
+    f = f + check(run_text(&doc, &out, 2) == "gh", "the tail is 'gh'");
+    f = f + check(out.lines.get(0).width == 320, "head + ellipsis + tail fill the limit");
+    return f;
+}
+
+// ---- FadeEnd ----------------------------------------------------------------------
+
+fn check_fade_end() -> u32 {
+    var f: u32 = 0;
+    var doc: rich.RichDoc = doc_with(
+        rich.TextWrap.NoWrap,
+        rich.TextOverflow.FadeEnd(100),
+        rich.TextAlign.Start,
+        rich.TextDirection.Ltr,
+        0,
+    );
+    doc.push_text("abcdefgh", 1);
+    var out: rich.RichLayout = rich.RichLayout.new();
+    f = f + check(lay(&doc, 320, ^out), "fade-end lays out");
+    f = f + check(out.lines.len() == 1, "FadeEnd stays on one line");
+    f = f + check(out.lines.get(0).fade_width == 100, "FadeEnd records its fade width");
+    f = f + check(out.truncated, "FadeEnd overflow marks the layout truncated");
+    f = f + check(!out.runs.get(0).is_ellipsis, "FadeEnd appends no ellipsis");
+    f = f + check(out.runs.get(0).width == 320, "the faded line is clipped to the limit");
+
+    // A fade width above the limit clamps down to it.
+    var wide: rich.RichDoc = doc_with(
+        rich.TextWrap.NoWrap,
+        rich.TextOverflow.FadeEnd(900),
+        rich.TextAlign.Start,
+        rich.TextDirection.Ltr,
+        0,
+    );
+    wide.push_text("abcdefgh", 1);
+    var out2: rich.RichLayout = rich.RichLayout.new();
+    f = f + check(lay(&wide, 320, ^out2), "the clamped-fade doc lays out");
+    f = f + check(out2.lines.get(0).fade_width == 320, "a fade width past the limit clamps to it");
+
+    // No horizontal overflow means no fade width.
+    var fits: rich.RichDoc = doc_with(
+        rich.TextWrap.NoWrap,
+        rich.TextOverflow.FadeEnd(100),
+        rich.TextAlign.Start,
+        rich.TextDirection.Ltr,
+        0,
+    );
+    fits.push_text("ab", 1);
+    var out3: rich.RichLayout = rich.RichLayout.new();
+    f = f + check(lay(&fits, 320, ^out), "a fitting FadeEnd line lays out");
+    f = f + check(out.lines.get(0).fade_width == 0, "a fitting line carries no fade width");
+    return f;
+}
+
+// ---- Anywhere ---------------------------------------------------------------------
+
+fn check_anywhere() -> u32 {
+    var f: u32 = 0;
+    var doc: rich.RichDoc = doc_with(
+        rich.TextWrap.Anywhere,
+        rich.TextOverflow.Clip,
+        rich.TextAlign.Start,
+        rich.TextDirection.Ltr,
+        0,
+    );
+    doc.push_text("abcdef", 1);
+    var out: rich.RichLayout = rich.RichLayout.new();
+    f = f + check(lay(&doc, 192, ^out), "Anywhere lays out");
+    f = f + check(out.lines.len() == 2, "Anywhere breaks a 6-scalar run into 2 lines at 192");
+    f = f + check(line_eq(&doc, &out, 0, "abc"), "line 0 is 'abc'");
+    f = f + check(line_eq(&doc, &out, 1, "def"), "line 1 is 'def'");
+    f = f + check(out.total_height == 200, "two lines total 200");
+    return f;
+}
+
+// ---- atoms -------------------------------------------------------------------------
+
+fn check_atoms() -> u32 {
+    var f: u32 = 0;
+    var doc: rich.RichDoc = doc_with(
+        rich.TextWrap.NoWrap,
+        rich.TextOverflow.Clip,
+        rich.TextAlign.Start,
+        rich.TextDirection.Ltr,
+        0,
+    );
+    doc.push_text("hi", 1);
+    const atom: rich.InlineAtom = rich.InlineAtom {
+        width: 128,
+        height: 100,
+        baseline: 80,
+        id: 7,
+        style_ix: 1,
+        align: rich.AtomAlign.Baseline,
+    };
+    f = f + check((doc.push_atom(atom) or 0) == 1, "the atom is item 1");
+    var out: rich.RichLayout = rich.RichLayout.new();
+    f = f + check(lay(&doc, 500, ^out), "the atom doc lays out");
+    f = f + check(out.lines.len() == 1, "text + atom share one line");
+    f = f + check(out.runs.len() == 2, "two runs on the line");
+    f = f + check(out.lines.get(0).width == 256, "128 + 128 = 256 wide");
+    const ar: rich.PositionedRun = out.runs.get(1);
+    f = f + check(ar.is_atom, "run 1 is an atom");
+    f = f + check(ar.atom_id == 7, "the atom id round-trips");
+    f = f + check(ar.x == 128, "the atom sits after the text run");
+    f = f + check(ar.y == 0, "a baseline atom shares the text baseline box");
+    f = f + check(!out.runs.get(0).is_atom, "run 0 is text");
+    f = f + check(!out.truncated, "an atom line is not truncated");
+    return f;
+}
+
+// ---- max_lines ---------------------------------------------------------------------
+
+fn check_max_lines() -> u32 {
+    var f: u32 = 0;
+    var doc: rich.RichDoc = doc_with(
+        rich.TextWrap.Words,
+        rich.TextOverflow.Clip,
+        rich.TextAlign.Start,
+        rich.TextDirection.Ltr,
+        2,
+    );
+    doc.push_text("aaa\nbbb\nccc", 1);
+    var out: rich.RichLayout = rich.RichLayout.new();
+    f = f + check(lay(&doc, 320, ^out), "the max-lines doc lays out");
+    f = f + check(out.lines.len() == 2, "max_lines caps the output at 2 lines");
+    f = f + check(out.truncated, "dropping lines marks the layout truncated");
+    f = f + check(out.total_height == 200, "two kept lines total 200");
+    f = f + check(line_eq(&doc, &out, 0, "aaa"), "line 0 survives");
+    f = f + check(line_eq(&doc, &out, 1, "bbb"), "line 1 survives");
+    return f;
+}
+
+// ---- hard breaks --------------------------------------------------------------------
+
+fn check_hard_breaks() -> u32 {
+    var f: u32 = 0;
+    var doc: rich.RichDoc = doc_with(
+        rich.TextWrap.NoWrap,
+        rich.TextOverflow.Clip,
+        rich.TextAlign.Start,
+        rich.TextDirection.Ltr,
+        0,
+    );
+    doc.push_text("ab\ncd", 1);
+    var out: rich.RichLayout = rich.RichLayout.new();
+    f = f + check(lay(&doc, 500, ^out), "the hard-break doc lays out");
+    f = f + check(out.lines.len() == 2, "an explicit newline forces a second line");
+    f = f + check(line_eq(&doc, &out, 0, "ab"), "line 0 is 'ab'");
+    f = f + check(line_eq(&doc, &out, 1, "cd"), "line 1 is 'cd'");
+
+    // CRLF counts as one break, not two.
+    var crlf: rich.RichDoc = doc_with(
+        rich.TextWrap.NoWrap,
+        rich.TextOverflow.Clip,
+        rich.TextAlign.Start,
+        rich.TextDirection.Ltr,
+        0,
+    );
+    crlf.push_text("ab\r\ncd", 1);
+    var out2: rich.RichLayout = rich.RichLayout.new();
+    f = f + check(lay(&crlf, 320, ^out), "the CRLF doc lays out");
+    f = f + check(out.lines.len() == 2, "CRLF is a single break");
+    f = f + check(out.total_height == 200, "CRLF yields exactly two lines");
+    return f;
+}
+
+// ---- alignment ----------------------------------------------------------------------
+
+fn check_align() -> u32 {
+    var f: u32 = 0;
+    // 5 scalars = 320 units inside a 640-unit line: 320 units of slack.
+    var centered: rich.RichDoc = doc_with(
+        rich.TextWrap.NoWrap,
+        rich.TextOverflow.Clip,
+        rich.TextAlign.Center,
+        rich.TextDirection.Ltr,
+        0,
+    );
+    centered.push_text("hello", 1);
+    var oc: rich.RichLayout = rich.RichLayout.new();
+    f = f + check(lay(&centered, 640, ^oc), "the centred doc lays out");
+    f = f + check(oc.runs.get(0).x == 160, "Center splits the slack in half");
+    f = f + check(oc.lines.get(0).width == 320, "the centred line still measures its content");
+
+    var ended: rich.RichDoc = doc_with(
+        rich.TextWrap.NoWrap,
+        rich.TextOverflow.Clip,
+        rich.TextAlign.End,
+        rich.TextDirection.Ltr,
+        0,
+    );
+    ended.push_text("hello", 1);
+    var oe: rich.RichLayout = rich.RichLayout.new();
+    f = f + check(lay(&ended, 640, ^oe), "the end-aligned doc lays out");
+    f = f + check(oe.runs.get(0).x == 320, "End pushes the run to the right edge");
+    return f;
+}
+
+// ---- multi-span styles -------------------------------------------------------------
+
+fn accent_style() -> rich.TextStyle {
+    var s: rich.TextStyle = rich.TextStyle.default();
+    s.flags = rich.TEXT_FLAG_ITALIC;
+    return s;
+}
+
+fn check_multi_span() -> u32 {
+    var f: u32 = 0;
+    var doc: rich.RichDoc = doc_with(
+        rich.TextWrap.Words,
+        rich.TextOverflow.Clip,
+        rich.TextAlign.Start,
+        rich.TextDirection.Ltr,
+        0,
+    );
+    const accent_ix: u16 = (doc.push_style(accent_style()) or 0);
+    doc.push_text("ab", 1);
+    doc.push_text("cd", accent_ix);
+    doc.push_text("ef", 1);
+    var out: rich.RichLayout = rich.RichLayout.new();
+    f = f + check(lay(&doc, 1000, ^out), "the multi-span doc lays out");
+    f = f + check(out.lines.len() == 1, "one line holds all three spans");
+    f = f + check(out.runs.len() == 3, "each span keeps its own run");
+    f = f + check(out.runs.get(0).style_ix == 1, "run 0 uses the body style");
+    f = f + check(out.runs.get(1).style_ix == accent_ix, "run 1 uses the accent style");
+    f = f + check(out.runs.get(2).style_ix == 1, "run 2 uses the body style");
+    f = f + check(out.runs.get(1).x == 128, "run 1 starts after 'ab'");
+    f = f + check(out.runs.get(2).x == 256, "run 2 starts after 'ab' + the accent run");
+    f = f + check(out.lines.get(0).width == 384, "six scalars measure 384");
+    return f;
+}
+
+// ---- RTL ----------------------------------------------------------------------------
+
+fn check_rtl() -> u32 {
+    var f: u32 = 0;
+    // Hebrew "אב", a space, then Latin "AB": an RTL paragraph must emit the
+    // Latin run first (visual left-to-right), then the space, then the Hebrew.
+    var doc: rich.RichDoc = doc_with(
+        rich.TextWrap.Words,
+        rich.TextOverflow.Clip,
+        rich.TextAlign.Start,
+        rich.TextDirection.Rtl,
+        0,
+    );
+    doc.push_text("אב AB", 1);
+    var out: rich.RichLayout = rich.RichLayout.new();
+    f = f + check(lay(&doc, 320, ^out), "the rtl doc lays out");
+    f = f + check(out.lines.len() == 1, "the RTL paragraph is one line");
+    f = f + check(out.lines.get(0).rtl, "the line is flagged rtl");
+    f = f + check(out.runs.len() == 3, "three visual runs after reordering");
+    f = f + check(out.runs.get(0).byte_start == 5, "the Latin run moves to the front");
+    f = f + check(out.runs.get(1).byte_start == 4, "the space follows");
+    f = f + check(out.runs.get(2).byte_start == 0, "the Hebrew run ends up last");
+    f = f + check(out.runs.get(0).x == 0, "visual x starts at 0");
+    f = f + check(out.runs.get(1).x == 128, "the space sits at x 128");
+    f = f + check(out.runs.get(2).x == 192, "the Hebrew run sits at x 192");
+
+    // Direction Auto picks RTL from the first strong directional scalar.
+    var auto: rich.RichDoc = doc_with(
+        rich.TextWrap.NoWrap,
+        rich.TextOverflow.Clip,
+        rich.TextAlign.Start,
+        rich.TextDirection.Auto,
+        0,
+    );
+    auto.push_text("אב", 1);
+    var oa: rich.RichLayout = rich.RichLayout.new();
+    f = f + check(lay(&auto, 320, ^oa), "the auto-direction doc lays out");
+    f = f + check(oa.lines.len() == 1, "the auto doc is one line");
+    f = f + check(oa.lines.get(0).rtl, "Auto resolves to rtl for Hebrew text");
+
+    // ... and stays LTR for Latin text.
+    var lat: rich.RichDoc = doc_with(
+        rich.TextWrap.NoWrap,
+        rich.TextOverflow.Clip,
+        rich.TextAlign.Start,
+        rich.TextDirection.Auto,
+        0,
+    );
+    lat.push_text("ab", 1);
+    var ol: rich.RichLayout = rich.RichLayout.new();
+    f = f + check(lay(&lat, 320, ^ol), "the latin auto doc lays out");
+    f = f + check(!ol.lines.get(0).rtl, "Auto stays ltr for Latin text");
+    return f;
+}
+
+// ---- warm relayout ------------------------------------------------------------------
+
+fn check_relayout() -> u32 {
+    var f: u32 = 0;
+    var doc: rich.RichDoc = doc_with(
+        rich.TextWrap.Words,
+        rich.TextOverflow.Clip,
+        rich.TextAlign.Start,
+        rich.TextDirection.Ltr,
+        0,
+    );
+    doc.push_text("hello world", 1);
+    var out: rich.RichLayout = rich.RichLayout.new();
+    f = f + check(lay(&doc, 100, ^out), "the first layout runs");
+    const first_lines: usize = out.lines.len();
+    const runs_cap: usize = out.runs.capacity();
+    f = f + check(lay(&doc, 100, ^out), "the second layout reuses the buffer");
+    f = f + check(out.runs.capacity() >= runs_cap, "runs keep their capacity");
+    f = f + check(out.lines.len() == first_lines, "a relayout produces the same line count");
+    return f;
+}
+
+// ---- validation ---------------------------------------------------------------------
+
+fn check_validation() -> u32 {
+    var f: u32 = 0;
+    // A span that runs past the backing buffer is rejected before any layout.
+    var bad: rich.RichDoc = rich.RichDoc.new();
+    bad.push_style(rich.TextStyle.default());
+    bad.push_text("ok", 0);
+    var bad_item: rich.RichItem = bad.items.get(0);
+    match bad_item {
+        rich.RichItem.Text(sp) => {
+            var sp2: rich.TextSpan = sp;
+            sp2.len = 99;
+            bad.items.set(0, rich.RichItem.Text(sp2));
+        }
+        rich.RichItem.Atom(_) => {}
+    }
+    var ob: rich.RichLayout = rich.RichLayout.new();
+    match rich.layout_rich(rich.FixedMeasurer, &bad, 320, &fm(), ^ob) {
+        Err(e) => {
+            f = f + check(e == rich.RichError.SpanOutOfBounds(0, 0, 99), "an out-of-bounds span is reported");
+        }
+        Ok(_) => {
+            f = f + check(false, "an out-of-bounds span must fail layout");
+        }
+    }
+
+    // An empty document lays out to nothing without error.
+    var empty: rich.RichDoc = rich.RichDoc.new();
+    empty.push_style(rich.TextStyle.default());
+    var oe: rich.RichLayout = rich.RichLayout.new();
+    match rich.layout_rich(rich.FixedMeasurer, &empty, 320, &fm(), ^oe) {
+        Ok(_) => {
+            f = f + check(oe.lines.len() == 0, "an empty document produces no lines");
+            f = f + check(oe.total_width == 0 && oe.total_height == 0, "an empty document measures zero");
+        }
+        Err(_) => {
+            f = f + check(false, "an empty document must lay out cleanly");
+        }
+    }
+    return f;
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+    fails = fails + check_words_wrap();
+    fails = fails + check_no_wrap_clip();
+    fails = fails + check_ellipsis_end();
+    fails = fails + check_ellipsis_start();
+    fails = fails + check_ellipsis_middle();
+    fails = fails + check_fade_end();
+    fails = fails + check_anywhere();
+    fails = fails + check_atoms();
+    fails = fails + check_max_lines();
+    fails = fails + check_hard_breaks();
+    fails = fails + check_align();
+    fails = fails + check_multi_span();
+    fails = fails + check_rtl();
+    fails = fails + check_relayout();
+    fails = fails + check_validation();
+    if fails != 0 {
+        io.println("FAIL count:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

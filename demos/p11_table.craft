@@ -1,0 +1,750 @@
+// p11_table.craft — P11.4 demo: kit virtualized table widgets.
+//
+// Drives examples/tui/src/kit/table.craft (the port of
+// the upstream tui/kit/table) headlessly. Every expectation is
+// hand-computed from the Upstream source and mirrored from
+// the upstream tui/table_tests:
+//
+//   * clamp/select/move_by selection + scroll retention;
+//   * toggle_sort bounds, sortable gates, and direction flipping;
+//   * visible_bounds viewport math (zero rows, zero view, scrolled, clamped);
+//   * handle_key navigation: arrows/vim keys, PageUp/Down + Ctrl+U/D, Home/End
+//     + g/G, Kitty Shift+G, release/unknown/None rejection, Shift rejection for
+//     k/j and Ctrl chords, and the extreme-delta cases (i64 minimum page steps,
+//     u64 maximum view rows, view_rows == 0 paging by 1);
+//   * table_resolve_widths / _with: the ZWJ family header widths under
+//     Unicode (2 cells) vs Wcwidth (8 cells), with and without the sort arrow;
+//   * the full declaration tree (header + 3 rows x 2 cells): node kinds, ids,
+//     packed styles (raised header band, quiet/accent inks, bold bits), focus
+//     and selection flags, cell widths, and right-align text flags; plus the
+//     ascending-arrow and unsortable-sort-column variants.
+//
+// Prints PASS and exits 0, or FAIL lines and a non-zero status.
+
+use io = include(std/io.craft);
+use txt = include(std/str.craft);
+use utf8 = include(std/utf8.craft);
+use vec = include(std/vec.craft);
+use view = include(../src/view.craft);
+use table = include(../src/kit/table.craft);
+use slab = include(../src/engine/slab.craft);
+use packed = include(../src/engine/packed.craft);
+use sty = include(../src/style.craft);
+use theme = include(../src/theme.craft);
+use nid = include(../src/id.craft);
+use color = include(../tokens/src/cell_bits.craft);
+use esc = include(../terminal/src/escape.craft);
+use keys = include(../tokens/src/keys.craft);
+use meas = include(../tokens/src/measure.craft);
+
+pub enum Msg {
+    Tick,
+}
+
+const I64_MAX: i64 = 9223372036854775807;
+
+// ---- helpers ------------------------------------------------------------------------------
+
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn check_u64(got: u64, want: u64, label: str) -> u32 {
+    if got != want {
+        io.println("FAIL:", label, "(got", got, "want", want, ")");
+        return 1;
+    }
+    return 0;
+}
+
+fn check_str(got: str, want: str, label: str) -> u32 {
+    if got != want {
+        io.println("FAIL:", label, "(got", got, "want", want, ")");
+        return 1;
+    }
+    return 0;
+}
+
+fn check_width(got: sty.Sizing, want: sty.Sizing, label: str) -> u32 {
+    if got != want {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn kind_name(k: slab.NodeKind) -> str(static) {
+    match k {
+        slab.NodeKind.Row => {
+            return "Row";
+        },
+        slab.NodeKind.Col => {
+            return "Col";
+        },
+        slab.NodeKind.Box => {
+            return "Box";
+        },
+        slab.NodeKind.Text => {
+            return "Text";
+        },
+        _ => {
+            return "Node";
+        },
+    }
+}
+
+fn dump(v: ^view.View(Msg), node: u32, depth: u32) {
+    var i: u32 = 0;
+    while i < depth {
+        io.print("  ");
+        i = i + 1;
+    }
+    io.print(kind_name(v.decl.kind.get(node as usize)));
+    io.print(" #");
+    io.println(node);
+    var c: u32 = v.decl.first_child.get(node as usize);
+    while c != slab.NO_NODE {
+        dump(v, c, depth + 1);
+        c = v.decl.next_sibling.get(c as usize);
+    }
+}
+
+fn fresh(cols: u16, rows: u16) -> view.View(Msg) {
+    return view.View(Msg).new(64, cols, rows, theme.Theme.dark(theme.ColorDepth.Truecolor));
+}
+
+// Key-event helpers mirroring the upstream table_tests `test_event`.
+fn key_ev(code: u32, mods: u8, key: u32) -> esc.Event {
+    return esc.Event.Key(code, mods, esc.KEY_PRESS, key, Option.None);
+}
+
+fn rel_ev(code: u32, mods: u8, key: u32) -> esc.Event {
+    return esc.Event.Key(code, mods, esc.KEY_RELEASE, key, Option.None);
+}
+
+// The Upstream `sort_is` predicate: the retained sort names `col` and `desc`.
+fn sort_is(st: table.TableState, col: u64, desc: bool) -> bool {
+    match st.sort {
+        Some(s) => {
+            return s.col == col && s.desc == desc;
+        },
+        None => {
+            return false;
+        },
+    }
+}
+
+// Append the UTF-8 encoding of code point `c` to `out`.
+fn push_cp(out: ^txt.String, c: char) {
+    const enc: ([4]u8, usize) = utf8.encode(c);
+    var i: usize = 0;
+    while i < enc.1 {
+        out.push_byte(enc.0[i]);
+        i = i + 1;
+    }
+}
+
+// The shared three-column spec from the upstream table_tests `test_cols`.
+fn test_cols() -> vec.Vec(table.TableCol) {
+    var cols: vec.Vec(table.TableCol) = vec.Vec(table.TableCol).new();
+    cols.push(table.table_col("PID", sty.Sizing.Fixed(6)));
+    var name: table.TableCol = table.table_col("Name", sty.Sizing.Fill);
+    name.align = sty.TextAlign.End;
+    cols.push(name);
+    var cpu: table.TableCol = table.table_col("CPU", sty.Sizing.Fixed(5));
+    cpu.align = sty.TextAlign.End;
+    cpu.sortable = false;
+    cols.push(cpu);
+    return cols;
+}
+
+// ---- state math ---------------------------------------------------------------------------
+
+fn case_clamp_select_move() -> u32 {
+    var fails: u32 = 0;
+    var st: table.TableState = table.TableState.new();
+    fails = fails + check(st.selected == 0 && st.offset == 0, "state: fresh state");
+    st.clamp(0, 5);
+    fails = fails + check(st.selected == 0 && st.offset == 0, "clamp: empty rows reset");
+    st.select(99, 10, 4);
+    fails = fails + check_u64(st.selected, 9, "select: clamps to last row");
+    fails = fails + check_u64(st.offset, 6, "select: scrolls selection into view");
+    fails = fails + check(!st.move_by(1, 10, 4), "move: past the end is a no-op");
+    fails = fails + check(st.selected == 9 && st.offset == 6, "move: unchanged after no-op");
+    fails = fails + check(st.move_by(0 - 3, 10, 4), "move: up changes state");
+    fails = fails + check_u64(st.selected, 6, "move: up by 3");
+    fails = fails + check_u64(st.offset, 6, "move: offset follows");
+    fails = fails + check(st.move_by(0 - 1, 10, 4), "move: up by 1");
+    fails = fails + check(st.selected == 5 && st.offset == 5, "move: up by 1 state");
+    fails = fails + check(st.move_by(0 - 100, 10, 4), "move: huge negative saturates");
+    fails = fails + check(st.selected == 0 && st.offset == 0, "move: saturates to top");
+    fails = fails + check(!st.move_by(0 - 1, 10, 4), "move: below start is a no-op");
+    st.select(4, 10, 4);
+    fails = fails + check(st.selected == 4 && st.offset == 1, "select: mid viewport scrolls");
+    st.select(7, 10, 4);
+    fails = fails + check(st.selected == 7 && st.offset == 4, "select: second page");
+    st.select(8, 10, 4);
+    fails = fails + check(st.selected == 8 && st.offset == 5, "select: one past page edge");
+    fails = fails + check(st.move_by(20, 10, 4), "move: large positive moves");
+    fails = fails + check(st.selected == 9 && st.offset == 6, "move: clamps to last row");
+    st.select(3, 0, 4);
+    fails = fails + check(st.selected == 0 && st.offset == 0, "select: empty table resets");
+    fails = fails + check(!st.move_by(5, 0, 4), "move: empty table never changes");
+    st.select(0, 2, 10);
+    fails = fails + check(st.selected == 0 && st.offset == 0, "select: small table stays");
+    st.clamp(2, 10);
+    fails = fails + check(st.selected == 0 && st.offset == 0, "clamp: small table stays");
+    return fails;
+}
+
+fn case_sort() -> u32 {
+    var fails: u32 = 0;
+    const cols: vec.Vec(table.TableCol) = test_cols();
+    var st: table.TableState = table.TableState.new();
+    fails = fails + check(!st.toggle_sort(&cols, 2), "sort: non-sortable column rejected");
+    fails = fails + check(!st.toggle_sort(&cols, 9), "sort: out-of-bounds column rejected");
+    fails = fails + check(!sort_is(st, 0, false), "sort: still unsorted after rejections");
+    fails = fails + check(st.toggle_sort(&cols, 1), "sort: sortable column accepted");
+    fails = fails + check(sort_is(st, 1, true), "sort: first press is descending");
+    fails = fails + check(st.toggle_sort(&cols, 1), "sort: same column re-press accepted");
+    fails = fails + check(sort_is(st, 1, false), "sort: same column flips direction");
+    fails = fails + check(st.toggle_sort(&cols, 0), "sort: other column accepted");
+    fails = fails + check(sort_is(st, 0, true), "sort: other column starts descending");
+    return fails;
+}
+
+fn case_bounds() -> u32 {
+    var fails: u32 = 0;
+    var st: table.TableState = table.TableState.new();
+    const e0: (u64, u64) = st.visible_bounds(0, 5);
+    fails = fails + check(e0.0 == 0 && e0.1 == 0, "bounds: empty table is empty");
+    const z0: (u64, u64) = st.visible_bounds(5, 0);
+    fails = fails + check(z0.0 == 0 && z0.1 == 0, "bounds: zero view rows shows nothing");
+    const b0: (u64, u64) = st.visible_bounds(10, 4);
+    fails = fails + check(b0.0 == 0 && b0.1 == 4, "bounds: first page");
+    st.select(7, 10, 4);
+    fails = fails + check(st.offset == 4, "bounds: select scrolls offset");
+    const b1: (u64, u64) = st.visible_bounds(10, 4);
+    fails = fails + check(b1.0 == 4 && b1.1 == 8, "bounds: middle page");
+    st.select(9, 10, 4);
+    fails = fails + check(st.offset == 6, "bounds: select clamps offset");
+    const b2: (u64, u64) = st.visible_bounds(10, 4);
+    fails = fails + check(b2.0 == 6 && b2.1 == 10, "bounds: last page");
+    st.select(0, 2, 10);
+    const b3: (u64, u64) = st.visible_bounds(2, 10);
+    fails = fails + check(b3.0 == 0 && b3.1 == 2, "bounds: whole short list");
+    // An offset past the end clamps to the row count.
+    var far: table.TableState = table.TableState {
+        selected: 0,
+        offset: 999,
+        sort: Option.None,
+    };
+    const ff: (u64, u64) = far.visible_bounds(10, 4);
+    fails = fails + check(ff.0 == 10 && ff.1 == 10, "bounds: offset past end clamps");
+    return fails;
+}
+
+// ---- key navigation -------------------------------------------------------------------------
+
+fn case_keys() -> u32 {
+    var fails: u32 = 0;
+    var st: table.TableState = table.TableState.new();
+    // An empty table never moves.
+    fails = fails + check(
+        !st.handle_key(key_ev(keys.KEY_DOWN, 0, keys.KEY_DOWN), 0, 5),
+        "keys: empty table ignores Down"
+    );
+    fails = fails + check(st.selected == 0 && st.offset == 0, "keys: empty table state");
+    // Down / j / k / Up.
+    fails = fails + check(
+        st.handle_key(key_ev(keys.KEY_DOWN, 0, keys.KEY_DOWN), 20, 5),
+        "keys: Down moves"
+    );
+    fails = fails + check_u64(st.selected, 1, "keys: Down lands on row 1");
+    fails = fails + check(st.handle_key(key_ev(106, 0, 106), 20, 5), "keys: j moves");
+    fails = fails + check_u64(st.selected, 2, "keys: j lands on row 2");
+    fails = fails + check(st.handle_key(key_ev(107, 0, 107), 20, 5), "keys: k moves");
+    fails = fails + check_u64(st.selected, 1, "keys: k lands on row 1");
+    fails = fails + check(
+        st.handle_key(key_ev(keys.KEY_UP, 0, keys.KEY_UP), 20, 5),
+        "keys: Up moves"
+    );
+    fails = fails + check_u64(st.selected, 0, "keys: Up lands on row 0");
+    fails = fails + check(
+        !st.handle_key(key_ev(keys.KEY_UP, 0, keys.KEY_UP), 20, 5),
+        "keys: Up at top is a no-op"
+    );
+    // Page keys and Ctrl chords.
+    fails = fails + check(
+        st.handle_key(key_ev(keys.KEY_PAGE_DOWN, 0, keys.KEY_PAGE_DOWN), 20, 5),
+        "keys: PageDown moves"
+    );
+    fails = fails + check_u64(st.selected, 5, "keys: PageDown lands on row 5");
+    fails = fails + check_u64(st.offset, 1, "keys: PageDown scrolls");
+    fails = fails + check(st.handle_key(key_ev(100, keys.MOD_CTRL, 100), 20, 5), "keys: Ctrl+D moves");
+    fails = fails + check_u64(st.selected, 10, "keys: Ctrl+D lands on row 10");
+    fails = fails + check_u64(st.offset, 6, "keys: Ctrl+D scrolls");
+    fails = fails + check(
+        st.handle_key(key_ev(keys.KEY_PAGE_UP, 0, keys.KEY_PAGE_UP), 20, 5),
+        "keys: PageUp moves"
+    );
+    fails = fails + check_u64(st.selected, 5, "keys: PageUp lands on row 5");
+    fails = fails + check_u64(st.offset, 5, "keys: PageUp scrolls");
+    fails = fails + check(st.handle_key(key_ev(117, keys.MOD_CTRL, 117), 20, 5), "keys: Ctrl+U moves");
+    fails = fails + check_u64(st.selected, 0, "keys: Ctrl+U lands on row 0");
+    fails = fails + check_u64(st.offset, 0, "keys: Ctrl+U resets offset");
+    // Home/End and their vim chords.
+    st.select(10, 20, 5);
+    fails = fails + check(
+        st.handle_key(key_ev(21, keys.MOD_CTRL, 117), 20, 5),
+        "keys: raw Ctrl+U code moves"
+    );
+    fails = fails + check_u64(st.selected, 5, "keys: raw Ctrl+U lands on row 5");
+    fails = fails + check_u64(st.offset, 5, "keys: raw Ctrl+U scrolls");
+    fails = fails + check(st.handle_key(key_ev(71, 0, 103), 20, 5), "keys: G jumps to end");
+    fails = fails + check_u64(st.selected, 19, "keys: G lands on last row");
+    fails = fails + check_u64(st.offset, 15, "keys: G scrolls to last page");
+    fails = fails + check(
+        !st.handle_key(key_ev(keys.KEY_PAGE_DOWN, 0, keys.KEY_PAGE_DOWN), 20, 5),
+        "keys: PageDown at end is a no-op"
+    );
+    fails = fails + check(st.selected == 19 && st.offset == 15, "keys: end state kept");
+    fails = fails + check(st.handle_key(key_ev(103, 0, 103), 20, 5), "keys: g jumps home");
+    fails = fails + check(st.selected == 0 && st.offset == 0, "keys: g state");
+    fails = fails + check(
+        st.handle_key(key_ev(keys.KEY_END, 0, keys.KEY_END), 20, 5),
+        "keys: End jumps to end"
+    );
+    fails = fails + check_u64(st.selected, 19, "keys: End lands on last row");
+    fails = fails + check(
+        st.handle_key(key_ev(keys.KEY_HOME, 0, keys.KEY_HOME), 20, 5),
+        "keys: Home jumps home"
+    );
+    fails = fails + check_u64(st.selected, 0, "keys: Home state");
+    // Shift+g matches the End chord (Kitty cross-match), like Upstream.
+    fails = fails + check(
+        st.handle_key(key_ev(103, keys.MOD_SHIFT, 103), 20, 5),
+        "keys: Shift+g matches End"
+    );
+    fails = fails + check_u64(st.selected, 19, "keys: Shift+g lands on last row");
+    // Releases and non-matching events never move.
+    fails = fails + check(
+        !st.handle_key(rel_ev(keys.KEY_DOWN, 0, keys.KEY_DOWN), 20, 5),
+        "keys: release never matches"
+    );
+    fails = fails + check_u64(st.selected, 19, "keys: release keeps state");
+    fails = fails + check(!st.handle_key(esc.Event.None, 20, 5), "keys: None event ignored");
+    fails = fails + check(!st.handle_key(key_ev(120, 0, 120), 20, 5), "keys: x ignored");
+    fails = fails + check_u64(st.selected, 19, "keys: x keeps state");
+    // Shift rejects k/j and Ctrl+U/D (including legacy uppercase without Shift).
+    st.select(10, 20, 5);
+    fails = fails + check(
+        !st.handle_key(key_ev(107, keys.MOD_SHIFT, 107), 20, 5),
+        "keys: Shift+k rejected"
+    );
+    fails = fails + check(
+        !st.handle_key(key_ev(106, keys.MOD_SHIFT, 106), 20, 5),
+        "keys: Shift+j rejected"
+    );
+    fails = fails + check(
+        !st.handle_key(key_ev(75, keys.MOD_SHIFT, 107), 20, 5),
+        "keys: Shift+K rejected"
+    );
+    fails = fails + check(
+        !st.handle_key(key_ev(74, keys.MOD_SHIFT, 106), 20, 5),
+        "keys: Shift+J rejected"
+    );
+    fails = fails + check(!st.handle_key(key_ev(75, 0, 107), 20, 5), "keys: legacy K rejected");
+    fails = fails + check(!st.handle_key(key_ev(74, 0, 106), 20, 5), "keys: legacy J rejected");
+    fails = fails + check(
+        !st.handle_key(key_ev(117, keys.MOD_CTRL | keys.MOD_SHIFT, 117), 20, 5),
+        "keys: Ctrl+Shift+u rejected"
+    );
+    fails = fails + check(
+        !st.handle_key(key_ev(100, keys.MOD_CTRL | keys.MOD_SHIFT, 100), 20, 5),
+        "keys: Ctrl+Shift+d rejected"
+    );
+    fails = fails + check(
+        !st.handle_key(key_ev(keys.KEY_UP, keys.MOD_SHIFT, keys.KEY_UP), 20, 5),
+        "keys: Shift+Up rejected"
+    );
+    fails = fails + check(
+        !st.handle_key(key_ev(keys.KEY_DOWN, keys.MOD_SHIFT, keys.KEY_DOWN), 20, 5),
+        "keys: Shift+Down rejected"
+    );
+    fails = fails + check(
+        !st.handle_key(key_ev(keys.KEY_PAGE_UP, keys.MOD_SHIFT, keys.KEY_PAGE_UP), 20, 5),
+        "keys: Shift+PageUp rejected"
+    );
+    fails = fails + check_u64(st.selected, 10, "keys: shift rejections keep selection");
+    return fails;
+}
+
+fn case_keys_extremes() -> u32 {
+    var fails: u32 = 0;
+    var st: table.TableState = table.TableState.new();
+    const rows: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+    const last: u64 = rows - 1;
+    st.select(last, rows, 4);
+    fails = fails + check_u64(st.selected, last, "extremes: select clamps to last row");
+    // i64 minimum steps back by exactly 2^63 without negating i64 minimum.
+    const min_mag: u64 = 9223372036854775807 + 1;
+    fails = fails + check(st.move_by(0 - I64_MAX - 1, rows, 4), "extremes: i64 min moves");
+    fails = fails + check_u64(st.selected, last - min_mag, "extremes: i64 min magnitude");
+    fails = fails + check(st.move_by(0 - I64_MAX - 1, rows, 4), "extremes: i64 min moves again");
+    fails = fails + check(st.selected == 0 && st.offset == 0, "extremes: saturates to 0");
+    fails = fails + check(st.move_by(I64_MAX, rows, 4), "extremes: i64 max moves");
+    fails = fails + check_u64(st.selected, 9223372036854775807, "extremes: i64 max lands");
+    // u64 maximum view rows clamps the page step to i64 maximum without overflow.
+    fails = fails + check(
+        st.handle_key(key_ev(keys.KEY_PAGE_UP, 0, keys.KEY_PAGE_UP), rows, 0xFFFF_FFFF_FFFF_FFFF),
+        "extremes: PageUp with huge viewport"
+    );
+    fails = fails + check_u64(st.selected, 0, "extremes: PageUp lands on 0");
+    fails = fails + check_u64(st.offset, 0, "extremes: PageUp offset 0");
+    fails = fails + check(
+        st.handle_key(key_ev(100, keys.MOD_CTRL, 100), rows, 0xFFFF_FFFF_FFFF_FFFF),
+        "extremes: Ctrl+D with huge viewport"
+    );
+    fails = fails + check_u64(st.selected, 9223372036854775807, "extremes: Ctrl+D lands");
+    fails = fails + check(
+        st.handle_key(key_ev(117, keys.MOD_CTRL, 117), rows, 0xFFFF_FFFF_FFFF_FFFF),
+        "extremes: Ctrl+U with huge viewport"
+    );
+    fails = fails + check_u64(st.selected, 0, "extremes: Ctrl+U lands on 0");
+    // A huge view_rows still pages to the end of a 20-row table.
+    fails = fails + check(
+        st.handle_key(key_ev(keys.KEY_PAGE_DOWN, 0, keys.KEY_PAGE_DOWN), 20, 0xFFFF_FFFF_FFFF_FFFF),
+        "keys: PageDown with huge viewport"
+    );
+    fails = fails + check_u64(st.selected, 19, "keys: PageDown lands on 19");
+    fails = fails + check_u64(st.offset, 0, "keys: PageDown offset 0");
+    // view_rows == 0 pages by 1.
+    st.select(0, 20, 5);
+    fails = fails + check(
+        st.handle_key(key_ev(keys.KEY_PAGE_DOWN, 0, keys.KEY_PAGE_DOWN), 20, 0),
+        "keys: PageDown with zero viewport"
+    );
+    fails = fails + check_u64(st.selected, 1, "keys: zero viewport pages by 1");
+    fails = fails + check(
+        st.handle_key(key_ev(keys.KEY_PAGE_UP, 0, keys.KEY_PAGE_UP), 20, 0),
+        "keys: PageUp with zero viewport"
+    );
+    fails = fails + check_u64(st.selected, 0, "keys: zero viewport pages back");
+    // A synthetic raw Ctrl code falls back to the event's unshifted key.
+    st.select(0, 20, 5);
+    fails = fails + check(st.handle_key(key_ev(4, keys.MOD_CTRL, 100), 20, 5),
+        "keys: raw Ctrl+D code moves");
+    fails = fails + check_u64(st.selected, 5, "keys: raw Ctrl+D lands on 5");
+    // Kitty Shift+G still matches the End chord.
+    fails = fails + check(st.handle_key(key_ev(71, keys.MOD_SHIFT, 103), 20, 5),
+        "keys: Shift+G moves");
+    fails = fails + check_u64(st.selected, 19, "keys: Shift+G lands on 19");
+    // Unmodified associated text does not fall back to the key.
+    st.select(10, 20, 5);
+    fails = fails + check(!st.handle_key(key_ev(285, 0, 103), 20, 5),
+        "keys: associated text rejected");
+    fails = fails + check_u64(st.selected, 10, "keys: associated text keeps selection");
+    return fails;
+}
+
+// ---- width resolution -------------------------------------------------------------------------
+
+fn case_widths() -> u32 {
+    var fails: u32 = 0;
+    // ZWJ family: man + ZWJ + woman + ZWJ + girl + ZWJ + boy (2 cells under
+    // Unicode, 8 scalar cells under Wcwidth), as in the upstream table_tests.
+    var fam_s: txt.String = txt.String.new();
+    push_cp(^fam_s, '\u{1F468}');
+    push_cp(^fam_s, '\u{200D}');
+    push_cp(^fam_s, '\u{1F469}');
+    push_cp(^fam_s, '\u{200D}');
+    push_cp(^fam_s, '\u{1F467}');
+    push_cp(^fam_s, '\u{200D}');
+    push_cp(^fam_s, '\u{1F466}');
+    const fam: str = fam_s.as_str();
+    fails = fails + check_u64(
+        meas.str_width_with(fam, meas.WidthMethod.Unicode), 2,
+        "widths: family is 2 cells under Unicode"
+    );
+    fails = fails + check_u64(
+        meas.str_width_with(fam, meas.WidthMethod.Wcwidth), 8,
+        "widths: family is 8 cells under Wcwidth"
+    );
+
+    var cols: vec.Vec(table.TableCol) = vec.Vec(table.TableCol).new();
+    cols.push(table.table_col("Icon", sty.Sizing.Hug));
+    cols.push(table.table_col(fam, sty.Sizing.Hug));
+    cols.push(table.table_col("Fixed", sty.Sizing.Fixed(3)));
+    var rows: vec.Vec(vec.Vec(str)) = vec.Vec(vec.Vec(str)).new();
+    var r0: vec.Vec(str) = vec.Vec(str).new();
+    r0.push(fam);
+    r0.push("ok");
+    r0.push(fam);
+    rows.push(r0);
+    var r1: vec.Vec(str) = vec.Vec(str).new();
+    r1.push("a");
+    r1.push("b");
+    r1.push("c");
+    rows.push(r1);
+    var st: table.TableState = table.TableState.new();
+    st.toggle_sort(&cols, 1);
+
+    // Default Unicode: col 0 keeps "Icon" (4); sorted col 1 is 2 + arrow 2 = 4;
+    // col 2 is explicit.
+    const res_u: vec.Vec(table.TableCol) = table.table_resolve_widths(&cols, &rows, st);
+    fails = fails + check_width(res_u.get(0).width, sty.Sizing.Fixed(4), "widths: unicode col 0");
+    fails = fails + check_width(res_u.get(1).width, sty.Sizing.Fixed(4), "widths: unicode col 1");
+    fails = fails + check_width(res_u.get(2).width, sty.Sizing.Fixed(3), "widths: unicode col 2");
+
+    // Wcwidth: col 0 widens to the family body cell (8); sorted col 1 is
+    // 8 + arrow 2 = 10.
+    const res_wc: vec.Vec(table.TableCol) =
+        table.table_resolve_widths_with(&cols, &rows, st, meas.WidthMethod.Wcwidth);
+    fails = fails + check_width(res_wc.get(0).width, sty.Sizing.Fixed(8), "widths: wc col 0");
+    fails = fails + check_width(res_wc.get(1).width, sty.Sizing.Fixed(10), "widths: wc col 1");
+    fails = fails + check_width(res_wc.get(2).width, sty.Sizing.Fixed(3), "widths: wc col 2");
+    return fails;
+}
+
+// ---- declaration trees ------------------------------------------------------------------------
+
+fn row_body(v: ^view.View(Msg)) {
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    const fg: color.PackedColor = th.text.foreground;
+    const col0: table.TableCol = table.table_col("PID", sty.Sizing.Fixed(6));
+    table.table_cell(Msg, v, "42", col0, fg, 0);
+    var col1: table.TableCol = table.table_col("Name", sty.Sizing.Fill);
+    col1.align = sty.TextAlign.End;
+    table.table_cell(Msg, v, "cell", col1, fg, 0);
+}
+
+fn case_tree() -> u32 {
+    var fails: u32 = 0;
+    const cols: vec.Vec(table.TableCol) = test_cols();
+    var st: table.TableState = table.TableState.new();
+    fails = fails + check(st.toggle_sort(&cols, 1), "tree: sort accepted");
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+
+    var v: view.View(Msg) = fresh(80, 24);
+    const root: view.Group = v.open_col_keyed("root", sty.Box.fill());
+    const he: view.ViewErr = table.table_header(Msg, ^v, "hdr", &cols, st, 1);
+    fails = fails + check(he == view.ViewErr.Done, "tree: header closes");
+    var i: u64 = 0;
+    while i < 3 {
+        const re: view.ViewErr = table.table_row(Msg, ^v, i, i == 1, 1, row_body);
+        fails = fails + check(re == view.ViewErr.Done, "tree: row closes");
+        i = i + 1;
+    }
+    const ce: view.ViewErr = v.end(root);
+    fails = fails + check(ce == view.ViewErr.Done, "tree: root closes");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "tree: finish_build");
+
+    // 1 root Col + header (Row + 6 leaves/cells) + 3 rows x (Row + 2 cells) = 18.
+    fails = fails + check_u64(v.decl.kind.len() as u64, 18, "tree: 18 nodes");
+    fails = fails + check(v.decl.kind.get(0) == slab.NodeKind.Col, "tree: root is Col");
+    fails = fails + check(v.decl.kind.get(1) == slab.NodeKind.Row, "tree: header is Row");
+    fails = fails + check(v.decl.style.get(1).bg == th.raised.raw, "tree: header raised bg");
+    fails = fails + check(v.decl.kind.get(2) == slab.NodeKind.Text, "tree: PID label is Text");
+    const pid_off: usize = v.decl.text_off.get(2) as usize;
+    const pid_len: usize = v.decl.text_len.get(2) as usize;
+    fails = fails + check_str(
+        v.decl.text.as_str()[pid_off..pid_off + pid_len], "PID", "tree: PID text"
+    );
+    fails = fails + check(v.decl.style.get(2).fg == th.quiet.foreground.raw, "tree: PID quiet fg");
+    fails = fails + check(
+        (v.decl.style.get(2).attr & color.ATTR_BOLD) != 0, "tree: PID bold"
+    );
+    fails = fails + check(v.decl.kind.get(3) == slab.NodeKind.Row, "tree: sorted cell is Row");
+    fails = fails + check(v.decl.w.get(3) == sty.Sizing.Fill, "tree: sorted cell Fill width");
+    const name_off: usize = v.decl.text_off.get(4) as usize;
+    const name_len: usize = v.decl.text_len.get(4) as usize;
+    fails = fails + check_str(
+        v.decl.text.as_str()[name_off..name_off + name_len], "Name", "tree: Name text"
+    );
+    fails = fails + check(
+        v.decl.style.get(4).fg == th.accent.foreground.raw, "tree: Name accent fg"
+    );
+    fails = fails + check(
+        (v.decl.style.get(4).attr & color.ATTR_BOLD) != 0, "tree: Name bold"
+    );
+    const sp_off: usize = v.decl.text_off.get(5) as usize;
+    const sp_len: usize = v.decl.text_len.get(5) as usize;
+    fails = fails + check_str(
+        v.decl.text.as_str()[sp_off..sp_off + sp_len], " ", "tree: space leaf"
+    );
+    fails = fails + check(v.decl.kind.get(6) == slab.NodeKind.Box, "tree: arrow is Box");
+    fails = fails + check(v.decl.min_w.get(6) == 1, "tree: arrow min width 1");
+    const ar_off: usize = v.decl.text_off.get(7) as usize;
+    const ar_len: usize = v.decl.text_len.get(7) as usize;
+    fails = fails + check_str(
+        v.decl.text.as_str()[ar_off..ar_off + ar_len], "↓", "tree: down arrow"
+    );
+    fails = fails + check(
+        v.decl.style.get(7).fg == th.accent.foreground.raw, "tree: arrow accent fg"
+    );
+    fails = fails + check(
+        (v.decl.style.get(7).attr & color.ATTR_BOLD) != 0, "tree: arrow bold"
+    );
+    fails = fails + check(v.decl.kind.get(8) == slab.NodeKind.Text, "tree: CPU is Text");
+    const cpu_off: usize = v.decl.text_off.get(8) as usize;
+    const cpu_len: usize = v.decl.text_len.get(8) as usize;
+    fails = fails + check_str(
+        v.decl.text.as_str()[cpu_off..cpu_off + cpu_len], "CPU", "tree: CPU text"
+    );
+    fails = fails + check(v.decl.style.get(8).fg == th.quiet.foreground.raw, "tree: CPU quiet fg");
+    fails = fails + check(v.decl.w.get(8) == sty.Sizing.Fixed(5), "tree: CPU fixed width");
+
+    // Rows: focusable, the middle one selected; gap 1; cells aligned.
+    fails = fails + check(v.decl.kind.get(9) == slab.NodeKind.Row, "tree: row 0 is Row");
+    fails = fails + check(
+        (v.decl.focus_flags.get(9) & slab.FOCUS_CAN) != 0, "tree: row 0 focusable"
+    );
+    fails = fails + check(
+        (v.decl.focus_flags.get(9) & slab.FOCUS_SELECTED) == 0, "tree: row 0 not selected"
+    );
+    fails = fails + check(v.decl.kind.get(12) == slab.NodeKind.Row, "tree: row 1 is Row");
+    fails = fails + check(
+        (v.decl.focus_flags.get(12) & slab.FOCUS_CAN) != 0, "tree: row 1 focusable"
+    );
+    fails = fails + check(
+        (v.decl.focus_flags.get(12) & slab.FOCUS_SELECTED) != 0, "tree: row 1 selected"
+    );
+    fails = fails + check(v.decl.kind.get(15) == slab.NodeKind.Row, "tree: row 2 is Row");
+    fails = fails + check(
+        (v.decl.focus_flags.get(15) & slab.FOCUS_SELECTED) == 0, "tree: row 2 not selected"
+    );
+    fails = fails + check(v.decl.style.get(12).gap == 1, "tree: row gap 1");
+    fails = fails + check(v.decl.kind.get(10) == slab.NodeKind.Text, "tree: cell 0 is Text");
+    const c0_off: usize = v.decl.text_off.get(10) as usize;
+    const c0_len: usize = v.decl.text_len.get(10) as usize;
+    fails = fails + check_str(
+        v.decl.text.as_str()[c0_off..c0_off + c0_len], "42", "tree: cell 0 text"
+    );
+    fails = fails + check(v.decl.w.get(10) == sty.Sizing.Fixed(6), "tree: cell 0 fixed width");
+    fails = fails + check(
+        (v.decl.style.get(10).flags & packed.SFLAG_TEXT_RIGHT) == 0, "tree: cell 0 not right"
+    );
+    fails = fails + check(v.decl.kind.get(11) == slab.NodeKind.Text, "tree: cell 1 is Text");
+    const c1_off: usize = v.decl.text_off.get(11) as usize;
+    const c1_len: usize = v.decl.text_len.get(11) as usize;
+    fails = fails + check_str(
+        v.decl.text.as_str()[c1_off..c1_off + c1_len], "cell", "tree: cell 1 text"
+    );
+    fails = fails + check(v.decl.w.get(11) == sty.Sizing.Fill, "tree: cell 1 fill width");
+    fails = fails + check(
+        (v.decl.style.get(11).flags & packed.SFLAG_TEXT_RIGHT) != 0, "tree: cell 1 right align"
+    );
+
+    // Ids: keyed root, header under it, index-scoped "th" row, arrow box under
+    // that, and index-scoped row keys.
+    const root_id: nid.Id = nid.Id.child(nid.Id.root(), "root");
+    fails = fails + check(v.decl.id.get(0) == root_id, "tree: root id");
+    fails = fails + check(
+        v.decl.id.get(1) == nid.Id.child(root_id, "hdr"), "tree: header id"
+    );
+    const th_id: nid.Id = nid.Id.index(nid.Id.child(root_id, "hdr"), 1);
+    fails = fails + check(
+        v.decl.id.get(3) == nid.Id.child(th_id, "th"), "tree: th row id"
+    );
+    fails = fails + check(
+        v.decl.id.get(6) == nid.Id.child(nid.Id.child(th_id, "th"), "arrow"), "tree: arrow id"
+    );
+    fails = fails + check(
+        v.decl.id.get(9) == nid.Id.child(nid.Id.index(root_id, 0), "tr"),
+        "tree: row 0 id"
+    );
+
+    io.println("-- full table tree:");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+fn case_tree_asc() -> u32 {
+    var fails: u32 = 0;
+    const cols: vec.Vec(table.TableCol) = test_cols();
+    var asc: table.TableState = table.TableState.new();
+    fails = fails + check(asc.toggle_sort(&cols, 1), "asc: first toggle");
+    fails = fails + check(asc.toggle_sort(&cols, 1), "asc: second toggle");
+    fails = fails + check(sort_is(asc, 1, false), "asc: ascending state");
+
+    var v: view.View(Msg) = fresh(80, 24);
+    const he: view.ViewErr = table.table_header(Msg, ^v, "hdr", &cols, asc, 1);
+    fails = fails + check(he == view.ViewErr.Done, "asc: header closes");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "asc: finish_build");
+    fails = fails + check_u64(v.decl.kind.len() as u64, 8, "asc: 8 nodes");
+    const t1_off: usize = v.decl.text_off.get(1) as usize;
+    const t1_len: usize = v.decl.text_len.get(1) as usize;
+    fails = fails + check_str(
+        v.decl.text.as_str()[t1_off..t1_off + t1_len], "PID", "asc: PID text"
+    );
+    fails = fails + check(v.decl.kind.get(2) == slab.NodeKind.Row, "asc: th row");
+    const t3_off: usize = v.decl.text_off.get(3) as usize;
+    const t3_len: usize = v.decl.text_len.get(3) as usize;
+    fails = fails + check_str(
+        v.decl.text.as_str()[t3_off..t3_off + t3_len], "Name", "asc: Name text"
+    );
+    const t6_off: usize = v.decl.text_off.get(6) as usize;
+    const t6_len: usize = v.decl.text_len.get(6) as usize;
+    fails = fails + check_str(
+        v.decl.text.as_str()[t6_off..t6_off + t6_len], "↑", "asc: up arrow"
+    );
+    const t7_off: usize = v.decl.text_off.get(7) as usize;
+    const t7_len: usize = v.decl.text_len.get(7) as usize;
+    fails = fails + check_str(
+        v.decl.text.as_str()[t7_off..t7_off + t7_len], "CPU", "asc: CPU text"
+    );
+    io.println("-- ascending header tree:");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+fn case_tree_unsortable() -> u32 {
+    var fails: u32 = 0;
+    const cols: vec.Vec(table.TableCol) = test_cols();
+    // Sort points at the non-sortable column 2: no arrows, no highlights.
+    var unsort: table.TableState = table.TableState {
+        selected: 0,
+        offset: 0,
+        sort: Option.Some(table.TableSort { col: 2, desc: true }),
+    };
+    var v: view.View(Msg) = fresh(80, 24);
+    const he: view.ViewErr = table.table_header(Msg, ^v, "hdr", &cols, unsort, 1);
+    fails = fails + check(he == view.ViewErr.Done, "unsort: header closes");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "unsort: finish_build");
+    fails = fails + check_u64(v.decl.kind.len() as u64, 4, "unsort: 4 nodes");
+    const t3_off: usize = v.decl.text_off.get(3) as usize;
+    const t3_len: usize = v.decl.text_len.get(3) as usize;
+    fails = fails + check_str(
+        v.decl.text.as_str()[t3_off..t3_off + t3_len], "CPU", "unsort: CPU text"
+    );
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    fails = fails + check(
+        v.decl.style.get(3).fg == th.quiet.foreground.raw, "unsort: CPU quiet fg"
+    );
+    return fails;
+}
+
+pub fn main() -> i32 {
+    var fails: u32 = 0;
+    fails = fails + case_clamp_select_move();
+    fails = fails + case_sort();
+    fails = fails + case_bounds();
+    fails = fails + case_keys();
+    fails = fails + case_keys_extremes();
+    fails = fails + case_widths();
+    fails = fails + case_tree();
+    fails = fails + case_tree_asc();
+    fails = fails + case_tree_unsortable();
+
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

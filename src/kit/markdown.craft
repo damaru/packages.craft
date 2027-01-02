@@ -1,0 +1,1081 @@
+// markdown.craft — Phase-14 kit markdown renderer (task P14.3).
+//
+// Port of the Claw `tea` plugin markdown renderer
+// (../claw/plugins/tea/tea_markdown.c — 1195 lines of C) into the Craft kit
+// idiom: a two-stage pipeline that first parses a markdown subset into an
+// inspectable node tree (`MdNode` / `MdSpan`), then renders that tree into the
+// P8 `View<Msg>` declaration builder (src/view.craft) through the leaf emitters
+// (src/leaves.craft), mapping each construct onto theme pens.
+//
+// Semantics kept from tea:
+//   * block order — fenced code, ATX heading, setext heading, rule, blockquote,
+//     list, paragraph (tea `tea_markdown_render_in` main loop).
+//   * inline grammar — escapes, `<url>` autolinks, bare `http(s)://` URLs,
+//     `code` spans, `***`/`**`/`*` (and `_`) emphasis, `~~strike~~`,
+//     `[label](url)` links, `![alt](url)` images (tea `parse_inline`).
+//   * list markers — `-`/`*`/`+` bullets, `N.` ordered, `[ ]`/`[x]` tasks; the
+//     bullet/number/task ink follows tea's `38;5;39;1` / `;42;1` / `;244`
+//     triple (mapped to theme pens in the renderer).
+//   * headings — `#`..`######` with trailing `#`/space stripped; setext `===`
+//     is level 1 and `---` level 2 (tea `heading`/`setext`).
+//   * rules — three or more `-`/`*`/`_` (tea `rule`).
+//
+// Deviations from tea (recorded in examples/tui/PORT-PLAN.md under P14.3):
+//   * tea flattens nested lists into independently-indented paragraphs; this
+//     port keeps the nesting in the node tree (`MdNode.children`), so a nested
+//     list is a child list-item node rather than a sibling paragraph. The
+//     renderer flattens it back to one leaf per item with a two-space-per-level
+//     indent, like tea's visual output.
+//   * tea does its own ANSI word-wrap to `opts.width` and emits raw SGR per
+//     glyph; here wrapping is delegated to the kit's RichText layout and colour
+//     comes from theme pens (the src/kit precedent, P14.1/P14.2).
+//   * links become real OSC 8 hyperlink spans (`leaves.link_span`) carrying the
+//     URL, instead of tea's inline `label (url)` text.
+//   * span text is owned (`text.String`) rather than borrowed: paragraph/quote_node
+//     text is assembled from several source lines, so a borrowed slice would not
+//     outlive the parse. tea likewise malloc()s each segment.
+//   * tables (`render_table`), terminal/definition lines (`: `/`~ `),
+//     reference-style links + the trailing `References` block (`add_refs`), and
+//     sandbox image rendering (`image_block`) are NOT ported — they are outside
+//     the heading/emphasis/code/list/link/quote_node subset this task targets. A
+//     `|` row is plain paragraph text; `![alt](url)` renders as a link span
+//     labelled with the alt text (tea's own no-sandbox fallback is a text
+//     placeholder too). `:emoji:` names are left as literal text.
+//
+// The public API follows tea's names where Craft allows; see PORT-PLAN.md P14.3.
+
+use vec = include(std/vec.craft);
+use text = include(std/str.craft);
+use sty = include(../style.craft);
+use theme = include(../theme.craft);
+use view = include(../view.craft);
+use leaves = include(../leaves.craft);
+
+// ---- inline model ---------------------------------------------------------------------------------
+
+/// One inline run. `text`/`url` are owned (paragraph/quote_node text is assembled
+/// during parsing, so it cannot borrow the caller's buffer); the flags mirror
+/// tea's `MD_BOLD`/`MD_ITALIC`/`MD_CODE`/`MD_STRIKE`/`MD_LINK` bit set.
+pub struct MdSpan {
+    pub text: text.String,
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    pub strike: bool,
+    pub link: bool,
+    pub url: text.String,
+}
+
+/// An all-default span: no flags, empty text/url.
+pub fn md_span() -> MdSpan {
+    return MdSpan {
+        text: text.String.new(),
+        bold: false,
+        italic: false,
+        code: false,
+        strike: false,
+        link: false,
+        url: text.String.new(),
+    };
+}
+
+// ---- node model ----------------------------------------------------------------------------------
+
+/// One block/list-item node kind.
+pub enum MdKind {
+    Heading,
+    Paragraph,
+    Code,
+    Rule,
+    Quote,
+    List,
+    Item,
+}
+
+/// One document node. A FLAT struct (no recursive type): inline content is
+/// referenced by `spans` (indices into the doc's span arena) and nested
+/// structure by `children` (indices into the doc's node arena). Referencing
+/// children by `u32` index — rather than a recursive `vec.MdNode` — keeps the
+/// C backend's drop glue simple (a directly self-recursive struct with payload
+/// vectors does not lower reliably). The scalar fields are the per-kind
+/// payload: `level` for headings, the marker fields for items, `lang`/`body`
+/// for code blocks.
+pub struct MdNode {
+    pub kind: MdKind,
+    pub level: u64,
+    pub ordered: bool,
+    pub num: u64,
+    pub task: i64,
+    pub lang: str,
+    pub body: text.String,
+    pub spans: vec.Vec(u32),
+    pub children: vec.Vec(u32),
+}
+
+/// A node with kind `Paragraph` and empty payload (the `md_node()` baseline).
+pub fn md_node() -> MdNode {
+    return MdNode {
+        kind: MdKind.Paragraph,
+        level: 0,
+        ordered: false,
+        num: 0,
+        task: -1,
+        lang: "",
+        body: text.String.new(),
+        spans: vec.Vec(u32).new(),
+        children: vec.Vec(u32).new(),
+    };
+}
+
+/// A parsed document: a node arena and a span arena, referenced by `u32`
+/// indices. Top-level blocks are `nodes[0..]`; a `List` node's `children` are
+/// `Item` node indices, and an `Item`'s `children` are nested `Item` indices.
+pub struct MdDoc {
+    pub nodes: vec.Vec(MdNode),
+    pub spans: vec.Vec(MdSpan),
+    /// Indices of the top-level blocks in document order. `nodes` also holds
+    /// the `Item` nodes that belong to lists, so rendering walks `top`, not
+    /// every node.
+    pub top: vec.Vec(u32),
+}
+
+/// An empty document.
+pub fn md_doc() -> MdDoc {
+    return MdDoc {
+        nodes: vec.Vec(MdNode).new(),
+        spans: vec.Vec(MdSpan).new(),
+        top: vec.Vec(u32).new(),
+    };
+}
+
+// ---- small helpers --------------------------------------------------------------------------------
+
+fn owned(s: str) -> text.String {
+    return text.String.from_str(s);
+}
+
+fn is_space_byte(b: u8) -> bool {
+    return b == 32 || b == 9;
+}
+
+fn trim_start(s: str) -> str {
+    var i: usize = 0;
+    while i < s.len && is_space_byte(s[i]) { i = i + 1; }
+    return s[i..s.len];
+}
+
+fn trim_end(s: str) -> str {
+    var j: usize = s.len;
+    while j > 0 && is_space_byte(s[j - 1]) { j = j - 1; }
+    return s[0..j];
+}
+
+fn trim(s: str) -> str {
+    var i: usize = 0;
+    var j: usize = s.len;
+    while i < j && is_space_byte(s[i]) { i = i + 1; }
+    while j > i && is_space_byte(s[j - 1]) { j = j - 1; }
+    return s[i..j];
+}
+
+fn has_prefix(s: str, prefix: str) -> bool {
+    if prefix.len > s.len { return false; }
+    var k: usize = 0;
+    while k < prefix.len {
+        if s[k] != prefix[k] { return false; }
+        k = k + 1;
+    }
+    return true;
+}
+
+fn has_prefix_at(s: str, i: usize, prefix: str) -> bool {
+    if i + prefix.len > s.len { return false; }
+    var k: usize = 0;
+    while k < prefix.len {
+        if s[i + k] != prefix[k] { return false; }
+        k = k + 1;
+    }
+    return true;
+}
+
+/// Leading-whitespace column of a raw line (tea's `t.p - ln.p`).
+fn indent_of(s: str) -> usize {
+    var i: usize = 0;
+    while i < s.len && (s[i] == 32 || s[i] == 9) { i = i + 1; }
+    return i;
+}
+
+/// `needle` search in `s` starting at `from`; `None` when absent.
+fn find_from(s: str, from: usize, needle: str) -> Option(usize) {
+    if needle.len == 0 { return Option.Some(from); }
+    if from + needle.len > s.len { return Option.None; }
+    const lim: usize = s.len - needle.len;
+    var i: usize = from;
+    while i <= lim {
+        var ok: bool = true;
+        var j: usize = 0;
+        while j < needle.len {
+            if s[i + j] != needle[j] { ok = false; break; }
+            j = j + 1;
+        }
+        if ok { return Option.Some(i); }
+        i = i + 1;
+    }
+    return Option.None;
+}
+
+fn utf8_len(b: u8) -> usize {
+    if b < 128 { return 1; }
+    if (b & 0xE0) == 0xC0 { return 2; }
+    if (b & 0xF0) == 0xE0 { return 3; }
+    if (b & 0xF8) == 0xF0 { return 4; }
+    return 1;
+}
+
+/// `isalnum || '_'` — tea `is_word_byte`, used for the `_` emphasis boundary
+/// rule and bare-URL start detection.
+fn is_word_byte(b: u8) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+}
+
+const URL_PUNCT: str = "-._~:/?#[]@!$&'()*+,;=%";
+
+fn is_url_char(b: u8) -> bool {
+    if is_word_byte(b) { return true; }
+    var i: usize = 0;
+    while i < URL_PUNCT.len {
+        if URL_PUNCT[i] == b { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Trailing punctuation a bare URL should not swallow — tea's `.,;:!?)]}`.
+fn is_url_trailing(b: u8) -> bool {
+    return b == 46 || b == 44 || b == 59 || b == 58 || b == 33 || b == 63 ||
+        b == 41 || b == 93 || b == 125;
+}
+
+/// Append `v` in decimal to `buf` (the port has no integer formatter in scope;
+/// same fixed-buffer trick as forms.write_u64).
+fn push_u64(buf: ^text.String, v: u64) {
+    var digits: [20]u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    if v == 0 {
+        buf.push_byte(48);
+        return;
+    }
+    var k: usize = 0;
+    var n: u64 = v;
+    while n > 0 {
+        digits[k] = ((n % 10) as u8) + 48;
+        n = n / 10;
+        k = k + 1;
+    }
+    while k > 0 {
+        k = k - 1;
+        buf.push_byte(digits[k]);
+    }
+}
+
+// ---- inline parser --------------------------------------------------------------------------------
+
+fn push_run(
+    out: ^vec.Vec(MdSpan),
+    body: str,
+    bold: bool,
+    italic: bool,
+    code: bool,
+    strike: bool,
+) {
+    if body.len > 0 {
+        out.push(MdSpan {
+            text: owned(body),
+            bold: bold,
+            italic: italic,
+            code: code,
+            strike: strike,
+            link: false,
+            url: text.String.new(),
+        });
+    }
+}
+
+/// Recursive inline parser (tea `parse_inline`). Emphasis/strike recurse with
+/// the extra flag OR'd onto the inherited ones, exactly like tea's
+/// `flags | MD_*`. Span text is copied into owned buffers.
+fn inline_into(
+    src: str,
+    bold: bool,
+    italic: bool,
+    code: bool,
+    strike: bool,
+    out: ^vec.Vec(MdSpan),
+) {
+    var i: usize = 0;
+    var run_start: usize = 0;
+    const n: usize = src.len;
+    while i < n {
+        const ch: u8 = src[i];
+
+        // `\X` — copy the next UTF-8 scalar literally (tea escape branch).
+        if ch == 92 && i + 1 < src.len {
+            const k: usize = utf8_len(src[i + 1]);
+            push_run(out, src[run_start..i], bold, italic, code, strike);
+            push_run(out, src[i + 1..i + 1 + k], bold, italic, code, strike);
+            run_start = i + 1 + k;
+            i = run_start;
+            continue;
+        }
+
+        // `<url>` autolink.
+        if ch == 60 {
+            match find_from(src, i + 1, ">") {
+                Some(e) => {
+                    if e > i + 1 {
+                        const a: str = src[i + 1..e];
+                        if has_prefix(a, "http://") || has_prefix(a, "https://") ||
+                            has_prefix(a, "mailto:") {
+                            push_run(out, src[run_start..i], bold, italic, code, strike);
+                            out.push(MdSpan {
+                                text: owned(a),
+                                bold: bold,
+                                italic: italic,
+                                code: code,
+                                strike: strike,
+                                link: true,
+                                url: owned(a),
+                            });
+                            run_start = e + 1;
+                            i = run_start;
+                            continue;
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+
+        // bare http(s) URL at a word boundary.
+        if ch == 104 && (i == 0 || !is_word_byte(src[i - 1])) &&
+            (has_prefix_at(src, i, "http://") || has_prefix_at(src, i, "https://")) {
+            var j: usize = i;
+            while j < src.len && is_url_char(src[j]) { j = j + 1; }
+            while j > i && is_url_trailing(src[j - 1]) { j = j - 1; }
+            push_run(out, src[run_start..i], bold, italic, code, strike);
+            out.push(MdSpan {
+                text: owned(src[i..j]),
+                bold: bold,
+                italic: italic,
+                code: code,
+                strike: strike,
+                link: true,
+                url: owned(src[i..j]),
+            });
+            run_start = j;
+            i = run_start;
+            continue;
+        }
+
+        // `code`
+        if ch == 96 {
+            match find_from(src, i + 1, "`") {
+                Some(e) => {
+                    if e > i + 1 {
+                        push_run(out, src[run_start..i], bold, italic, code, strike);
+                        out.push(MdSpan {
+                            text: owned(src[i + 1..e]),
+                            bold: bold,
+                            italic: italic,
+                            code: true,
+                            strike: strike,
+                            link: false,
+                            url: text.String.new(),
+                        });
+                        run_start = e + 1;
+                        i = run_start;
+                        continue;
+                    }
+                }
+                None => {}
+            }
+        }
+
+        // * / _ emphasis
+        if (ch == 42 || ch == 95) && i + 1 < src.len {
+            // an intraword `_` is literal (tea's word-byte rule)
+            if ch == 95 && i > 0 && i + 1 < src.len &&
+                is_word_byte(src[i - 1]) && is_word_byte(src[i + 1]) {
+                i = i + 1;
+                continue;
+            }
+            var done: bool = false;
+            // *** / ___ — bold + italic
+            if i + 3 <= src.len && src[i + 1] == ch && src[i + 2] == ch {
+                const tri: str = if ch == 42 { "***" } else { "___" };
+                match find_from(src, i + 3, tri) {
+                    Some(e) => {
+                        if e > i + 3 {
+                            push_run(out, src[run_start..i], bold, italic, code, strike);
+                            inline_into(src[i + 3..e], true, true, code, strike, out);
+                            run_start = e + 3;
+                            i = run_start;
+                            done = true;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if !done && i + 2 <= src.len && src[i + 1] == ch {
+                // ** / __ — bold (tea does not fall back to single here)
+                const dbl: str = if ch == 42 { "**" } else { "__" };
+                match find_from(src, i + 2, dbl) {
+                    Some(e) => {
+                        if e > i + 2 {
+                            push_run(out, src[run_start..i], bold, italic, code, strike);
+                            inline_into(src[i + 2..e], true, italic, code, strike, out);
+                            run_start = e + 2;
+                            i = run_start;
+                            done = true;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if !done && !(i + 2 <= src.len && src[i + 1] == ch) {
+                // single * / _ — italic, only when it does not look like a pair
+                const one: str = if ch == 42 { "*" } else { "_" };
+                match find_from(src, i + 1, one) {
+                    Some(e) => {
+                        if e > i + 1 {
+                            push_run(out, src[run_start..i], bold, italic, code, strike);
+                            inline_into(src[i + 1..e], bold, true, code, strike, out);
+                            run_start = e + 1;
+                            i = run_start;
+                            done = true;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if done { continue; }
+        }
+
+        // ~~strike~~
+        if ch == 126 && i + 1 < src.len && src[i + 1] == 126 {
+            match find_from(src, i + 2, "~~") {
+                Some(e) => {
+                    if e > i + 2 {
+                        push_run(out, src[run_start..i], bold, italic, code, strike);
+                        inline_into(src[i + 2..e], bold, italic, code, true, out);
+                        run_start = e + 2;
+                        i = run_start;
+                        continue;
+                    }
+                }
+                None => {}
+            }
+        }
+
+        // ![alt](url) — image, rendered as a link labelled with the alt text
+        if ch == 33 && i + 1 < src.len && src[i + 1] == 91 {
+            match find_from(src, i + 2, "](") {
+                Some(close) => {
+                    match find_from(src, close + 2, ")") {
+                        Some(end) => {
+                            if end > close {
+                                push_run(out, src[run_start..i], bold, italic, code, strike);
+                                const alt: str = src[i + 2..close];
+                                const url: str = src[close + 2..end];
+                                const label: str = if alt.len > 0 { alt } else { url };
+                                out.push(MdSpan {
+                                    text: owned(label),
+                                    bold: bold,
+                                    italic: italic,
+                                    code: false,
+                                    strike: strike,
+                                    link: true,
+                                    url: owned(url),
+                                });
+                                run_start = end + 1;
+                                i = run_start;
+                                continue;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+
+        // [label](url)
+        if ch == 91 {
+            match find_from(src, i + 1, "](") {
+                Some(close) => {
+                    match find_from(src, close + 2, ")") {
+                        Some(end) => {
+                            if end > close {
+                                push_run(out, src[run_start..i], bold, italic, code, strike);
+                                out.push(MdSpan {
+                                    text: owned(src[i + 1..close]),
+                                    bold: bold,
+                                    italic: italic,
+                                    code: false,
+                                    strike: strike,
+                                    link: true,
+                                    url: owned(src[close + 2..end]),
+                                });
+                                run_start = end + 1;
+                                i = run_start;
+                                continue;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+
+        // plain literal byte — joins the pending run
+        i = i + 1;
+    }
+    push_run(out, src[run_start..src.len], bold, italic, code, strike);
+}
+
+/// Parse inline markdown in `src` into styled spans (public for tests).
+pub fn parse_inline(src: str) -> vec.Vec(MdSpan) {
+    var out: vec.Vec(MdSpan) = vec.Vec(MdSpan).new();
+    inline_into(src, false, false, false, false, ^out);
+    return out;
+}
+// ---- block parsers -------------------------------------------------------------------------------
+
+/// Split `src` into lines, dropping a trailing `\r` (tea's line splitter).
+fn split_lines(src: str) -> vec.Vec(str) {
+    var out: vec.Vec(str) = vec.Vec(str).new();
+    var start: usize = 0;
+    var i: usize = 0;
+    while i <= src.len {
+        if i == src.len || src[i] == 10 {
+            var n: usize = i - start;
+            if n > 0 && src[start + n - 1] == 13 { n = n - 1; }
+            out.push(src[start..start + n]);
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// ATX heading level (1..6), or 0 when `s` is not one (tea `heading`).
+fn atx_level(s: str) -> u64 {
+    var i: usize = 0;
+    while i < s.len && s[i] == 32 { i = i + 1; }
+    var l: usize = 0;
+    while i + l < s.len && s[i + l] == 35 { l = l + 1; }
+    if l < 1 || l > 6 { return 0; }
+    if i + l >= s.len || s[i + l] != 32 { return 0; }
+    return l as u64;
+}
+
+/// ATX heading text: leading `#`s + one space stripped, trailing `#`/space
+/// stripped (tea `heading`).
+fn atx_text(s: str) -> str {
+    var i: usize = 0;
+    while i < s.len && s[i] == 32 { i = i + 1; }
+    var l: usize = 0;
+    while i + l < s.len && s[i + l] == 35 { l = l + 1; }
+    var t: str = s[i + l + 1..s.len];
+    var k: usize = t.len;
+    while k > 0 && (t[k - 1] == 32 || t[k - 1] == 35) { k = k - 1; }
+    return t[0..k];
+}
+
+/// Setext underline level: 1 for `===`, 2 for `---`, 0 otherwise (tea
+/// `setext`). Needs three or more of the same character and nothing after.
+fn setext_level(s: str) -> u64 {
+    var i: usize = 0;
+    while i < s.len && s[i] == 32 { i = i + 1; }
+    if i >= s.len { return 0; }
+    const ch: u8 = s[i];
+    if ch != 61 && ch != 45 { return 0; }
+    var n: usize = 0;
+    while i < s.len && s[i] == ch { n = n + 1; i = i + 1; }
+    while i < s.len && s[i] == 32 { i = i + 1; }
+    if i < s.len || n < 3 { return 0; }
+    if ch == 61 { return 1; }
+    return 2;
+}
+
+/// Horizontal rule: three or more `-`/`*`/`_` (spaces allowed) (tea `rule`).
+fn is_rule(s: str) -> bool {
+    var i: usize = 0;
+    while i < s.len && s[i] == 32 { i = i + 1; }
+    if i >= s.len { return false; }
+    const ch: u8 = s[i];
+    if ch != 45 && ch != 42 && ch != 95 { return false; }
+    var n: usize = 0;
+    while i < s.len {
+        if s[i] == ch { n = n + 1; }
+        else if s[i] != 32 { return false; }
+        i = i + 1;
+    }
+    return n >= 3;
+}
+
+/// Does the trimmed line open a list item (bullet or ordered)?
+fn has_list_marker(t: str) -> bool {
+    if t.len == 0 { return false; }
+    if t.len > 1 && t[1] == 32 && (t[0] == 45 || t[0] == 42 || t[0] == 43) {
+        return true;
+    }
+    var k: usize = 0;
+    while k < t.len && t[k] >= 48 && t[k] <= 57 { k = k + 1; }
+    if k > 0 && k + 1 < t.len && t[k] == 46 && t[k + 1] == 32 { return true; }
+    return false;
+}
+
+/// Does `s` open a block? Used to break paragraphs and guard setext
+/// (tea `starts_block`, minus the table-pipe clause).
+fn starts_block(s: str) -> bool {
+    var i: usize = 0;
+    while i < s.len && s[i] == 32 { i = i + 1; }
+    if i + 2 < s.len && s[i] == 96 && s[i + 1] == 96 && s[i + 2] == 96 { return true; }
+    if i + 2 < s.len && s[i] == 126 && s[i + 1] == 126 && s[i + 2] == 126 { return true; }
+    if atx_level(s) > 0 { return true; }
+    if i < s.len && s[i] == 62 { return true; }
+    if has_list_marker(s) { return true; }
+    return false;
+}
+
+/// Parse `text` into inline spans, appending them to the `arena` span vector
+/// and recording each new span's index in `out`. Owned span text means the
+/// caller's joined source string may be a local.
+fn add_inline_spans(text: str, arena: ^vec.Vec(MdSpan), out: ^vec.Vec(u32)) {
+    const start: u32 = arena.len() as u32;
+    inline_into(text, false, false, false, false, arena);
+    const stop: u32 = arena.len() as u32;
+    var ix: u32 = start;
+    while ix < stop {
+        out.push(ix);
+        ix = ix + 1;
+    }
+}
+
+/// Parse the list block starting at `lines[lo]`. Appends one `Item` node per
+/// item to the node arena and records their indices in `out_kids`; nested
+/// items recurse into the parent item's `children`. Returns the index of the
+/// first line not part of the list.
+fn parse_list(
+    nodes: ^vec.Vec(MdNode),
+    spans: ^vec.Vec(MdSpan),
+    lines: &vec.Vec(str),
+    n: usize,
+    lo: usize,
+    out_kids: ^vec.Vec(u32),
+) -> usize {
+    var i: usize = lo;
+    const base: usize = indent_of(*lines.get_ref(lo));
+    while i < n {
+        const raw: str = *lines.get_ref(i);
+        const t: str = trim(raw);
+        if t.len == 0 { break; }
+        const ci: usize = indent_of(raw);
+        if ci != base { break; }
+        if !has_list_marker(t) { break; }
+
+        // marker: bullet or ordered number
+        var ordered: bool = false;
+        var num: u64 = 0;
+        var body: str = "";
+        var marker_width: usize = 0;
+        if t.len > 1 && t[1] == 32 && (t[0] == 45 || t[0] == 42 || t[0] == 43) {
+            body = trim_start(t[2..t.len]);
+            marker_width = 2;
+        }
+        else {
+            var k: usize = 0;
+            var val: u64 = 0;
+            while k < t.len && t[k] >= 48 && t[k] <= 57 {
+                val = val * 10 + (t[k] - 48) as u64;
+                k = k + 1;
+            }
+            ordered = true;
+            num = val;
+            body = trim_start(t[k + 2..t.len]);
+            marker_width = k + 2;
+        }
+
+        // task prefix `[ ] ` / `[x] ` / `[X] `
+        var task: i64 = -1;
+        if body.len >= 4 && body[0] == 91 && body[1] != 0 && body[2] == 93 && body[3] == 32 {
+            if body[1] == 32 { task = 0; }
+            else if body[1] == 120 || body[1] == 88 { task = 1; }
+            if task >= 0 {
+                body = trim_start(body[4..body.len]);
+                marker_width = marker_width + 4;
+            }
+        }
+
+        // gather continuation text and locate a nested list
+        const content_indent: usize = ci + marker_width;
+        var extra: text.String = text.String.new();
+        var j: usize = i + 1;
+        var children_start: usize = n;
+        while j < n {
+            const r: str = *lines.get_ref(j);
+            const rt: str = trim(r);
+            if rt.len == 0 { break; }
+            const rj: usize = indent_of(r);
+            if rj < content_indent { break; }
+            if has_list_marker(rt) {
+                children_start = j;
+                break;
+            }
+            if extra.len() > 0 { extra.push_str(" "); }
+            extra.push_str(rt);
+            j = j + 1;
+        }
+
+        // owned span text: joining body + continuations into a local is safe
+        var item_text: text.String = text.String.new();
+        item_text.push_str(body);
+        if extra.len() > 0 {
+            item_text.push_str(" ");
+            item_text.push_str(extra.as_str());
+        }
+
+        var item: MdNode = md_node();
+        item.kind = MdKind.Item;
+        item.ordered = ordered;
+        item.num = num;
+        item.task = task;
+        add_inline_spans(item_text.as_str(), spans, ^item.spans);
+        var next: usize = j;
+        if children_start < n {
+            next = parse_list(nodes, spans, lines, n, children_start, ^item.children);
+        }
+        const item_ix: u32 = nodes.len() as u32;
+        nodes.push(item);
+        out_kids.push(item_ix);
+        i = next;
+    }
+    return i;
+}
+
+/// Append a top-level block node, recording its index in `doc.top`.
+fn push_block(doc: ^MdDoc, node: MdNode) {
+    doc.top.push(doc.nodes.len() as u32);
+    doc.nodes.push(node);
+}
+
+/// Parse a markdown document into a node/span arena (public entry point).
+pub fn parse(src: str) -> MdDoc {
+    var doc: MdDoc = md_doc();
+    const lines: vec.Vec(str) = split_lines(src);
+    const n: usize = lines.len();
+    var i: usize = 0;
+    while i < n {
+        const t: str = trim(*lines.get_ref(i));
+        if t.len == 0 { i = i + 1; continue; }
+
+        // fenced code block (``` or ~~~)
+        if has_prefix(t, "```") || has_prefix(t, "~~~") {
+            const fence_ch: u8 = t[0];
+            var info: str = t[3..t.len];
+            while info.len > 0 && info[0] == fence_ch { info = info[1..info.len]; }
+            info = trim_start(info);
+            var body: text.String = text.String.new();
+            var j: usize = i + 1;
+            var closed: bool = false;
+            while j < n {
+                const jt: str = trim(*lines.get_ref(j));
+                if (has_prefix(jt, "```") || has_prefix(jt, "~~~")) && jt[0] == fence_ch {
+                    closed = true;
+                    break;
+                }
+                if body.len() > 0 { body.push_str("\n"); }
+                body.push_str(*lines.get_ref(j));
+                j = j + 1;
+            }
+            if !closed { j = n; }
+            var code: MdNode = md_node();
+            code.kind = MdKind.Code;
+            code.lang = info;
+            code.body = body;
+            push_block(^doc, code);
+            i = if j < n { j + 1 } else { j };
+            continue;
+        }
+
+        // ATX heading
+        const lvl: u64 = atx_level(*lines.get_ref(i));
+        if lvl > 0 {
+            var node: MdNode = md_node();
+            node.kind = MdKind.Heading;
+            node.level = lvl;
+            add_inline_spans(atx_text(*lines.get_ref(i)), ^doc.spans, ^node.spans);
+            push_block(^doc, node);
+            i = i + 1;
+            continue;
+        }
+
+        // setext heading: this line is text, the next is an underline
+        if i + 1 < n {
+            const sl: u64 = setext_level(*lines.get_ref(i + 1));
+            if sl > 0 && !starts_block(*lines.get_ref(i)) {
+                var head: MdNode = md_node();
+                head.kind = MdKind.Heading;
+                head.level = sl;
+                add_inline_spans(t, ^doc.spans, ^head.spans);
+                push_block(^doc, head);
+                i = i + 2;
+                continue;
+            }
+        }
+
+        // horizontal rule
+        if is_rule(t) {
+            var rule: MdNode = md_node();
+            rule.kind = MdKind.Rule;
+            push_block(^doc, rule);
+            i = i + 1;
+            continue;
+        }
+
+        // blockquote: consecutive `>` lines, joined
+        if t[0] == 62 {
+            var q: text.String = text.String.new();
+            while i < n {
+                const qt: str = trim(*lines.get_ref(i));
+                if qt.len == 0 || qt[0] != 62 { break; }
+                const content: str = trim_start(qt[1..qt.len]);
+                if q.len() > 0 { q.push_str(" "); }
+                q.push_str(content);
+                i = i + 1;
+            }
+            var quote_node: MdNode = md_node();
+            quote_node.kind = MdKind.Quote;
+            add_inline_spans(q.as_str(), ^doc.spans, ^quote_node.spans);
+            push_block(^doc, quote_node);
+            continue;
+        }
+
+        // list
+        if has_list_marker(t) {
+            var list: MdNode = md_node();
+            list.kind = MdKind.List;
+            i = parse_list(^doc.nodes, ^doc.spans, &lines, n, i, ^list.children);
+            push_block(^doc, list);
+            continue;
+        }
+
+        // paragraph: consecutive non-blank lines that do not start a block
+        var para: text.String = text.String.new();
+        while i < n {
+            const pt: str = trim(*lines.get_ref(i));
+            if pt.len == 0 { break; }
+            if para.len() > 0 && starts_block(*lines.get_ref(i)) { break; }
+            if para.len() > 0 { para.push_str(" "); }
+            para.push_str(pt);
+            i = i + 1;
+        }
+        var para_node: MdNode = md_node();
+        para_node.kind = MdKind.Paragraph;
+        add_inline_spans(para.as_str(), ^doc.spans, ^para_node.spans);
+        push_block(^doc, para_node);
+    }
+    return doc;
+}
+
+// ---- renderer --------------------------------------------------------------------------------------
+
+/// Build a `sty.Style` from a theme pen plus emphasis flags.
+pub fn styled(pen: sty.InkPen, bold: bool, italic: bool, underline: bool, strike: bool) -> sty.Style {
+    var s: sty.Style = sty.Style.plain();
+    s.foreground = pen.foreground;
+    s.attributes = pen.attributes;
+    s.bold = bold;
+    s.italic = italic;
+    s.underline = underline;
+    s.strike = strike;
+    return s;
+}
+
+/// The ink for one list marker: tea's `38;5;39;1` bullet/number (accent),
+/// `;42;1` checked task (ok), `;244` unchecked task (quiet).
+pub fn marker_pen(node: ref(MdNode), th: theme.Theme) -> sty.InkPen {
+    if node.task == 1 { return th.ok; }
+    if node.task == 0 { return th.quiet; }
+    return th.accent;
+}
+
+/// Whether a marker is drawn bold (tea bolds bullet/number and `[x]`, not `[ ]`).
+pub fn marker_bold(node: ref(MdNode)) -> bool {
+    return node.task != 0;
+}
+
+/// The prefix for one item: `depth` levels of two-space indent, then tea's
+/// glyph — `[x] `/`[ ] ` for tasks, `N. ` for ordered, `• ` for bullets.
+pub fn item_prefix(node: ref(MdNode), depth: u64) -> text.String {
+    var s: text.String = text.String.new();
+    var d: u64 = 0;
+    while d < depth {
+        s.push_str("  ");
+        d = d + 1;
+    }
+    if node.task == 1 {
+        s.push_str("[x] ");
+    }
+    else if node.task == 0 {
+        s.push_str("[ ] ");
+    }
+    else if node.ordered {
+        push_u64(^s, node.num);
+        s.push_str(". ");
+    }
+    else {
+        s.push_str("• ");
+    }
+    return s;
+}
+
+/// Emit one span into the currently open rich leaf. `base_*` is the enclosing
+/// context (heading bold, quote italic); a span's own flags OR on top, and a
+/// code span takes the faint pen, a link the link pen + underline.
+fn emit_span(
+    M: type,
+    v: ^view.View(M),
+    sp: ref(MdSpan),
+    th: theme.Theme,
+    base_pen: sty.InkPen,
+    base_bold: bool,
+    base_italic: bool,
+) {
+    var pen: sty.InkPen = base_pen;
+    if sp.code { pen = th.faint; }
+    if sp.link { pen = th.link; }
+    var bold: bool = base_bold || sp.bold;
+    var italic: bool = base_italic || sp.italic;
+    if sp.link && sp.url.len() > 0 {
+        const st: sty.Style = styled(pen, bold, italic, true, sp.strike);
+        leaves.link_span(M, v, sp.text.as_str(), sp.url.as_str(), st);
+    }
+    else {
+        const st: sty.Style = styled(pen, bold, italic, false, sp.strike);
+        leaves.span(M, v, sp.text.as_str(), st);
+    }
+}
+
+/// Emit a node's inline spans (looked up in the doc's span arena) into the
+/// currently open rich leaf.
+fn emit_node_spans(
+    M: type,
+    v: ^view.View(M),
+    doc: &MdDoc,
+    node: ref(MdNode),
+    th: theme.Theme,
+    base_pen: sty.InkPen,
+    base_bold: bool,
+    base_italic: bool,
+) {
+    var j: usize = 0;
+    while j < node.spans.len() {
+        const s_ix: u32 = node.spans.get(j);
+        const sp: ref(MdSpan) = doc.spans.get_ref(s_ix as usize);
+        emit_span(M, v, sp, th, base_pen, base_bold, base_italic);
+        j = j + 1;
+    }
+}
+
+/// Render one list item: a marker leaf (indent + glyph in the marker pen) then
+/// its content spans, then its nested items one level deeper.
+fn render_item(M: type, v: ^view.View(M), doc: &MdDoc, ix: u32, depth: u64) {
+    const node: ref(MdNode) = doc.nodes.get_ref(ix as usize);
+    const th: theme.Theme = v.theme;
+    const rich: view.RichGroup = v.open_rich(leaves.text_options());
+    var pre: text.String = item_prefix(node, depth);
+    const mst: sty.Style = styled(marker_pen(node, th), marker_bold(node), false, false, false);
+    leaves.span(M, v, pre.as_str(), mst);
+    emit_node_spans(M, v, doc, node, th, th.text, false, false);
+    const _e: view.ViewErr = v.end_rich(rich);
+    var c: usize = 0;
+    while c < node.children.len() {
+        const kid_ix: u32 = node.children.get(c);
+        render_item(M, v, doc, kid_ix, depth + 1);
+        c = c + 1;
+    }
+}
+
+/// Render one node. `List` forwards to its `Item` children; `Item` is handled
+/// by `render_item` (which also recurses into nested items).
+fn render_node(M: type, v: ^view.View(M), doc: &MdDoc, ix: u32, depth: u64) {
+    const th: theme.Theme = v.theme;
+    const node: ref(MdNode) = doc.nodes.get_ref(ix as usize);
+    const k: MdKind = node.kind;
+    if k == MdKind.Heading {
+        const rich: view.RichGroup = v.open_rich(leaves.text_options());
+        emit_node_spans(M, v, doc, node, th, th.title, true, false);
+        const _e: view.ViewErr = v.end_rich(rich);
+    }
+    else if k == MdKind.Paragraph {
+        const rich: view.RichGroup = v.open_rich(leaves.text_options());
+        emit_node_spans(M, v, doc, node, th, th.text, false, false);
+        const _e: view.ViewErr = v.end_rich(rich);
+    }
+    else if k == MdKind.Code {
+        var to: sty.TextOptions = leaves.text_options();
+        to.foreground = th.faint.foreground;
+        to.attributes = th.faint.attributes;
+        leaves.text(M, v, node.body.as_str(), to);
+    }
+    else if k == MdKind.Rule {
+        var dopts: sty.DividerOptions = leaves.divider_options();
+        dopts.foreground = th.quiet.foreground;
+        dopts.attributes = th.quiet.attributes;
+        leaves.divider(M, v, dopts);
+    }
+    else if k == MdKind.Quote {
+        const rich: view.RichGroup = v.open_rich(leaves.text_options());
+        const qst: sty.Style = styled(th.quiet, false, true, false, false);
+        leaves.span(M, v, "│ ", qst);
+        emit_node_spans(M, v, doc, node, th, th.quiet, false, true);
+        const _e: view.ViewErr = v.end_rich(rich);
+    }
+    else if k == MdKind.Item {
+        render_item(M, v, doc, ix, depth);
+    }
+    else if k == MdKind.List {
+        var c: usize = 0;
+        while c < node.children.len() {
+            const kid_ix: u32 = node.children.get(c);
+            render_item(M, v, doc, kid_ix, depth);
+            c = c + 1;
+        }
+    }
+}
+
+/// Render a parsed markdown document into `v` as one column of leaves, under
+/// the keyed container `key`. This is the kit-facing entry point: pair it with
+/// `markdown.parse`.
+pub fn render(
+    M: type,
+    v: ^view.View(M),
+    key: str,
+    doc: &MdDoc,
+) -> view.ViewErr {
+    var cb: sty.Box = sty.Box.hug();
+    cb.width = sty.Sizing.Fill;
+    const col: view.Group = v.open_col_keyed(key, cb);
+    var i: u32 = 0;
+    while i < doc.top.len() as u32 {
+        const ix: u32 = doc.top.get(i as usize);
+        render_node(M, v, doc, ix, 0);
+        i = i + 1;
+    }
+    return v.end(col);
+}

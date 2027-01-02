@@ -1,0 +1,26 @@
+=== scenario static ===
+=== frame 1 ===
+
+  SNAPSHOT
+  STATE: ZERO
+  ──────────────────────────
+   COUNT
+
+
+=== scenario after_input ===
+=== frame 1 ===
+
+  SNAPSHOT
+  STATE: ZERO
+  ──────────────────────────
+   COUNT
+
+
+=== frame 2 ===
+
+  SNAPSHOT
+  STATE: PLUS
+  ──────────────────────────
+   COUNT
+
+

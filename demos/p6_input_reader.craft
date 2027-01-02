@@ -1,0 +1,81 @@
+// p6_input_reader.craft — pty-driven end-to-end check target for P6.3.
+//
+// Reads raw bytes from stdin through the P6.2 stream assembler
+// (packages/terminal/src/stream.craft) + P6.1 escape decoder + P6.3 reply
+// decoder (packages/terminal/src/replies.craft), printing one line per
+// decoded event. Spawned under tests/pty_harness.run_pty by
+// tests/test_p6_input_pty.py, which sends keys, mouse reports, pastes and
+// terminal replies to the master side and asserts the decoded events appear
+// in the captured output. Exits on a bare 'q' key or EOF.
+//
+// Output format (one line per event):
+//   EV:<describe>        any non-paste event (keys, mouse, replies, ...)
+//   EV:<describe>#cpr    a cursor-position report (last_is_cpr)
+//   PASTE:<payload>      a completed bracketed paste, with its raw payload
+//   QUIT                 the terminating 'q' was seen
+
+use io = include(std/io.craft);
+use text = include(std/str.craft);
+use host = include(../terminal/src/host.craft);
+use esc = include(../terminal/src/escape.craft);
+use stream = include(../terminal/src/stream.craft);
+
+fn main() -> i32 {
+    var term: host.Term = host.Term.new();
+    if !term.enter_raw() {
+        host.write_str(host.FD_ERR, "reader: raw mode unavailable; continuing\n");
+    }
+    var st: stream.Stream = stream.Stream.new();
+    var buf: [512]u8;
+    var quit: bool = false;
+    while !quit {
+        const n: isize = host.read(host.FD_IN, buf[0..512], 100);
+        if n < 0 {
+            break;
+        }
+        if n == 0 {
+            continue;
+        }
+        const data: str = str.from_bytes(buf[0..(n as usize)]);
+        st.feed(data);
+        while true {
+            match st.next(false) {
+                Option.Some(ev) => {
+                    match ev {
+                        esc.Event.Paste(_) => {
+                            const p: text.String = st.last_paste();
+                            host.write_str(host.FD_OUT, "PASTE:");
+                            host.write_str(host.FD_OUT, p.as_str());
+                            host.write_str(host.FD_OUT, "\n");
+                        }
+                        _ => {
+                            const d: text.String = esc.describe(ev);
+                            host.write_str(host.FD_OUT, "EV:");
+                            host.write_str(host.FD_OUT, d.as_str());
+                            if st.last_is_cpr {
+                                host.write_str(host.FD_OUT, "#cpr");
+                            }
+                            host.write_str(host.FD_OUT, "\n");
+                        }
+                    }
+                    match ev {
+                        esc.Event.Key(code, mods, _kind, _key, _us) => {
+                            if code == 113 && mods == 0 {
+                                quit = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if quit {
+                        break;
+                    }
+                }
+                Option.None => {
+                    break;
+                }
+            }
+        }
+    }
+    term.leave_raw();
+    return 0;
+}

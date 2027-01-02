@@ -1,0 +1,705 @@
+// p10_input.craft — P10.1 demo: grapheme-aware single/multi-line text input.
+//
+// Drives examples/tui/src/input.craft (the port of upstream tui/
+// the upstream input) headlessly: typed insertion, deletion, word operations,
+// multi-line caret movement with goal-column retention, the kill chords,
+// undo/redo, the committed-edit deltas, `replace_range`, the single-line
+// newline policy, paste sanitization, caret coordinates and viewport
+// following, key gating, and the `View.input_box` builders (plain + themed).
+//
+// Every expectation is hand-computed from the upstream tui/input.
+// Prints PASS and exits 0, or the FAIL lines and a non-zero status.
+
+use color = include(../tokens/src/cell_bits.craft);
+use input = include(../src/input.craft);
+use io = include(std/io.craft);
+use keys = include(../tokens/src/keys.craft);
+use meas = include(../tokens/src/measure.craft);
+use nid = include(../src/id.craft);
+use slab = include(../src/engine/slab.craft);
+use text = include(std/str.craft);
+use theme = include(../src/theme.craft);
+use view = include(../src/view.craft);
+
+// The key kinds the P6 decoder uses (escape.craft: KEY_PRESS = 1).
+const PRESS: u8 = 1;
+
+// The message type this demo's `View` carries; the builder never inspects it.
+pub enum Msg {
+    Submit,
+    Cancel,
+}
+
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn check_u64(got: u64, want: u64, label: str) -> u32 {
+    if got != want {
+        io.println("FAIL:", label, "(got", got, "want", want, ")");
+        return 1;
+    }
+    return 0;
+}
+
+/// Byte-exact string comparison.
+fn check_str(got: str, want: str, label: str) -> u32 {
+    if got.len != want.len {
+        io.println("FAIL:", label, "(length", got.len, "!=", want.len, ")");
+        io.println("  got: ", got);
+        io.println("  want:", want);
+        return 1;
+    }
+    var i: usize = 0;
+    while i < got.len {
+        if got[i] != want[i] {
+            io.println("FAIL:", label);
+            io.println("  got: ", got);
+            io.println("  want:", want);
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/// A plain press of `code`.
+fn tap(code: u32) -> input.KeyEvent {
+    return input.KeyEvent.key(code, 0, PRESS);
+}
+
+/// Ctrl+`code`.
+fn ctrl(code: u32) -> input.KeyEvent {
+    return input.KeyEvent.key(code, keys.MOD_CTRL, PRESS);
+}
+
+// ---- 1. insertion, deletion, caret movement -------------------------------------------
+
+fn case_insert_edit() -> u32 {
+    var f: u32 = 0;
+    var st: input.TextInputState = input.TextInputState.single_line();
+    f = f + check(st.is_empty(), "insert: empty at start");
+    f = f + check(st.caret() == 0, "insert: caret starts at 0");
+    f = f + check(st.line_count() == 1, "insert: one line at start");
+    f = f + check(st.insert("hello"), "insert: insert reports a change");
+    const t1: text.String = st.text();
+    f = f + check_str(t1.as_str(), "hello", "insert: text after insert");
+    f = f + check_u64(st.caret(), 5, "insert: caret at the end");
+    f = f + check_u64(st.rev(), 1, "insert: rev 1 after one edit");
+
+    st.handle_key(tap(keys.KEY_HOME));
+    f = f + check_u64(st.caret(), 0, "insert: Home moves to 0");
+    f = f + check(st.insert("X"), "insert: front insert");
+    const t2: text.String = st.text();
+    f = f + check_str(t2.as_str(), "Xhello", "insert: front insert");
+    f = f + check_u64(st.caret(), 1, "insert: caret after the front insert");
+
+    f = f + check(
+        st.handle_key(tap(keys.KEY_BACKSPACE)) == input.InputAction.Changed,
+        "insert: backspace reports a change",
+    );
+    const t3: text.String = st.text();
+    f = f + check_str(t3.as_str(), "hello", "insert: backspace removed the X");
+    f = f + check_u64(st.caret(), 0, "insert: caret after backspace");
+    f = f + check(
+        st.handle_key(tap(keys.KEY_BACKSPACE)) == input.InputAction.None,
+        "insert: backspace at 0 does nothing",
+    );
+    const t4: text.String = st.text();
+    f = f + check_str(t4.as_str(), "hello", "insert: no-op kept the text");
+
+    f = f + check(
+        st.handle_key(tap(keys.KEY_DELETE)) == input.InputAction.Changed,
+        "insert: delete reports a change",
+    );
+    const t5: text.String = st.text();
+    f = f + check_str(t5.as_str(), "ello", "insert: delete removed the h");
+    f = f + check_u64(st.caret(), 0, "insert: caret stayed at 0");
+
+    st.handle_key(tap(keys.KEY_END));
+    f = f + check_u64(st.caret(), 4, "insert: End is the document end");
+    f = f + check(st.insert("!"), "insert: append reports a change");
+    const t6: text.String = st.text();
+    f = f + check_str(t6.as_str(), "ello!", "insert: text after append");
+    f = f + check_u64(st.caret(), 5, "insert: caret after append");
+    f = f + check_u64(st.rev(), 5, "insert: five committed edits");
+
+    st.handle_key(tap(keys.KEY_LEFT));
+    f = f + check_u64(st.caret(), 4, "insert: Left steps one grapheme");
+    st.handle_key(tap(keys.KEY_LEFT));
+    f = f + check_u64(st.caret(), 3, "insert: Left again");
+    f = f + check(st.line_count() == 1, "insert: still one line");
+
+    st.clear();
+    f = f + check(st.is_empty(), "insert: clear empties the document");
+    f = f + check_u64(st.caret(), 0, "insert: clear resets the caret");
+    f = f + check_u64(st.line_count(), 1, "insert: clear leaves one line");
+    return f;
+}
+
+// ---- 2. grapheme-aware edits ------------------------------------------------------------
+
+fn case_graphemes() -> u32 {
+    var f: u32 = 0;
+    var st: input.TextInputState = input.TextInputState.multiline();
+
+    // "e" + COMBINING ACUTE + "x": 4 bytes, two clusters.
+    var comb: text.String = text.String.new();
+    comb.push_str("e");
+    comb.push_char('\u{0301}');
+    comb.push_str("x");
+    st.set_text(comb.as_str());
+    f = f + check_u64(st.text().len() as u64, 4, "grapheme: four bytes stored");
+    f = f + check_u64(st.caret(), 4, "grapheme: set_text parks the caret at the end");
+    f = f + check(
+        st.handle_key(tap(keys.KEY_BACKSPACE)) == input.InputAction.Changed,
+        "grapheme: backspace reports a change",
+    );
+    const t1: text.String = st.text();
+    f = f + check_u64(t1.len() as u64, 3, "grapheme: the first backspace took the 'x'");
+    f = f + check_u64(st.caret(), 3, "grapheme: caret sits on the cluster boundary");
+    f = f + check(
+        st.handle_key(tap(keys.KEY_BACKSPACE)) == input.InputAction.Changed,
+        "grapheme: the second backspace reports a change",
+    );
+    const t2: text.String = st.text();
+    f = f + check_str(t2.as_str(), "", "grapheme: one step removed the whole two-scalar cluster");
+    f = f + check_u64(st.caret(), 0, "grapheme: caret at 0");
+    f = f + check(st.is_empty(), "grapheme: empty after two backspaces");
+
+    // A ZWJ family is one cluster: 4 + 3 + 4 = 11 bytes, one deletion.
+    var fam: text.String = text.String.new();
+    fam.push_char('\u{1f468}');
+    fam.push_char('\u{200d}');
+    fam.push_char('\u{1f469}');
+    st.set_text(fam.as_str());
+    f = f + check_u64(st.text().len() as u64, 11, "grapheme: ZWJ family is eleven bytes");
+    f = f + check(st.handle_key(tap(keys.KEY_BACKSPACE)) == input.InputAction.Changed,
+                  "grapheme: ZWJ family backspace");
+    f = f + check(st.is_empty(), "grapheme: the whole family went in one step");
+
+    // Caret movement steps whole clusters, not scalars.
+    st.set_text(comb.as_str());
+    st.handle_key(tap(keys.KEY_LEFT));
+    f = f + check_u64(st.caret(), 3, "grapheme: Left steps the whole cluster");
+    st.handle_key(tap(keys.KEY_RIGHT));
+    f = f + check_u64(st.caret(), 4, "grapheme: Right steps the whole cluster");
+    return f;
+}
+// ---- 3. word operations -------------------------------------------------------------------
+
+fn case_word_ops() -> u32 {
+    var f: u32 = 0;
+    var st: input.TextInputState = input.TextInputState.single_line();
+    st.set_text("foo bar baz");
+    f = f + check_u64(st.caret(), 11, "word: set_text parks the caret at the end");
+    st.handle_key(ctrl(119)); // Ctrl+W
+    const t1: text.String = st.text();
+    f = f + check_str(t1.as_str(), "foo bar ", "word: Ctrl+W killed 'baz'");
+    f = f + check_u64(st.caret(), 8, "word: caret after the first kill");
+    st.handle_key(ctrl(119));
+    const t2: text.String = st.text();
+    f = f + check_str(t2.as_str(), "foo ", "word: Ctrl+W killed 'bar'");
+    f = f + check_u64(st.caret(), 4, "word: caret after the second kill");
+    st.handle_key(ctrl(119));
+    const t3: text.String = st.text();
+    f = f + check_str(t3.as_str(), "", "word: Ctrl+W killed 'foo '");
+    f = f + check_u64(st.caret(), 0, "word: caret at 0");
+    f = f + check(
+        st.handle_key(ctrl(119)) == input.InputAction.None,
+        "word: Ctrl+W on a space-only document does nothing",
+    );
+
+    // Ctrl+A / Ctrl+E are line moves that report no change.
+    var m: input.TextInputState = input.TextInputState.single_line();
+    m.set_text("ab cd");
+    m.handle_key(ctrl(101));
+    f = f + check_u64(m.caret(), 5, "word: Ctrl+E goes to the end");
+    m.handle_key(ctrl(97));
+    f = f + check_u64(m.caret(), 0, "word: Ctrl+A goes to the start");
+    m.handle_key(ctrl(107));
+    const t4: text.String = m.text();
+    f = f + check_str(t4.as_str(), "", "word: Ctrl+K killed the whole line");
+
+    // Ctrl+Right / Ctrl+Left step words (from the line start).
+    var w2: input.TextInputState = input.TextInputState.single_line();
+    w2.set_text("one two three");
+    w2.handle_key(ctrl(97));
+    w2.handle_key(ctrl(keys.KEY_RIGHT));
+    f = f + check_u64(w2.caret(), 3, "word: Ctrl+Right stepped one word");
+    w2.handle_key(ctrl(keys.KEY_RIGHT));
+    f = f + check_u64(w2.caret(), 7, "word: Ctrl+Right again");
+    w2.handle_key(ctrl(keys.KEY_LEFT));
+    f = f + check_u64(w2.caret(), 4, "word: Ctrl+Left stepped back over the word");
+    w2.handle_key(tap(keys.KEY_RIGHT));
+    f = f + check_u64(w2.caret(), 5, "word: plain Right steps one grapheme");
+    w2.handle_key(tap(keys.KEY_HOME));
+    f = f + check_u64(w2.caret(), 0, "word: Home on one line is the document start");
+    return f;
+}
+// ---- 4. kill chords on a multi-line document ---------------------------------------------
+
+fn case_kills() -> u32 {
+    var f: u32 = 0;
+    var st: input.TextInputState = input.TextInputState.multiline();
+    // "aa\nbb\ncc": a0 a1 nl2 b3 b4 nl5 c6 c7
+    st.set_text("aa\nbb\ncc");
+    f = f + check_u64(st.caret(), 8, "kill: set_text parks the caret at the end");
+
+    st.handle_key(tap(keys.KEY_LEFT));
+    st.handle_key(ctrl(107)); // Ctrl+K: kill to the content end
+    const t1: text.String = st.text();
+    f = f + check_str(t1.as_str(), "aa\nbb\nc", "kill: Ctrl+K killed the last 'c'");
+    f = f + check_u64(st.caret(), 7, "kill: caret stayed at 7");
+
+    st.handle_key(tap(keys.KEY_LEFT));
+    st.handle_key(ctrl(107));
+    const t2: text.String = st.text();
+    f = f + check_str(t2.as_str(), "aa\nbb\n", "kill: Ctrl+K killed the other 'c'");
+    f = f + check_u64(st.caret(), 6, "kill: caret stayed at 6");
+
+    // At the content end with no following line, there is nothing to kill.
+    f = f + check(
+        st.handle_key(ctrl(107)) == input.InputAction.None,
+        "kill: Ctrl+K past the last line does nothing",
+    );
+
+    st.handle_key(tap(keys.KEY_LEFT));
+    st.handle_key(ctrl(107));
+    const t2c: text.String = st.text();
+    f = f + check_str(t2c.as_str(), "aa\nbb", "kill: Ctrl+K ate the line terminator");
+    f = f + check_u64(st.caret(), 5, "kill: caret stayed at 5");
+
+    st.handle_key(ctrl(117)); // Ctrl+U
+    const t2b: text.String = st.text();
+    f = f + check_str(t2b.as_str(), "aa\n", "kill: Ctrl+U killed the line content");
+    f = f + check_u64(st.caret(), 3, "kill: caret at the line start");
+
+    // Ctrl+W stops at the line break.
+    var m: input.TextInputState = input.TextInputState.multiline();
+    m.set_text("aa bb\ncc");
+    m.handle_key(ctrl(119));
+    const t3: text.String = m.text();
+    f = f + check_str(t3.as_str(), "aa bb\n", "kill: Ctrl+W stopped at the newline");
+    f = f + check_u64(m.caret(), 6, "kill: caret after the word kill");
+
+    // Ctrl+U on the second line leaves the first alone.
+    var n: input.TextInputState = input.TextInputState.multiline();
+    n.set_text("keep\nkillme");
+    n.handle_key(ctrl(97));
+    f = f + check_u64(n.caret(), 5, "kill: Ctrl+A went to the second line start");
+    var step: u32 = 0;
+    while step < 6 {
+        n.handle_key(tap(keys.KEY_RIGHT));
+        step = step + 1;
+    }
+    f = f + check_u64(n.caret(), 11, "kill: caret at the document end");
+    n.handle_key(ctrl(117));
+    const t5: text.String = n.text();
+    f = f + check_str(t5.as_str(), "keep\n", "kill: Ctrl+U kept the first line");
+    return f;
+}
+
+// ---- 5. undo / redo and the committed-edit deltas ----------------------------------------
+
+fn case_history() -> u32 {
+    var f: u32 = 0;
+    var st: input.TextInputState = input.TextInputState.single_line();
+    st.insert("abc");
+    st.insert("d");
+    const t0: text.String = st.text();
+    f = f + check_str(t0.as_str(), "abcd", "hist: two inserts landed");
+    f = f + check_u64(st.undo_len(), 2, "hist: two undo entries");
+    f = f + check_u64(st.redo_len(), 0, "hist: nothing to redo yet");
+
+    st.handle_key(ctrl(122)); // Ctrl+Z
+    const t1: text.String = st.text();
+    f = f + check_str(t1.as_str(), "abc", "hist: Ctrl+Z undid the d");
+    f = f + check_u64(st.caret(), 3, "hist: caret on the replayed splice end");
+    f = f + check_u64(st.undo_len(), 1, "hist: one undo entry left");
+    f = f + check_u64(st.redo_len(), 1, "hist: one redo entry");
+
+    st.handle_key(input.KeyEvent.key(122, keys.MOD_CTRL | keys.MOD_SHIFT, PRESS));
+    const t1b: text.String = st.text();
+    f = f + check_str(t1b.as_str(), "abcd", "hist: Ctrl+Shift+Z redid the d");
+    f = f + check_u64(st.caret(), 4, "hist: caret after the redo");
+    f = f + check_u64(st.redo_len(), 0, "hist: redo stack drained");
+    st.handle_key(ctrl(121));
+    const t2: text.String = st.text();
+    f = f + check_str(t2.as_str(), "abcd", "hist: Ctrl+Y is a no-op with an empty redo stack");
+
+    // An undo with nothing behind it changes nothing.
+    st.clear();
+    f = f + check(st.handle_key(ctrl(122)) == input.InputAction.None, "hist: undo on a fresh doc");
+    return f;
+}
+
+fn case_edit_delta() -> u32 {
+    var f: u32 = 0;
+    var st: input.TextInputState = input.TextInputState.single_line();
+    f = f + check(st.insert("abc"), "delta: insert");
+    const ev: Option(input.InputEdit) = st.take_last_edit();
+    match ev {
+        Some(e) => {
+            f = f + check(e.kind == input.EditKind.Replace, "delta: kind is Replace");
+            f = f + check_u64(e.delta.at, 0, "delta: at 0");
+            f = f + check_u64(e.delta.deleted_len, 0, "delta: nothing deleted");
+            f = f + check_u64(e.delta.inserted_len, 3, "delta: three bytes inserted");
+            f = f + check_u64(e.delta.rev, 1, "delta: revision 1");
+        },
+        None => {
+            f = f + check(false, "delta: expected a committed edit");
+        },
+    }
+    // Consumed: a second take is empty.
+    const again: Option(input.InputEdit) = st.take_last_edit();
+    match again {
+        None => {},
+        Some(_) => {
+            f = f + check(false, "delta: the edit was not consumed");
+        },
+    }
+    // An undo reports EditKind.Undo.
+    st.handle_key(ctrl(122));
+    const undone: Option(input.InputEdit) = st.take_last_edit();
+    match undone {
+        Some(e) => {
+            f = f + check(e.kind == input.EditKind.Undo, "delta: undo kind");
+            f = f + check_u64(e.delta.inserted_len, 0, "delta: undo inserted nothing");
+            f = f + check_u64(e.delta.deleted_len, 3, "delta: undo removed three bytes");
+        },
+        None => {
+            f = f + check(false, "delta: expected an undo edit");
+        },
+    }
+    // set_text clears any pending edit.
+    st.set_text("fresh");
+    const after: Option(input.InputEdit) = st.take_last_edit();
+    match after {
+        None => {},
+        Some(_) => {
+            f = f + check(false, "delta: set_text must clear the pending edit");
+        },
+    }
+    return f;
+}
+
+// ---- 6. replace_range and cluster snapping -----------------------------------------------
+
+fn case_replace_range() -> u32 {
+    var f: u32 = 0;
+    var st: input.TextInputState = input.TextInputState.single_line();
+    st.set_text("abcde");
+    f = f + check(st.replace_range(1, 3, "ZZ"), "range: mid-range replace");
+    const t1: text.String = st.text();
+    f = f + check_str(t1.as_str(), "aZZde", "range: text after the replace");
+    f = f + check_u64(st.caret(), 3, "range: caret at the insertion end");
+    f = f + check(st.replace_range(0, 0, ">"), "range: insert at the front");
+    const t2: text.String = st.text();
+    f = f + check_str(t2.as_str(), ">aZZde", "range: front insert");
+    f = f + check_u64(st.caret(), 1, "range: caret after the front insert");
+    // A no-op replacement is refused without a write (doc.apply contract).
+    f = f + check(!st.replace_range(1, 4, "aZZ"), "range: identical text is refused");
+    const t3: text.String = st.text();
+    f = f + check_str(t3.as_str(), ">aZZde", "range: refused edit left the text");
+    f = f + check_u64(st.rev(), 2, "range: revision only moved on committed edits");
+
+    // A range that lands inside a cluster is expanded to whole clusters.
+    var comb: text.String = text.String.new();
+    comb.push_str("e");
+    comb.push_char('\u{0301}');
+    comb.push_str("x");
+    var m: input.TextInputState = input.TextInputState.multiline();
+    m.set_text(comb.as_str());
+    f = f + check(m.replace_range(1, 2, "-"), "range: mid-cluster range accepted");
+    const t4: text.String = m.text();
+    f = f + check_str(t4.as_str(), "-x", "range: the whole cluster was replaced");
+    f = f + check_u64(m.caret(), 1, "range: caret after the replacement");
+    return f;
+}
+
+// ---- 7. newline policy and paste sanitization ---------------------------------------------
+
+fn case_normalize_paste() -> u32 {
+    var f: u32 = 0;
+    var one: input.TextInputState = input.TextInputState.single_line();
+    one.set_text("a\nb");
+    const t1: text.String = one.text();
+    f = f + check_str(t1.as_str(), "a b", "norm: LF becomes a space on one line");
+    one.set_text("a\r\nb");
+    const t2: text.String = one.text();
+    f = f + check_str(t2.as_str(), "a b", "norm: CRLF becomes one space");
+    one.set_text("a\r");
+    const t3: text.String = one.text();
+    f = f + check_str(t3.as_str(), "a", "norm: a bare CR is dropped");
+    one.set_text("");
+    f = f + check(one.insert("x\ny"), "norm: insert with a break");
+    const t4: text.String = one.text();
+    f = f + check_str(t4.as_str(), "x y", "norm: an inserted break became a space");
+
+    var multi: input.TextInputState = input.TextInputState.multiline();
+    multi.set_text("a\r\nb");
+    const t5: text.String = multi.text();
+    f = f + check_str(t5.as_str(), "a\r\nb", "norm: multi-line keeps the CRLF");
+
+    // Hostile clipboard text: the CSI is stripped, the text survives.
+    var evil: text.String = text.String.new();
+    evil.push_char('\u{001b}');
+    evil.push_str("[31mred");
+    f = f + check(multi.paste(evil.as_str()), "paste: hostile text inserted");
+    const t6: text.String = multi.text();
+    f = f + check_str(t6.as_str(), "a\r\nbred", "paste: the escape sequence was stripped");
+
+    // A multi-line paste normalizes CRLF to LF before sanitizing.
+    var crlf: text.String = text.String.new();
+    crlf.push_str("one\r\ntwo");
+    f = f + check(multi.paste(crlf.as_str()), "paste: CRLF payload");
+    const t7: text.String = multi.text();
+    f = f + check_str(t7.as_str(), "a\r\nbredone\ntwo", "paste: CRLF became LF");
+    return f;
+}
+
+// ---- 8. caret coordinates and viewport following -------------------------------------------
+
+fn case_geometry() -> u32 {
+    var f: u32 = 0;
+
+    // One Hiragana letter is two cells wide.
+    var wide: text.String = text.String.new();
+    wide.push_str("ab");
+    wide.push_char('\u{3042}');
+    var w: input.TextInputState = input.TextInputState.single_line();
+    w.set_text(wide.as_str());
+    const cw: (u64, u64) = w.cursor_coords();
+    f = f + check_u64(cw.0, 4, "geom: 'ab' + a wide scalar is four cells");
+    f = f + check_u64(cw.1, 0, "geom: a single line has row 0");
+
+    // Rows and per-line columns.
+    var m: input.TextInputState = input.TextInputState.multiline();
+    m.set_text("ab\ncd");
+    const c1: (u64, u64) = m.cursor_coords();
+    f = f + check_u64(c1.0, 2, "geom: column on the second line");
+    f = f + check_u64(c1.1, 1, "geom: row 1");
+    m.handle_key(tap(keys.KEY_HOME));
+    const c2: (u64, u64) = m.cursor_coords();
+    f = f + check_u64(c2.0, 0, "geom: Home resets the column");
+    f = f + check_u64(c2.1, 1, "geom: Home stays on row 1");
+
+    // Horizontal follow: 32 cells wide, viewport 10, caret at the far end.
+    var hz: text.String = text.String.new();
+    var i: u64 = 0;
+    while i < 32 {
+        hz.push_str("a");
+        i = i + 1;
+    }
+    var hs: input.TextInputState = input.TextInputState.single_line();
+    hs.set_text(hz.as_str());
+    hs.sync_scroll(10, 1);
+    f = f + check_u64(hs.scroll_offset_x() as u64, 23, "scroll: caret 32 in a 10-wide view");
+    f = f + check_u64(hs.scroll_offset_y() as u64, 0, "scroll: one line never scrolls");
+
+    // Vertical follow: four lines, viewport two rows.
+    var vs: input.TextInputState = input.TextInputState.multiline();
+    vs.set_text("l0\nl1\nl2\nl3");
+    vs.sync_scroll(10, 2);
+    f = f + check_u64(vs.scroll_offset_y() as u64, 2, "scroll: caret row 3 in a 2-row view");
+    f = f + check_u64(vs.scroll_offset_x() as u64, 0, "scroll: short lines never scroll");
+
+    // The width method feeds the caret column, and changing it drops the goal.
+    vs.set_width_method(meas.WidthMethod.Wcwidth);
+    f = f + check(vs.width_method_of() == meas.WidthMethod.Wcwidth, "scroll: width method applied");
+    vs.sync_scroll_with(10, 2, meas.WidthMethod.Unicode);
+    f = f + check(vs.width_method_of() == meas.WidthMethod.Unicode, "scroll: sync_scroll_with applies");
+    return f;
+}
+
+// ---- 9. key gating -----------------------------------------------------------------------------
+
+fn case_key_gating() -> u32 {
+    var f: u32 = 0;
+    var st: input.TextInputState = input.TextInputState.single_line();
+
+    f = f + check(st.handle_key(tap(keys.KEY_ESCAPE)) == input.InputAction.Cancel,
+                  "gate: a bare Escape cancels");
+    f = f + check(
+        st.handle_key(input.KeyEvent.key(keys.KEY_ESCAPE, keys.MOD_CTRL, PRESS))
+            == input.InputAction.None,
+        "gate: Escape with modifiers is ignored",
+    );
+    f = f + check(
+        st.handle_key(input.KeyEvent.key(97, 0, 3)) == input.InputAction.None,
+        "gate: a key release never edits",
+    );
+    const t1: text.String = st.text();
+    f = f + check_str(t1.as_str(), "", "gate: the release left the text alone");
+
+    // Ctrl-C is swallowed here (the app owns quitting).
+    f = f + check(st.handle_key(ctrl(99)) == input.InputAction.None, "gate: Ctrl+C is swallowed");
+    f = f + check(st.handle_key(ctrl(99)) == input.InputAction.None, "gate: Ctrl+C again");
+
+    // Rejected scalar ranges never reach the document.
+    f = f + check(st.handle_key(input.KeyEvent.new(0xd800)) == input.InputAction.None,
+                  "gate: a surrogate is rejected");
+    f = f + check(st.handle_key(input.KeyEvent.new(0x80)) == input.InputAction.None,
+                  "gate: a C1 scalar is rejected");
+    f = f + check(st.handle_key(input.KeyEvent.key(0xe000, 0, PRESS)) == input.InputAction.None,
+                  "gate: private use is rejected");
+    f = f + check(
+        st.handle_key(input.KeyEvent.key(97, keys.MOD_SUPER, PRESS)) == input.InputAction.None,
+        "gate: an unhandled Kitty modifier is rejected");
+    const t1b: text.String = st.text();
+    f = f + check_str(t1b.as_str(), "", "gate: no rejected key changed the text");
+
+    // A plain printable does land.
+    f = f + check(st.handle_key(input.KeyEvent.key(97, 0, PRESS)) == input.InputAction.Changed,
+                  "keys: 'a' inserts");
+    const t2: text.String = st.text();
+    f = f + check_str(t2.as_str(), "a", "gate: 'a' was inserted");
+
+    // Enter submits on a single line; a multi-line input only breaks on
+    // Shift/Alt+Enter (plain Enter submits there too).
+    f = f + check(st.handle_key(tap(keys.KEY_ENTER)) == input.InputAction.Submit,
+                  "gate: Enter submits a single line");
+    var m: input.TextInputState = input.TextInputState.multiline();
+    f = f + check(m.handle_key(tap(keys.KEY_ENTER)) == input.InputAction.Submit,
+                  "gate: a plain Enter submits a multi-line input too");
+    f = f + check(
+        m.handle_key(input.KeyEvent.key(keys.KEY_ENTER, keys.MOD_SHIFT, PRESS))
+            == input.InputAction.Changed,
+        "gate: Shift+Enter also breaks",
+    );
+    f = f + check(m.handle_key(ctrl(106)) == input.InputAction.Changed, "gate: Ctrl+J breaks");
+    const t4: text.String = m.text();
+    f = f + check_str(t4.as_str(), "\n\n", "gate: Shift+Enter and Ctrl+J each broke once");
+    // Ctrl+J on a single line does nothing.
+    f = f + check(st.handle_key(ctrl(106)) == input.InputAction.None, "gate: Ctrl+J is inert on one line");
+
+    // A legacy LF (10) submits a single line and breaks a multi-line one.
+    f = f + check(st.handle_key(input.KeyEvent.new(10)) == input.InputAction.Submit,
+                  "gate: a bare LF submits a single line");
+    f = f + check(m.handle_key(input.KeyEvent.new(10)) == input.InputAction.Changed,
+                  "gate: a bare LF breaks a multi-line input");
+
+    // Up/Down are inert on a single line; Home/End move within it.
+    var one: input.TextInputState = input.TextInputState.single_line();
+    one.set_text("ab");
+    one.handle_key(tap(keys.KEY_UP));
+    one.handle_key(tap(keys.KEY_DOWN));
+    f = f + check_u64(one.caret(), 2, "gate: up/down do not move a single-line caret");
+    one.handle_key(tap(keys.KEY_HOME));
+    f = f + check_u64(one.caret(), 0, "gate: Home on one line is the document start");
+    one.handle_key(tap(keys.KEY_END));
+    f = f + check_u64(one.caret(), 2, "gate: End is the document end");
+    return f;
+}
+
+// ---- 10. the View.input_box builders ---------------------------------------------------------------
+
+fn dark() -> theme.Theme {
+    return theme.Theme.dark(theme.ColorDepth.Truecolor);
+}
+
+fn case_view_builder() -> u32 {
+    var f: u32 = 0;
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    var v: view.View(Msg) = view.View(Msg).new(64, 40, 10, th);
+    var st: input.TextInputState = input.TextInputState.single_line();
+    st.insert("hi");
+    const node: u32 = input.text_input(Msg, ^v, "name", ^st, "your name",
+                                     input.TextInputOptions.default());
+    f = f + check(v.decl.kind.get(node as usize) == slab.NodeKind.Input, "view: an Input node");
+    f = f + check(v.decl.inputs.len() == 1, "view: one input slot");
+    const slot: slab.InputSlot = v.decl.inputs.get(0);
+    f = f + check(!slot.is_placeholder, "view: a filled input is not a placeholder");
+    f = f + check(!slot.multiline, "view: single-line slot");
+    f = f + check_u64(slot.cursor_col as u64, 2, "view: cursor column is the caret column");
+    f = f + check_u64(slot.cursor_row as u64, 0, "view: cursor row is 0");
+    f = f + check(!slot.multiline, "view: single-line slot");
+    f = f + check(slot.id == nid.Id.child(nid.Id.root(), "name"), "view: the slot carries its Id");
+    const toff: usize = v.decl.text_off.get(node as usize) as usize;
+    const tlen: usize = v.decl.text_len.get(node as usize) as usize;
+    f = f + check_str(
+        v.decl.text.as_str()[toff..toff + tlen], "hi", "view: the node text is the buffer"
+    );
+
+    // An empty state renders the placeholder instead.
+    var blank: input.TextInputState = input.TextInputState.multiline();
+    const ph: u32 = input.text_input(
+        Msg, ^v, "note", ^blank, "write something", input.TextInputOptions.default()
+    );
+    const pslot: slab.InputSlot = v.decl.inputs.get(1);
+    f = f + check(pslot.is_placeholder, "view: an empty input shows the placeholder");
+    f = f + check(pslot.multiline, "view: multi-line slot");
+    const poff: usize = v.decl.text_off.get(ph as usize) as usize;
+    const plen: usize = v.decl.text_len.get(ph as usize) as usize;
+    f = f + check_str(
+        v.decl.text.as_str()[poff..poff + plen], "write something", "view: placeholder text"
+    );
+    f = f + check(pslot.is_placeholder, "view: an empty input shows the placeholder");
+    f = f + check(pslot.multiline, "view: the multi-line flag reaches the slot");
+
+    // The themed builder falls back to the theme's colours.
+    var ts: input.TextInputState = input.TextInputState.single_line();
+    ts.insert("x");
+    var t: view.View(Msg) = view.View(Msg).new(32, 40, 10, th);
+    const tn2: u32 = input.text_input_themed(Msg, ^t, "name", ^ts, "ph",
+                                      input.TextInputOptions.default());
+    f = f + check(
+        t.decl.aux_color.get(tn2 as usize) == th.border.raw,
+        "view: an unfocused box takes the theme border",
+    );
+    f = f + check(t.decl.kind.get(tn2 as usize) == slab.NodeKind.Input, "view: themed leaf kind");
+
+    // Focused, it takes the focus border.
+    var t2: view.View(Msg) = view.View(Msg).new(32, 40, 10, th);
+    t2.reset(40, 8, 0, nid.Id.child(nid.Id.root(), "name"), nid.Id.none(), th);
+    const tn3: u32 = input.text_input_themed(Msg, ^t2, "name", ^ts, "ph",
+                                             input.TextInputOptions.default());
+    f = f + check(
+        t2.decl.aux_color.get(tn3 as usize) == th.border_focus.raw,
+        "view: a focused box takes the focus border",
+    );
+
+    // An explicit colour wins over the theme.
+    var o: input.TextInputOptions = input.TextInputOptions.default();
+    o.border_color = color.PackedColor.rgb(12, 34, 56);
+    var t3: view.View(Msg) = view.View(Msg).new(32, 40, 10, th);
+    const tn4: u32 = input.text_input_themed(Msg, ^t3, "k", ^ts, "ph", o);
+    f = f + check(
+        t3.decl.aux_color.get(tn3 as usize) == o.border_color.raw,
+        "view: an explicit border colour is kept",
+    );
+
+    const e1: view.ViewErr = t.finish_build();
+    const e2: view.ViewErr = t2.finish_build();
+    const e3: view.ViewErr = t3.finish_build();
+    f = f + check(e1 == view.ViewErr.Done, "view: first build finished");
+    f = f + check(e2 == view.ViewErr.Done, "view: focused build finished");
+    f = f + check(e3 == view.ViewErr.Done, "view: explicit build finished");
+    return f;
+}
+
+pub fn main() -> i32 {
+    var f: u32 = 0;
+    f = f + case_insert_edit();
+    f = f + case_graphemes();
+    f = f + case_word_ops();
+    f = f + case_kills();
+    f = f + case_history();
+    f = f + case_edit_delta();
+    f = f + case_replace_range();
+    f = f + case_normalize_paste();
+    f = f + case_geometry();
+    f = f + case_key_gating();
+    f = f + case_view_builder();
+    if f != 0 {
+        io.println("FAILURES:", f);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

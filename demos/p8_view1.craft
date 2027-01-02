@@ -1,0 +1,192 @@
+// p8_view1.craft — P8.1 demo: the `View<Msg>` builder core (src/view.craft,
+// part 1 of the upstream tui/view).
+//
+// Builds nested groups through the open/end protocol in the correct LIFO order,
+// then deliberately mismatched orders, asserting:
+//   * the resulting `Decl` node tree (parent / first-child / sibling chains);
+//   * that a correctly-nested tree finishes with `ViewErr.Done`;
+//   * that an out-of-order close is rejected (`ViewErr.NotInnermost`) and that
+//     the builder state is untouched by the rejection;
+//   * that a token from a previous frame is rejected (`ViewErr.StaleFrame`);
+//   * that `Id` scopes nest and pop, and that a scope token replayed out of
+//     order is rejected (`ViewErr.ScopeDepth`);
+//   * that `finish_build` reports `Unclosed` while containers remain open.
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use view = include(../src/view.craft);
+use slab = include(../src/engine/slab.craft);
+use sty = include(../src/style.craft);
+use theme = include(../src/theme.craft);
+use nid = include(../src/id.craft);
+
+// Labelled check: prints FAIL with the description when `ok` is false.
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}// The message type this demo's `View` carries. `View<Msg>` is generic and the
+// builder never inspects the message type.
+pub enum Msg {
+    Quit,
+    Tick,
+}
+
+// A short name for a node kind, for the tree dump.
+fn kind_name(k: slab.NodeKind) -> str(static) {
+    match k {
+        slab.NodeKind.Box => {
+            return "Box";
+        },
+        slab.NodeKind.Row => {
+            return "Row";
+        },
+        slab.NodeKind.Col => {
+            return "Col";
+        },
+        slab.NodeKind.Scroll => {
+            return "Scroll";
+        },
+        slab.NodeKind.Overlay => {
+            return "Overlay";
+        },
+        slab.NodeKind.Text => {
+            return "Text";
+        },
+        slab.NodeKind.RichText => {
+            return "RichText";
+        },
+        _ => {
+            return "Node";
+        },
+    }
+}
+
+// Prints the subtree rooted at `node`, depth-first.
+fn dump(v: ^view.View(Msg), node: u32, depth: u32) {
+    var i: u32 = 0;
+    while i < depth {
+        io.print("  ");
+        i = i + 1;
+    }
+    io.print(kind_name(v.decl.kind.get(node as usize)));
+    io.print(" #");
+    io.println(node);
+    var c: u32 = v.decl.first_child.get(node as usize);
+    while c != slab.NO_NODE {
+        dump(v, c, depth + 1);
+        c = v.decl.next_sibling.get(c as usize);
+    }
+}// ---- case: well-nested groups ---------------------------------------------------------
+
+// col > { row > { box, box }, scroll > box } — the happy path. Asserts the
+// parent / first-child / next-sibling chains the builder wires up.
+fn case_nesting() -> u32 {
+    var v: view.View(Msg) = view.View(Msg).new(32, 80, 24, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    var fails: u32 = 0;
+    const g_col: view.Group = v.open_col(sty.Box.fill());
+    const g_row: view.Group = v.open_row(sty.Box.row(1));
+    const g_b1: view.Group = v.open_box(sty.Box.hug());
+    fails = fails + check(v.end(g_b1) == view.ViewErr.Done, "nesting: inner box closes");
+    const g_b2: view.Group = v.open_box(sty.Box.hug());
+    fails = fails + check(v.end(g_b2) == view.ViewErr.Done, "nesting: second box closes");
+    fails = fails + check(v.end(g_row) == view.ViewErr.Done, "nesting: row closes");
+    const g_scr: view.Group = v.open_scroll("list", sty.Scroll {});
+    const g_sb: view.Group = v.open_box(sty.Box.hug());
+    fails = fails + check(v.end(g_sb) == view.ViewErr.Done, "nesting: scroll child closes");
+    fails = fails + check(v.end(g_scr) == view.ViewErr.Done, "nesting: scroll closes");
+    fails = fails + check(v.end(g_col) == view.ViewErr.Done, "nesting: col closes");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "nesting: finish_build clean");
+
+    // Tree shape: col(0) -> row(1), scroll(4); row -> box(2), box(3);
+    // scroll -> box(5).
+    fails = fails + check(v.decl.kind.len() == 6, "nesting: six nodes");
+    fails = fails + check(v.decl.kind.get(0) == slab.NodeKind.Col, "nesting: root is Col");
+    fails = fails + check(v.decl.kind.get(1) == slab.NodeKind.Row, "nesting: row is node 1");
+    fails = fails + check(v.decl.kind.get(2) == slab.NodeKind.Box, "nesting: first box is node 2");
+    fails = fails + check(v.decl.kind.get(4) == slab.NodeKind.Scroll, "nesting: scroll is node 4");
+    fails = fails + check(v.decl.parent.get(1) == 0, "nesting: row's parent is the col");
+    fails = fails + check(v.decl.parent.get(4) == 0, "nesting: scroll's parent is the col");
+    fails = fails + check(v.decl.parent.get(2) == 1, "nesting: box's parent is the row");
+    fails = fails + check(v.decl.parent.get(5) == 4, "nesting: scroll child's parent");
+    fails = fails + check(v.decl.first_child.get(0) == 1, "nesting: col's first child is the row");
+    fails = fails + check(v.decl.next_sibling.get(1) == 4, "nesting: col's second child is the scroll");
+    fails = fails + check(v.decl.next_sibling.get(2) == 3, "nesting: row's siblings chain");
+    fails = fails + check(v.decl.next_sibling.get(4) == slab.NO_NODE, "nesting: last child unlinked");
+    fails = fails + check(v.decl.last_child.get(0) == 4, "nesting: col's last child");
+
+    io.println("-- nesting: correct open/end order");
+    dump(^v, 0, 0);
+    return fails;
+}// ---- case: mismatched close order --------------------------------------------------------
+
+// Closing an outer group before its inner one must be rejected: Upstream proves
+// this with linear tokens, this port reports `NotInnermost`.
+fn case_out_of_order() -> u32 {
+    var v: view.View(Msg) = view.View(Msg).new(16, 40, 10, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    var fails: u32 = 0;
+    const g_outer: view.Group = v.open_col(sty.Box.fill());
+    const g_inner: view.Group = v.open_row(sty.Box.hug());
+    fails = fails + check(v.end(g_outer) == view.ViewErr.NotInnermost, "order: outer close rejected");
+    fails = fails + check(v.end(g_inner) == view.ViewErr.Done, "order: inner still closes");
+    fails = fails + check(v.end(g_outer) == view.ViewErr.Done, "order: outer closes once inner is gone");
+    // A replayed token is rejected too: node indices are never reused.
+    fails = fails + check(v.end(g_inner) == view.ViewErr.NotInnermost, "order: replayed token rejected");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "order: finish_build clean");
+    return fails;
+}
+
+// ---- case: Id scopes -------------------------------------------------------------------
+
+// `push_key` / `push_index` nest; closing them out of order is rejected.
+fn case_scopes() -> u32 {
+    var v: view.View(Msg) = view.View(Msg).new(16, 40, 10, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    var fails: u32 = 0;
+    const s0: view.IdScope = v.push_key("outer");
+    const s1: view.IdScope = v.push_index(7);
+    fails = fails + check(v.pop_scope(s0) == view.ViewErr.ScopeDepth, "scopes: out-of-order pop rejected");
+    fails = fails + check(v.pop_scope(s1) == view.ViewErr.Done, "scopes: inner pop ok");
+    fails = fails + check(v.pop_scope(s0) == view.ViewErr.Done, "scopes: outer pop ok");
+    fails = fails + check(v.pop_scope(s1) == view.ViewErr.ScopeDepth, "scopes: replayed pop rejected");
+    return fails;
+}
+
+// A token from a previous frame (after `reset`) must be rejected.
+fn case_stale_frame() -> u32 {
+    var v: view.View(Msg) = view.View(Msg).new(16, 40, 10, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    var fails: u32 = 0;
+    const g: view.Group = v.open_box(sty.Box.hug());
+    v.reset(80, 24, 0, nid.Id.none(), nid.Id.none(), theme.Theme.dark(theme.ColorDepth.Truecolor));
+    fails = fails + check(v.end(g) == view.ViewErr.StaleFrame, "stale: cross-frame token rejected");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "stale: finish_build clean after reset");
+    return fails;
+}
+
+// Leaving a container open must be reported by `finish_build`.
+fn case_unclosed() -> u32 {
+    var v: view.View(Msg) = view.View(Msg).new(8, 40, 10, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    var fails: u32 = 0;
+    const g: view.Group = v.open_col(sty.Box.hug());
+    fails = fails + check(v.finish_build() == view.ViewErr.Unclosed, "unclosed: reported");
+    fails = fails + check(v.end(g) == view.ViewErr.Done, "unclosed: closes");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "unclosed: clean after close");
+    return fails;
+}
+
+pub fn main() -> i32 {
+    var fails: u32 = 0;
+    fails = fails + case_nesting();
+    fails = fails + case_out_of_order();
+    fails = fails + case_scopes();
+    fails = fails + case_stale_frame();
+    fails = fails + case_unclosed();
+
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

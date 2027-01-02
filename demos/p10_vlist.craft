@@ -1,0 +1,665 @@
+// p10_vlist.craft — P10.3 demo: Fenwick-tree virtualized list.
+//
+// Drives examples/tui/src/vlist.craft (the port of upstream tui/
+// the upstream vlist) headlessly. Every expectation is hand-computed from the Upstream
+// source and mirrored from the upstream tui/vlist_tests:
+//
+//   * push 10000 rows, prefix-sum / height / top / seek against a brute-force
+//     binary-search oracle, plus a sweep of y across the whole height range;
+//   * prepend growth with viewport anchoring (offset/len/total track every
+//     prepend, negative prepends clamp);
+//   * set_height anchor semantics above / below the viewport and the
+//     out-of-bounds + overflow rejections;
+//   * tail following: pin, push-while-following, scroll disengage/re-engage;
+//   * zero-height rows and empty-list edges (seek/visible_range contracts);
+//   * visible_range overscan and boundary math (mid-viewport, whole-list,
+//     zero-height viewport);
+//   * pop / truncate with offset clamping;
+//   * exact-i64 overflow rejections for push / prepend / set_height;
+//   * a 10002-row mostly-zero list: visible_range skips leading/trailing
+//     zero-height rows;
+//   * deterministic warm reads (seek/visible_range allocate nothing and are
+//     repeatable) plus clear-in-place.
+//
+// Prints PASS and exits 0, or the FAIL lines and a non-zero status.
+
+use io = include(std/io.craft);
+use vec = include(std/vec.craft);
+use vl = include(../src/vlist.craft);
+
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn check_u64(got: u64, want: u64, label: str) -> u32 {
+    if got != want {
+        io.println("FAIL:", label, "(got", got, "want", want, ")");
+        return 1;
+    }
+    return 0;
+}
+
+fn check_i64(got: i64, want: i64, label: str) -> u32 {
+    if got != want {
+        io.println("FAIL:", label, "(got", got, "want", want, ")");
+        return 1;
+    }
+    return 0;
+}
+
+// ---- brute-force seek oracle (the upstream vlist_tests `expected_seek`) ---------------------------
+
+struct ExpSeek {
+    row: u64,
+    top: i64,
+}
+
+/// Largest row `r` with `pref[r] <= y` (binary search), or the empty-list /
+/// `y <= 0` / `y >= total` contracts.
+fn expected_seek(pref: &vec.Vec(i64), n: u64, y: i64) -> ExpSeek {
+    const total: i64 = pref.get(n as usize);
+    if n == 0 || y <= 0 {
+        return ExpSeek { row: 0, top: 0 };
+    }
+    if y >= total {
+        return ExpSeek { row: n, top: total };
+    }
+    var lo: u64 = 0;
+    var hi: u64 = n;
+    while lo < hi {
+        const mid: u64 = lo + (hi - lo) / 2;
+        if pref.get(mid as usize) <= y {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    const r: u64 = lo - 1;
+    return ExpSeek { row: r, top: pref.get(r as usize) };
+}
+
+// ---- 1. push N rows: prefix sums, tops and seeks ------------------------------------------
+
+fn case_push_seek() -> u32 {
+    var f: u32 = 0;
+    const n: u64 = 10000;
+    var l: vl.VList = vl.VList.new(16);
+    var pref: vec.Vec(i64) = vec.Vec(i64).filled((n + 1) as usize, 0);
+    var i: u64 = 0;
+    while i < n {
+        const h: i64 = ((i * 13 + 5) % 11) as i64;
+        const ok: bool = l.push(h);
+        f = f + check(ok, "push10k: every push applies");
+        pref.set((i + 1) as usize, pref.get(i as usize) + h);
+        i = i + 1;
+    }
+    const total: i64 = pref.get(n as usize);
+    f = f + check_u64(l.len(), n, "push10k: len");
+    f = f + check_i64(l.total_rows(), total, "push10k: total_rows");
+    f = f + check(total > 0, "push10k: total positive");
+    i = 0;
+    while i < n {
+        const h: i64 = ((i * 13 + 5) % 11) as i64;
+        f = f + check_i64(l.height(i), h, "push10k: height(i)");
+        f = f + check_i64(l.top(i), pref.get(i as usize), "push10k: top(i)");
+        const want: ExpSeek = expected_seek(&pref, n, pref.get(i as usize));
+        const got: vl.Seek = l.seek(pref.get(i as usize));
+        f = f + check_u64(got.row, want.row, "push10k: seek row at top(i)");
+        f = f + check_i64(got.top, want.top, "push10k: seek top at top(i)");
+        i = i + 1;
+    }
+    f = f + check_i64(l.top(n), total, "push10k: top(n)");
+    f = f + check_i64(l.top(n + 500), total, "push10k: top(n+500)");
+    // Sweep every y in [-5, total+5] against the oracle.
+    const ys: u64 = (total + 11) as u64;
+    var k: u64 = 0;
+    while k < ys {
+        const y: i64 = (k as i64) - 5;
+        const want: ExpSeek = expected_seek(&pref, n, y);
+        const got: vl.Seek = l.seek(y);
+        f = f + check_u64(got.row, want.row, "push10k: sweep row");
+        f = f + check_i64(got.top, want.top, "push10k: sweep top");
+        k = k + 1;
+    }
+    return f;
+}
+
+// ---- 2. prepend growth and viewport anchoring ------------------------------------------------
+
+fn case_prepend_anchor() -> u32 {
+    var f: u32 = 0;
+    var l: vl.VList = vl.VList.new(16);
+    l.push(10);
+    l.push(20);
+    l.push(30);
+    l.push(40);
+    l.scroll_to(25, 5);
+    f = f + check_i64(l.offset(), 25, "prepend: initial offset");
+    f = f + check(!l.is_following_tail(), "prepend: not following tail");
+
+    // 300 prepends of height (k % 5) + 1; the stored offset must shift by
+    // exactly the prepended height each time so visible content stays put.
+    var off: i64 = 25;
+    var total: i64 = 100;
+    var count: u64 = 4;
+    var k: u64 = 0;
+    while k < 300 {
+        const h: i64 = (k % 5) as i64 + 1;
+        l.prepend(h);
+        off = off + h;
+        total = total + h;
+        count = count + 1;
+        f = f + check_i64(l.offset(), off, "prepend: offset tracks");
+        f = f + check_u64(l.len(), count, "prepend: len tracks");
+        f = f + check_i64(l.total_rows(), total, "prepend: total tracks");
+        f = f + check_i64(l.height(0), h, "prepend: new head height");
+        k = k + 1;
+    }
+    // k=299 was the last prepend: (299 % 5) + 1 = 5; before it 4 and 3.
+    f = f + check_i64(l.height(0), 5, "prepend: head height 5");
+    f = f + check_i64(l.height(1), 4, "prepend: row 1 height 4");
+    f = f + check_i64(l.height(2), 3, "prepend: row 2 height 3");
+    f = f + check_i64(l.top(0), 0, "prepend: top(0)");
+    f = f + check_i64(l.top(1), 5, "prepend: top(1)");
+    f = f + check_i64(l.top(2), 9, "prepend: top(2)");
+    f = f + check_i64(l.top(3), 12, "prepend: top(3)");
+    // The four original rows now sit at indices 300..303.
+    f = f + check_i64(l.height(300), 10, "prepend: original row 0");
+    f = f + check_i64(l.height(303), 40, "prepend: original row 3");
+    // total = 100 + sum_{k<300}((k%5)+1) = 100 + 600 + 300 = 1000.
+    f = f + check_i64(total, 1000, "prepend: hand-computed total");
+    f = f + check_i64(l.top(304), total, "prepend: top(304) == total");
+
+    // A negative prepend clamps its height to 0 and must not shift the offset.
+    l.prepend(-9);
+    f = f + check_i64(l.height(0), 0, "prepend: negative clamps to 0");
+    f = f + check_i64(l.offset(), off, "prepend: negative keeps offset");
+    f = f + check_i64(l.total_rows(), total, "prepend: negative keeps total");
+    f = f + check_u64(l.len(), count + 1, "prepend: negative adds a row");
+    return f;
+}
+
+// ---- 3. set_height anchoring -----------------------------------------------------------------
+
+fn case_set_height() -> u32 {
+    var f: u32 = 0;
+    var l: vl.VList = vl.VList.new(64);
+    var i: u64 = 0;
+    while i < 20 {
+        l.push(10);
+        i = i + 1;
+    }
+    l.scroll_to(40, 5);
+    f = f + check_i64(l.offset(), 40, "set_height: offset after scroll");
+    f = f + check(!l.is_following_tail(), "set_height: not following");
+
+    // Row 2 (anchor top 20, old 10 -> new 16): the viewport edge 40 is above
+    // anchor+old = 30, so the offset shifts by the +6 delta to 46.
+    l.set_height(2, 16);
+    f = f + check_i64(l.offset(), 46, "set_height: anchor shift +6");
+    f = f + check_i64(l.height(2), 16, "set_height: row height updated");
+    f = f + check_i64(l.top(3), 36, "set_height: top(3) = 10+10+16");
+    f = f + check_i64(l.total_rows(), 206, "set_height: total 19*10+16");
+
+    l.set_height(2, 10);
+    f = f + check_i64(l.offset(), 40, "set_height: anchor shift back");
+    f = f + check_i64(l.total_rows(), 200, "set_height: total restored");
+
+    // Row 15 is far below the viewport: neither branch fires.
+    l.set_height(15, 25);
+    f = f + check_i64(l.offset(), 40, "set_height: below-viewport keeps offset");
+    f = f + check_i64(l.height(15), 25, "set_height: row 15 grown");
+    l.set_height(15, -4);
+    f = f + check_i64(l.height(15), 0, "set_height: negative clamps to 0");
+    f = f + check_i64(l.offset(), 40, "set_height: offset kept after clamp");
+
+    const before_total: i64 = l.total_rows();
+    const before_off: i64 = l.offset();
+    f = f + check(!l.set_height(99, 7), "set_height: out-of-bounds rejected");
+    f = f + check_i64(l.total_rows(), before_total, "set_height: rejected keeps total");
+    f = f + check_i64(l.offset(), before_off, "set_height: rejected keeps offset");
+
+    // Row 0 shrinks 10 -> 2 with the viewport at 5: the offset lands inside
+    // the new row (max_in_row = 0 + 2 - 1 = 1).
+    l.scroll_to(5, 5);
+    f = f + check_i64(l.offset(), 5, "set_height: scroll to 5");
+    f = f + check(!l.is_following_tail(), "set_height: still not following");
+    l.set_height(0, 2);
+    f = f + check_i64(l.offset(), 1, "set_height: row-0 shrink pulls viewport");
+    f = f + check_i64(l.height(0), 2, "set_height: row 0 height");
+    return f;
+}
+
+// ---- 4. tail following ------------------------------------------------------------------------
+
+fn case_follow_tail() -> u32 {
+    var f: u32 = 0;
+    var l: vl.VList = vl.VList.new(16);
+    var i: u64 = 0;
+    while i < 20 {
+        l.push(10);
+        i = i + 1;
+    }
+    // 20 rows x 10 = 200 total; viewport 5 pins the offset at 195.
+    l.set_follow_tail(true, 5);
+    f = f + check(l.is_following_tail(), "tail: following after enable");
+    f = f + check_i64(l.offset(), 195, "tail: offset pinned to bottom");
+    const v0: vl.VisibleRange = l.visible_range(5, 0);
+    f = f + check_i64(v0.offset_y, 195, "tail: v0 offset_y");
+    f = f + check_i64(v0.total_rows, 200, "tail: v0 total_rows");
+    f = f + check(v0.at_bottom, "tail: v0 at_bottom");
+    // Row 19 spans [190, 200): the only row intersecting [195, 200).
+    f = f + check_u64(v0.first, 19, "tail: v0 first");
+    f = f + check_u64(v0.end, 20, "tail: v0 end");
+
+    l.push(12);
+    f = f + check(l.is_following_tail(), "tail: still following after push");
+    const v1: vl.VisibleRange = l.visible_range(5, 0);
+    f = f + check_i64(v1.offset_y, 207, "tail: v1 offset_y = 212-5");
+    f = f + check_i64(v1.total_rows, 212, "tail: v1 total_rows");
+    f = f + check(v1.at_bottom, "tail: v1 at_bottom");
+    f = f + check_u64(v1.first, 20, "tail: v1 first");
+    f = f + check_u64(v1.end, 21, "tail: v1 end");
+
+    // An upward scroll always disengages tail following.
+    l.scroll_by(-1, 5);
+    f = f + check(!l.is_following_tail(), "tail: up-scroll disengages");
+    f = f + check_i64(l.offset(), 206, "tail: offset after up-scroll");
+    const v2: vl.VisibleRange = l.visible_range(5, 0);
+    f = f + check_i64(v2.offset_y, 206, "tail: v2 offset_y");
+    f = f + check(!v2.at_bottom, "tail: v2 not at bottom");
+
+    l.scroll_by(1, 5);
+    f = f + check(l.is_following_tail(), "tail: down-scroll re-pins at bottom");
+    f = f + check_i64(l.offset(), 207, "tail: offset re-pinned");
+    f = f + check(l.visible_range(5, 0).at_bottom, "tail: v3 at_bottom");
+
+    l.scroll_by(-10, 5);
+    f = f + check(!l.is_following_tail(), "tail: big up-scroll disengages");
+    f = f + check_i64(l.offset(), 197, "tail: offset after big up-scroll");
+    l.scroll_by(1000, 5);
+    f = f + check(l.is_following_tail(), "tail: big down-scroll re-pins");
+    f = f + check_i64(l.offset(), 207, "tail: offset re-pinned after big scroll");
+
+    // Disabling keeps the current (bottom) offset.
+    l.set_follow_tail(false, 5);
+    f = f + check(!l.is_following_tail(), "tail: disable clears flag");
+    f = f + check_i64(l.offset(), 207, "tail: offset kept on disable");
+    return f;
+}
+
+// ---- 5. zero-height rows and empty-list edges --------------------------------------------------
+
+fn case_zero_edges() -> u32 {
+    var f: u32 = 0;
+    var e: vl.VList = vl.VList.new(16);
+    f = f + check_u64(e.len(), 0, "empty: len");
+    f = f + check_i64(e.total_rows(), 0, "empty: total_rows");
+    f = f + check_i64(e.height(0), 0, "empty: height");
+    f = f + check_i64(e.top(0), 0, "empty: top(0)");
+    f = f + check_i64(e.top(77), 0, "empty: top(77)");
+    const es0: vl.Seek = e.seek(-9);
+    const es1: vl.Seek = e.seek(0);
+    const es2: vl.Seek = e.seek(99);
+    f = f + check_u64(es0.row, 0, "empty: seek(-9) row");
+    f = f + check_i64(es0.top, 0, "empty: seek(-9) top");
+    f = f + check_u64(es1.row, 0, "empty: seek(0) row");
+    f = f + check_i64(es1.top, 0, "empty: seek(0) top");
+    f = f + check_u64(es2.row, 0, "empty: seek(99) row");
+    f = f + check_i64(es2.top, 0, "empty: seek(99) top");
+    const er: vl.VisibleRange = e.visible_range(10, 2);
+    f = f + check_u64(er.first, 0, "empty: vr first");
+    f = f + check_u64(er.end, 0, "empty: vr end");
+    f = f + check_i64(er.first_y, 0, "empty: vr first_y");
+    f = f + check_i64(er.offset_y, 0, "empty: vr offset_y");
+    f = f + check_i64(er.total_rows, 0, "empty: vr total_rows");
+    f = f + check(er.at_bottom, "empty: vr at_bottom");
+
+    // Heights [0, 0, 0 (from -5), 5, 0]: only row 3 is visible; every y in
+    // [0, 5) resolves to the last row whose top <= y.
+    var l: vl.VList = vl.VList.new(16);
+    l.push(0);
+    l.push(0);
+    l.push(-5);
+    l.push(5);
+    l.push(0);
+    f = f + check_u64(l.len(), 5, "zero: len");
+    f = f + check_i64(l.total_rows(), 5, "zero: total_rows");
+    f = f + check_i64(l.height(0), 0, "zero: height(0)");
+    f = f + check_i64(l.height(3), 5, "zero: height(3)");
+    f = f + check_i64(l.height(9), 0, "zero: height out of range");
+    f = f + check_i64(l.top(0), 0, "zero: top(0)");
+    f = f + check_i64(l.top(1), 0, "zero: top(1)");
+    f = f + check_i64(l.top(2), 0, "zero: top(2)");
+    f = f + check_i64(l.top(3), 0, "zero: top(3)");
+    f = f + check_i64(l.top(4), 5, "zero: top(4)");
+    f = f + check_i64(l.top(5), 5, "zero: top(5)");
+    f = f + check_i64(l.top(100), 5, "zero: top past end");
+    const zneg: vl.Seek = l.seek(-1);
+    f = f + check_u64(zneg.row, 0, "zero: seek(-1) row");
+    f = f + check_i64(zneg.top, 0, "zero: seek(-1) top");
+    const zzero: vl.Seek = l.seek(0);
+    f = f + check_u64(zzero.row, 0, "zero: seek(0) row");
+    f = f + check_i64(zzero.top, 0, "zero: seek(0) top");
+    const zmid: vl.Seek = l.seek(3);
+    f = f + check_u64(zmid.row, 3, "zero: seek(3) row");
+    f = f + check_i64(zmid.top, 0, "zero: seek(3) top");
+    const ztot: vl.Seek = l.seek(5);
+    f = f + check_u64(ztot.row, 5, "zero: seek(5) row");
+    f = f + check_i64(ztot.top, 5, "zero: seek(5) top");
+    const zover: vl.Seek = l.seek(99);
+    f = f + check_u64(zover.row, 5, "zero: seek(99) row");
+    f = f + check_i64(zover.top, 5, "zero: seek(99) top");
+    return f;
+}
+
+// ---- 6. visible_range overscan and boundaries ---------------------------------------------------
+
+fn case_visible_range() -> u32 {
+    var f: u32 = 0;
+    // 100 rows of height 4 (total 400), viewport 20 at offset 40.
+    var l: vl.VList = vl.VList.new(16);
+    var i: u64 = 0;
+    while i < 100 {
+        l.push(4);
+        i = i + 1;
+    }
+    l.scroll_to(40, 20);
+    f = f + check_i64(l.offset(), 40, "vr: offset");
+    f = f + check(!l.is_following_tail(), "vr: not following");
+    // Window [40, 60) covers rows 10..14; overscan 3 -> rows 7..17.
+    const r0: vl.VisibleRange = l.visible_range(20, 3);
+    f = f + check_u64(r0.first, 7, "vr: r0 first");
+    f = f + check_u64(r0.end, 18, "vr: r0 end");
+    f = f + check_i64(r0.first_y, 28, "vr: r0 first_y = top(7)");
+    f = f + check_i64(r0.offset_y, 40, "vr: r0 offset_y");
+    f = f + check_i64(r0.total_rows, 400, "vr: r0 total_rows");
+    f = f + check(!r0.at_bottom, "vr: r0 not at_bottom");
+    // Overscan 100 swallows the whole list.
+    const r1: vl.VisibleRange = l.visible_range(20, 100);
+    f = f + check_u64(r1.first, 0, "vr: r1 first");
+    f = f + check_u64(r1.end, 100, "vr: r1 end");
+    f = f + check_i64(r1.first_y, 0, "vr: r1 first_y");
+
+    // A list shorter than the viewport is entirely visible and "at bottom".
+    var small: vl.VList = vl.VList.new(16);
+    small.push(4);
+    small.push(4);
+    small.push(4);
+    const rs: vl.VisibleRange = small.visible_range(100, 0);
+    f = f + check_u64(rs.first, 0, "vr: small first");
+    f = f + check_u64(rs.end, 3, "vr: small end");
+    f = f + check_i64(rs.first_y, 0, "vr: small first_y");
+    f = f + check_i64(rs.offset_y, 0, "vr: small offset_y");
+    f = f + check_i64(rs.total_rows, 12, "vr: small total_rows");
+    f = f + check(rs.at_bottom, "vr: small at_bottom");
+
+    // 5 rows of height 5 at offset 2 with viewport 4: rows 0..1.
+    var p: vl.VList = vl.VList.new(16);
+    var j: u64 = 0;
+    while j < 5 {
+        p.push(5);
+        j = j + 1;
+    }
+    p.scroll_to(2, 4);
+    const rp: vl.VisibleRange = p.visible_range(4, 0);
+    f = f + check_i64(rp.offset_y, 2, "vr: p offset_y");
+    f = f + check_u64(rp.first, 0, "vr: p first");
+    f = f + check_u64(rp.end, 2, "vr: p end");
+    // Offset 5 with viewport 5 sits exactly on a row boundary: row 1 only.
+    p.scroll_to(5, 5);
+    const rb: vl.VisibleRange = p.visible_range(5, 0);
+    f = f + check_i64(rb.offset_y, 5, "vr: p2 offset_y");
+    f = f + check_u64(rb.first, 1, "vr: p2 first");
+    f = f + check_u64(rb.end, 2, "vr: p2 end");
+
+    // 4 rows of height 10 at offset 5 (mid-row): row 0 only.
+    var q: vl.VList = vl.VList.new(16);
+    var k: u64 = 0;
+    while k < 4 {
+        q.push(10);
+        k = k + 1;
+    }
+    q.scroll_to(5, 5);
+    const rq: vl.VisibleRange = q.visible_range(5, 0);
+    f = f + check_i64(rq.offset_y, 5, "vr: q offset_y");
+    f = f + check_u64(rq.first, 0, "vr: q first");
+    f = f + check_u64(rq.end, 1, "vr: q end");
+
+    // A zero-height viewport with zero overscan yields an empty interval even
+    // though the offset sits mid-row.
+    var z: vl.VList = vl.VList.new(4);
+    z.push(5);
+    z.scroll_to(2, 0);
+    const rz: vl.VisibleRange = z.visible_range(0, 0);
+    f = f + check_u64(rz.first, rz.end, "vr: zero viewport empty interval");
+    return f;
+}
+
+// ---- 7. pop and truncate --------------------------------------------------------------------------
+
+fn case_pop_truncate() -> u32 {
+    var f: u32 = 0;
+    var e: vl.VList = vl.VList.new(16);
+    f = f + check(!e.pop(), "pop: empty pop is false");
+    var l: vl.VList = vl.VList.new(16);
+    var i: u64 = 0;
+    while i < 5 {
+        l.push(10);
+        i = i + 1;
+    }
+    f = f + check(l.pop(), "pop: first pop");
+    f = f + check(l.pop(), "pop: second pop");
+    f = f + check_u64(l.len(), 3, "pop: len after two pops");
+    f = f + check_i64(l.total_rows(), 30, "pop: total after two pops");
+    // Remaining tops are 0, 10, 20: y=15 resolves to row 1 (top 10).
+    const s: vl.Seek = l.seek(15);
+    f = f + check_u64(s.row, 1, "pop: seek row");
+    f = f + check_i64(s.top, 10, "pop: seek top");
+    const r: vl.VisibleRange = l.visible_range(20, 0);
+    f = f + check_u64(r.first, 0, "pop: vr first");
+    f = f + check_u64(r.end, 2, "pop: vr end");
+    f = f + check_i64(r.total_rows, 30, "pop: vr total_rows");
+    f = f + check(!r.at_bottom, "pop: vr not at_bottom");
+    l.truncate(1);
+    f = f + check_u64(l.len(), 1, "truncate: len");
+    f = f + check_i64(l.total_rows(), 10, "truncate: total");
+
+    // Popping below the scroll offset clamps it to the new total.
+    var c: vl.VList = vl.VList.new(16);
+    i = 0;
+    while i < 5 {
+        c.push(10);
+        i = i + 1;
+    }
+    c.scroll_to(44, 5);
+    f = f + check(!c.is_following_tail(), "pop: c not following");
+    f = f + check_i64(c.offset(), 44, "pop: c offset");
+    c.pop();
+    c.pop();
+    f = f + check_i64(c.total_rows(), 30, "pop: c total after pops");
+    f = f + check_i64(c.offset(), 30, "pop: c offset clamped to total");
+    return f;
+}
+
+// ---- 8. exact-i64 overflow and out-of-bounds rejections ------------------------------------------
+
+fn case_overflow() -> u32 {
+    var f: u32 = 0;
+    const imax: i64 = 9223372036854775807;
+
+    var lp: vl.VList = vl.VList.new(16);
+    f = f + check(lp.push(imax), "ovf: first push at imax");
+    f = f + check(!lp.push(1), "ovf: push over imax rejected");
+    f = f + check_u64(lp.len(), 1, "ovf: len after rejection");
+    f = f + check_i64(lp.total_rows(), imax, "ovf: total after rejection");
+    // Zero and negative pushes still fit (0 > imax - imax is false).
+    f = f + check(lp.push(0), "ovf: zero push applies");
+    f = f + check(lp.push(-3), "ovf: negative push clamps");
+    f = f + check_u64(lp.len(), 3, "ovf: len after clamped pushes");
+    f = f + check_i64(lp.total_rows(), imax, "ovf: total unchanged");
+
+    var lf: vl.VList = vl.VList.new(16);
+    lf.push(imax);
+    lf.scroll_to(42, 10);
+    f = f + check(!lf.prepend(1), "ovf: prepend over imax rejected");
+    f = f + check_u64(lf.len(), 1, "ovf: prepend len");
+    f = f + check_i64(lf.total_rows(), imax, "ovf: prepend total");
+    f = f + check_i64(lf.offset(), 42, "ovf: prepend offset untouched");
+    f = f + check(lf.prepend(0), "ovf: zero prepend applies");
+    f = f + check_u64(lf.len(), 2, "ovf: prepend zero len");
+    f = f + check_i64(lf.total_rows(), imax, "ovf: prepend zero total");
+    f = f + check_i64(lf.offset(), 42, "ovf: prepend zero offset");
+
+    var ls: vl.VList = vl.VList.new(16);
+    ls.push(imax - 1);
+    ls.push(1);
+    ls.scroll_to(100, 10);
+    f = f + check(!ls.set_height(1, 2), "ovf: set_height growth rejected");
+    f = f + check_i64(ls.height(1), 1, "ovf: set_height height untouched");
+    f = f + check_i64(ls.total_rows(), imax, "ovf: set_height total untouched");
+    f = f + check_i64(ls.offset(), 100, "ovf: set_height offset untouched");
+    f = f + check(ls.set_height(1, 1), "ovf: no-op set_height applies");
+    f = f + check(!ls.set_height(5, 1), "ovf: out-of-bounds set_height rejected");
+    f = f + check(ls.set_height(0, imax - 2), "ovf: shrink set_height applies");
+    f = f + check_i64(ls.total_rows(), imax - 1, "ovf: shrunk total");
+    f = f + check(ls.set_height(1, 2), "ovf: regrow within budget applies");
+    f = f + check_i64(ls.height(1), 2, "ovf: regrown height");
+    f = f + check_i64(ls.total_rows(), imax, "ovf: regrown total");
+    return f;
+}
+
+// ---- 9. zero-height skip in visible_range (10002-row list) ---------------------------------------
+
+fn case_zero_skip() -> u32 {
+    var f: u32 = 0;
+    var l: vl.VList = vl.VList.new(16);
+    l.push(1);
+    var i: u64 = 0;
+    while i < 10000 {
+        l.push(0);
+        i = i + 1;
+    }
+    l.push(1);
+    f = f + check_u64(l.len(), 10002, "skip: len");
+    f = f + check_i64(l.total_rows(), 2, "skip: total");
+
+    // Viewport 1 at offset 0 shows only row 0 (the single top-height row).
+    const r_top: vl.VisibleRange = l.visible_range(1, 0);
+    f = f + check_u64(r_top.first, 0, "skip: top first");
+    f = f + check_u64(r_top.end, 1, "skip: top end");
+    // Scrolled to the bottom: only the last row.
+    l.scroll_to(1, 1);
+    const r_bot: vl.VisibleRange = l.visible_range(1, 0);
+    f = f + check_u64(r_bot.first, 10001, "skip: bottom first");
+    f = f + check_u64(r_bot.end, 10002, "skip: bottom end");
+    // Viewport 2 at offset 0 spans both positive rows.
+    l.scroll_to(0, 2);
+    const r_all: vl.VisibleRange = l.visible_range(2, 0);
+    f = f + check_u64(r_all.first, 0, "skip: all first");
+    f = f + check_u64(r_all.end, 10002, "skip: all end");
+
+    // 100 zero rows, one height-3 row, 100 zero rows: the window resolves to
+    // the single positive row regardless of overscan.
+    var mid: vl.VList = vl.VList.new(16);
+    i = 0;
+    while i < 100 {
+        mid.push(0);
+        i = i + 1;
+    }
+    mid.push(3);
+    i = 0;
+    while i < 100 {
+        mid.push(0);
+        i = i + 1;
+    }
+    const rm0: vl.VisibleRange = mid.visible_range(10, 0);
+    f = f + check_u64(rm0.first, 100, "skip: mid first");
+    f = f + check_u64(rm0.end, 101, "skip: mid end");
+    f = f + check_i64(rm0.first_y, 0, "skip: mid first_y");
+    const rm2: vl.VisibleRange = mid.visible_range(10, 2);
+    f = f + check_u64(rm2.first, 98, "skip: mid overscan first");
+    f = f + check_u64(rm2.end, 103, "skip: mid overscan end");
+    // The public seek keeps its { row: 0, top: 0 } contract at y == 0.
+    const s0: vl.Seek = mid.seek(0);
+    f = f + check_u64(s0.row, 0, "skip: seek(0) row");
+    f = f + check_i64(s0.top, 0, "skip: seek(0) top");
+    return f;
+}
+
+// ---- 10. deterministic warm reads and clear ----------------------------------------------------------
+
+/// Reads-only accumulator over seek / visible_range / top / height (the
+/// Upstream test's zero-alloc warm-read probe, minus the alloc budget which has
+/// no Craft counterpart; the port's read path allocates nothing by
+/// construction).
+fn warm_reads(l: ref(vl.VList), viewport_h: i64) -> i64 {
+    var acc: i64 = 0;
+    const n: u64 = l.len();
+    var i: u64 = 0;
+    while i < n {
+        const y: i64 = ((i % 17) as i64) * 9 - 4;
+        const s: vl.Seek = l.seek(y);
+        const r: vl.VisibleRange = l.visible_range(viewport_h, 4);
+        acc = acc + s.top + (s.row as i64) + r.first_y + r.offset_y + r.total_rows;
+        acc = acc + (r.first as i64) + (r.end as i64) + l.top(i) + l.height(i);
+        if l.is_following_tail() {
+            acc = acc + 1;
+        }
+        if r.at_bottom {
+            acc = acc + 3;
+        }
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn case_warm_reads() -> u32 {
+    var f: u32 = 0;
+    var l: vl.VList = vl.VList.new(32);
+    var i: u64 = 0;
+    while i < 64 {
+        l.push((i % 9) as i64 * 2);
+        i = i + 1;
+    }
+    l.scroll_to(95, 20);
+    const first: i64 = warm_reads(&l, 20);
+    const second: i64 = warm_reads(&l, 20);
+    f = f + check_i64(first, second, "warm: reads are deterministic");
+    l.set_follow_tail(true, 20);
+    l.clear();
+    f = f + check_u64(l.len(), 0, "warm: clear len");
+    f = f + check_i64(l.total_rows(), 0, "warm: clear total");
+    f = f + check_i64(l.offset(), 0, "warm: clear offset");
+    f = f + check(!l.is_following_tail(), "warm: clear tail flag");
+    const e: vl.VisibleRange = l.visible_range(20, 4);
+    f = f + check_u64(e.first, 0, "warm: cleared vr first");
+    f = f + check_u64(e.end, 0, "warm: cleared vr end");
+    f = f + check_i64(e.total_rows, 0, "warm: cleared vr total");
+    f = f + check_i64(e.offset_y, 0, "warm: cleared vr offset");
+    return f;
+}
+
+pub fn main() -> i32 {
+    var f: u32 = 0;
+    f = f + case_push_seek();
+    f = f + case_prepend_anchor();
+    f = f + case_set_height();
+    f = f + case_follow_tail();
+    f = f + case_zero_edges();
+    f = f + case_visible_range();
+    f = f + case_pop_truncate();
+    f = f + case_overflow();
+    f = f + case_zero_skip();
+    f = f + case_warm_reads();
+    if f != 0 {
+        io.println("FAILURES:", f);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

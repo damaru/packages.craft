@@ -1,0 +1,302 @@
+// wake.craft — wake channel for poll-based hosts (task P12.5).
+//
+// Port of the upstream terminal/wake. A single-owner wake channel lets
+// background producers interrupt a waiting terminal loop: they hold a `Waker`
+// taken from the channel and call `Waker.wake()`; the waiter calls
+// `WakeChannel.wait(ch, fd, extra_fd, ns)` and learns what woke it from the
+// returned `WAIT_*` bitmask.
+//
+// POSIX implementation: the channel owns a non-blocking pipe. `Waker.wake()`
+// writes one byte (wakes coalesce: any number of pending wakes drains as a
+// single `WAIT_WAKE`); `WakeChannel.wait` multiplexes the pipe with the optional
+// input / extra descriptors through `poll`, retrying `-EINTR` against the
+// remaining monotonic deadline — Upstream's POSIX `term_wait_ex` path.
+//
+// Each successful `open()` stamps a monotonic generation; `Waker`s are bound to
+// that generation, so wakers from a closed (or failed) channel are inert no-ops
+// and can never wake a later channel — Upstream's stale-waker guarantee, kept via
+// the module-private generation counter below.
+//
+// Protocol (as in Upstream): producers signal with `Waker.wake()`; the consumer
+// drains whatever it was waiting on after `wait` returns the matching bit.
+//
+// Deviations from upstream (see the task report):
+//   * Windows (WaitForMultipleObjects + generation-guarded event box) and Wasm
+//     paths are not ported; the project targets POSIX.
+//   - `WakeChannel.wait_host` is not ported: it depends on the full `Host`
+//     (resize/SIGCONT deferral, cleanup-slot ownership), which arrives with
+//     P12.6. Pass an explicit fd to `wait` instead.
+//   * `WAIT_RESIZE` / `WAIT_RESUMED` exist for API compatibility but are never
+//     reported here (no SIGWINCH/SIGCONT plumbing yet).
+//   * Single-open enforcement (`-EBUSY` on a second `open()`) uses a
+//     module-private generation counter instead of Upstream's linear `WakeGuard`.
+//   * `Waker.wake` returns 0 (success, inert, or stale) or `-errno`; Upstream
+//     returns the raw write result, which is 0 on success the same way.
+
+// ---- wait bitmask (same values as Upstream) ------------------------------------
+
+/// Terminal input descriptor is readable (or at EOF/hangup).
+pub const WAIT_INPUT: i32 = 1;
+/// Window-size change arrived. Declared for API compatibility; not reported by
+/// this port yet (see header).
+pub const WAIT_RESIZE: i32 = 2;
+/// One or more `Waker.wake()` calls arrived (coalesced and drained).
+pub const WAIT_WAKE: i32 = 4;
+/// The caller-supplied `extra_fd` is readable (or at EOF/hangup).
+pub const WAIT_EXTRA: i32 = 8;
+/// Process resumed from `SIGTSTP`/`SIGCONT`. Declared for API compatibility;
+/// not reported by this port yet (see header).
+pub const WAIT_RESUMED: i32 = 16;
+
+// ---- errno values used in status codes (Linux) ------------------------------
+
+const ENO_EBADF: i32 = 9;
+const ENO_EBUSY: i32 = 16;
+const ENO_EINTR: i32 = 4;
+
+// ---- FFI ---------------------------------------------------------------------
+
+// struct pollfd layout: { int fd; short events; short revents; }.
+struct RawPollFd {
+    fd: c_int,
+    events: u16,
+    revents: u16,
+}
+
+// struct timespec layout: { time_t tv_sec; long tv_nsec; } on 64-bit POSIX.
+struct RawTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+extern "C" {
+    fn pipe2(fds: ptr c_int, flags: c_int) -> c_int;
+    fn read(fd: c_int, buf: ptr u8, n: usize) -> isize;
+    fn write(fd: c_int, buf: ptr const u8, n: usize) -> isize;
+    fn close(fd: c_int) -> c_int;
+    fn poll(fds: ptr RawPollFd, nfds: usize, timeout_ms: c_int) -> c_int;
+    fn clock_gettime(clk_id: c_int, ts: ptr RawTimespec) -> c_int;
+    fn __errno_location() -> ptr c_int;
+}
+
+const CLOCK_MONOTONIC_ID: c_int = 1;
+const POLLIN_BIT: u16 = 1;
+const POLLERR_BIT: u16 = 4;
+const POLLHUP_BIT: u16 = 8;
+const REVENTS_ANY: u16 = POLLIN_BIT | POLLHUP_BIT | POLLERR_BIT;
+// O_NONBLOCK | O_CLOEXEC (Linux values; the project targets Linux POSIX).
+const PIPE_FLAGS: c_int = 0x80800;
+
+// ---- module state: the single open channel -----------------------------------
+
+var CH_GEN: u64 = 0; // 0 = no channel open; stamps each successful open
+var CH_WR: c_int = -1; // write end of the open channel's pipe (-1 when none)
+var CH_OPEN: bool = false; // true while a channel is open
+
+fn errno_now() -> i32 {
+    return unsafe { (*__errno_location()) as i32 };
+}
+
+fn now_ns() -> i64 {
+    var ts: RawTimespec;
+    const _rc: c_int = unsafe { clock_gettime(CLOCK_MONOTONIC_ID, ^ts as ptr RawTimespec) };
+    return ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+// ---- Waker -------------------------------------------------------------------
+
+/// Copyable handle given to producers to interrupt `WakeChannel.wait`. Bound to
+/// one channel generation; stale or inert handles are no-ops.
+pub struct Waker {
+    /// Write end of the channel's wake pipe; -1 when inert.
+    pub fd: c_int,
+    /// Generation this waker is bound to; mismatches make `wake` a no-op.
+    pub gen: u64,
+}
+
+/// An inert waker: `wake()` on it is a no-op (matches Upstream's inert handle).
+pub fn Waker.inert() -> Waker {
+    return Waker { fd: -1, gen: 0 };
+}
+
+/// Wakes the matching `WakeChannel.wait` (or records one pending wake for the
+/// next wait). Returns 0 on success and for inert/stale handles; wakes
+/// coalesce (any number of pending wakes drains as one `WAIT_WAKE`).
+pub fn Waker.wake(self: Waker) -> i32 {
+    if self.fd < 0 {
+        return 0; // inert handle
+    }
+    if self.gen != unsafe { CH_GEN } || !unsafe { CH_OPEN } {
+        return 0; // stale: channel closed or replaced
+    }
+    var byte: [1]u8; // zero-initialized; content is irrelevant
+    const n: isize = unsafe { write(self.fd, raw_ptr(byte) as ptr const u8, 1) };
+    if n == 1 {
+        return 0;
+    }
+    return -errno_now();
+}
+
+// ---- WakeChannel -------------------------------------------------------------
+
+/// Single-owner wake channel. Consume via `WakeChannel.close`.
+pub struct WakeChannel {
+    /// Read end of the wake pipe (-1 when not open).
+    pub rd: c_int,
+    /// Write end of the wake pipe (-1 when not open).
+    pub wr: c_int,
+    /// Generation stamp; matches the module counter only while open.
+    pub gen: u64,
+    /// 0 on clean open, else `-errno` (`-EBUSY` when another channel is open).
+    pub status: i32,
+}
+
+/// Opens the process's user-wake channel. Returns an inactive channel
+/// (`!is_open()`) with `status == -EBUSY` if one is already open, or `-errno`
+/// when the wake pipe cannot be created.
+pub fn WakeChannel.open() -> WakeChannel {
+    if unsafe { CH_OPEN } {
+        var busy: WakeChannel = WakeChannel { rd: -1, wr: -1, gen: 0, status: -ENO_EBUSY };
+        return busy;
+    }
+    var fds: [2]c_int;
+    const rc: c_int = unsafe { pipe2(raw_ptr(fds), PIPE_FLAGS) };
+    if rc != 0 {
+        var bad: WakeChannel = WakeChannel { rd: -1, wr: -1, gen: 0, status: 0 };
+        bad.status = -errno_now();
+        return bad;
+    }
+    unsafe {
+        CH_GEN = CH_GEN + 1;
+        CH_OPEN = true;
+        CH_WR = fds[1];
+    }
+    var channel: WakeChannel = WakeChannel { rd: fds[0], wr: fds[1], gen: unsafe { CH_GEN }, status: 0 };
+    return channel;
+}
+
+/// Whether this channel is the currently open one (and not closed).
+pub fn WakeChannel.is_open(ch: WakeChannel) -> bool {
+    return ch.status == 0 && ch.gen != 0 && unsafe { CH_OPEN } && ch.gen == unsafe { CH_GEN };
+}
+
+/// Returns a copyable `Waker` bound to this channel's generation (inert when
+/// `!is_open()`).
+pub fn WakeChannel.waker(ch: WakeChannel) -> Waker {
+    if !WakeChannel.is_open(ch) {
+        return Waker.inert();
+    }
+    return Waker { fd: ch.wr, gen: ch.gen };
+}
+
+/// Closes the channel and retires its generation, making every `Waker` taken
+/// from it inert. Closing an already-closed channel is a no-op.
+pub fn WakeChannel.close(ch: WakeChannel) -> void {
+    if !WakeChannel.is_open(ch) {
+        return;
+    }
+    const _a: c_int = unsafe { close(ch.rd) };
+    const _b: c_int = unsafe { close(ch.wr) };
+    unsafe {
+        CH_OPEN = false;
+        CH_WR = -1;
+    }
+}
+
+/// Waits up to `ns` nanoseconds (`ns < 0` forever, `ns == 0` poll once) on the
+/// wake channel plus the optional input `fd` (`-1` to omit) and `extra_fd`
+/// (`-1` to omit). Retries `-EINTR` internally against the remaining monotonic
+/// deadline. Returns a bitmask of `WAIT_*`, `0` on timeout, `-EBADF` when
+/// closed/unopened, or another negative `-errno`.
+pub fn WakeChannel.wait(ch: WakeChannel, fd: c_int, extra_fd: c_int, ns: i64) -> i32 {
+    if !WakeChannel.is_open(ch) {
+        return -ENO_EBADF;
+    }
+    // Monotonic deadline in ns; 0 means "no deadline" (block forever).
+    var deadline: i64 = 0;
+    if ns > 0 {
+        deadline = now_ns() + ns;
+    }
+    while true {
+        // Build the poll set: wake pipe first, then optional fd / extra_fd.
+        var pfds: [3]RawPollFd;
+        var count: usize = 0;
+        var fd_slot: usize = 99; // 99 = not present
+        var extra_slot: usize = 99;
+        pfds[count].fd = ch.rd;
+        pfds[count].events = POLLIN_BIT;
+        pfds[count].revents = 0;
+        count = count + 1;
+        if fd >= 0 {
+            pfds[count].fd = fd;
+            pfds[count].events = POLLIN_BIT;
+            pfds[count].revents = 0;
+            fd_slot = count;
+            count = count + 1;
+        }
+        if extra_fd >= 0 {
+            pfds[count].fd = extra_fd;
+            pfds[count].events = POLLIN_BIT;
+            pfds[count].revents = 0;
+            extra_slot = count;
+            count = count + 1;
+        }
+        // Poll timeout against the monotonic deadline.
+        var ms: c_int = 0;
+        if ns < 0 {
+            ms = -1; // block forever
+        } else if ns == 0 {
+            ms = 0; // poll once
+        } else {
+            const now: i64 = now_ns();
+            if now >= deadline {
+                return 0; // already past the deadline
+            }
+            const rem: i64 = deadline - now;
+            ms = ((rem + 999999) / 1000000) as c_int; // ceil to whole ms
+            if ms < 1 {
+                ms = 1;
+            }
+        }
+        const rc: c_int = unsafe { poll(raw_ptr(pfds), count, ms) };
+        if rc < 0 {
+            const err: i32 = errno_now();
+            if err == ENO_EINTR {
+                continue; // retry against the remaining deadline
+            }
+            return -err;
+        }
+        if rc == 0 {
+            return 0; // timeout
+        }
+        var mask: i32 = 0;
+        if (pfds[0].revents & REVENTS_ANY) != 0 {
+            // Drop every pending wake byte: N wakes coalesce to one bit.
+            const _dropped: usize = drain_wake(ch.rd);
+            mask = mask | WAIT_WAKE;
+        }
+        if fd_slot != 99 && (pfds[fd_slot].revents & REVENTS_ANY) != 0 {
+            mask = mask | WAIT_INPUT;
+        }
+        if extra_slot != 99 && (pfds[extra_slot].revents & REVENTS_ANY) != 0 {
+            mask = mask | WAIT_EXTRA;
+        }
+        return mask;
+    }
+}
+
+// ---- private helpers ---------------------------------------------------------
+
+/// Drains the wake pipe completely (non-blocking); returns bytes consumed.
+fn drain_wake(rd: c_int) -> usize {
+    var sink: [64]u8;
+    var total: usize = 0;
+    while true {
+        const n: isize = unsafe { read(rd, raw_ptr(sink) as ptr u8, 64) };
+        if n <= 0 {
+            break;
+        }
+        total = total + n as usize;
+    }
+    return total;
+}

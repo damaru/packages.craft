@@ -1,0 +1,145 @@
+// p12_host.craft — P12.6 full-host smoke demo.
+//
+// Opens the P12.6 Host (raw mode, alt screen, capability probes, wake
+// channel), draws one frame per loop pass, announces synthetic resize
+// reports, decodes keys through the stream assembler, and exits on 'q' (or
+// EOF) with a clean alt-screen restore. Spawned under a pty by
+// tests/test_p12_host_pty.py. Headless (no tty): prints a note, exit 0.
+//
+// Output markers (asserted by the pty test):
+//   P12 HOST UP depth=<name> <cols>x<rows>   host opened + caps snapshot
+//   P12 HOST frame <n> <cols>x<rows>       one frame per loop pass
+//   RESIZE <cols>x<rows>                   synthetic resize report seen
+//   p12_host: done                         clean close (alt screen left)
+
+use text = include(std/str.craft);
+use host = include(../terminal/src/host.craft);
+use esc = include(../terminal/src/escape.craft);
+use enc = include(../terminal/src/encode.craft);
+use stream = include(../terminal/src/stream.craft);
+
+fn push_u32(out: ^text.String, v: u32) -> void {
+    if v == 0 {
+        out.push_byte(48);
+        return;
+    }
+    var tmp: [12]u8;
+    var n: usize = 0;
+    var x: u32 = v;
+    while x > 0 {
+        tmp[n] = (((x % 10) + 48) as u8);
+        n = n + 1;
+        x = x / 10;
+    }
+    var i: usize = n;
+    while i > 0 {
+        i = i - 1;
+        out.push_byte(tmp[i]);
+    }
+}
+
+fn depth_name(d: enc.ColorDepth) -> str(static) {
+    match d {
+        enc.ColorDepth.Mono => {
+            return "mono";
+        }
+        enc.ColorDepth.C16 => {
+            return "c16";
+        }
+        enc.ColorDepth.C256 => {
+            return "c256";
+        }
+        enc.ColorDepth.Truecolor => {
+            return "truecolor";
+        }
+    }
+}
+
+fn main() -> i32 {
+    if !host.is_tty(host.FD_IN) {
+        host.write_str(host.FD_OUT, "p12_host: stdin is not a tty; headless run ok\r\n");
+        return 0;
+    }
+    var h: host.Host = host.Host.open();
+    if !h.active {
+        host.write_str(host.FD_OUT, "p12_host: host open failed\r\n");
+        return 1;
+    }
+    // Banner: capability snapshot + size as seen at open.
+    var banner: text.String = text.String.with_capacity(128);
+    banner.push_str("P12 HOST UP depth=");
+    banner.push_str(depth_name(h.caps.color));
+    banner.push_str(" ");
+    push_u32(^banner, h.last_size.cols as u32);
+    banner.push_str("x");
+    push_u32(^banner, h.last_size.rows as u32);
+    banner.push_str("\r\n");
+    const _bw: bool = h.write(banner.as_str());
+
+    var st: stream.Stream = stream.Stream.new();
+    var buf: [256]u8;
+    var frame: u32 = 0;
+    var quit: bool = false;
+    while !quit {
+        frame = frame + 1;
+        // One frame line on the alt screen: home, erase line, text.
+        var line: text.String = text.String.with_capacity(160);
+        line.push_str("\x1b[H\x1b[2K P12 HOST frame ");
+        push_u32(^line, frame);
+        line.push_str(" ");
+        push_u32(^line, h.last_size.cols as u32);
+        line.push_str("x");
+        push_u32(^line, h.last_size.rows as u32);
+        line.push_str("  q=quit\r\n");
+        const _fw: bool = h.write(line.as_str());
+        // One bounded wait: keys, synthetic resize reports, or timeout.
+        const n: isize = h.read(^buf[0..256], 60);
+        if n < 0 {
+            break;
+        }
+        if n == 0 {
+            continue;
+        }
+        if h.last_read_was_report() {
+            // Host-synthesized resize report: announce the new size.
+            var msg: text.String = text.String.with_capacity(48);
+            msg.push_str("RESIZE ");
+            push_u32(^msg, h.last_size.cols as u32);
+            msg.push_str("x");
+            push_u32(^msg, h.last_size.rows as u32);
+            msg.push_str("\r\n");
+            const _mw: bool = h.write(msg.as_str());
+            continue;
+        }
+        // Real input: decode for keys (the host already applied any replies).
+        const data: str = str.from_bytes(buf[0..(n as usize)]);
+        st.feed(data);
+        while true {
+            match st.next(false) {
+                Option.Some(ev) => {
+                    match ev {
+                        esc.Event.Key(code, mods, _kind, _key, _us) => {
+                            if code == 113 && mods == 0 {
+                                quit = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if quit {
+                        break;
+                    }
+                }
+                Option.None => {
+                    break;
+                }
+            }
+        }
+    }
+    const status: i32 = h.close();
+    if status != 0 {
+        host.write_str(host.FD_OUT, "p12_host: close failed\r\n");
+        return 1;
+    }
+    host.write_str(host.FD_OUT, "p12_host: done\r\n");
+    return 0;
+}

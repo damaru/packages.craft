@@ -1,0 +1,289 @@
+// commands.craft — Phase-10 key chords and the command-palette fuzzy matcher.
+//
+// Port of the upstream tui/commands (156 lines). Two responsibilities:
+//
+//   * `KeyChord` + `matches_chord`: match a decoded terminal key event against a
+//     chord (a key code plus masked modifier bits), reproducing Upstream's case
+//     sensitivity rules for unmodified ASCII letters, the Kitty `Shift+K` /
+//     legacy `'K'` cross-matches, and the `Ctrl`/`Alt` fall back to the event's
+//     unshifted `key`. Lock bits (CapsLock/NumLock) are ignored; release events
+//     never match.
+//
+//   * `CommandSpec` + `filter_commands` / `fuzzy_score`: a command palette that
+//     scores each entry's title first and its group second (with a penalty) using
+//     the `packages/fuzzy` Gotoh matcher in case-insensitive mode, then stably
+//     sorts the matching indices by descending score.
+//
+// The public API mirrors Upstream's names and semantics. Deviations from upstream are
+// recorded in examples/tui/PORT-PLAN.md under P10.2. The one structural
+// difference is that Upstream's `matches_chord` reads the fields straight off a
+// `terminal.Event`; Craft has no `mut` value params and the event is a tagged
+// enum, so the matching logic lives in `matches_chord_fields` (the exact Upstream
+// body over `code`/`mods`/`kind`/`key`) and `matches_chord` is a thin extractor
+// over `esc.Event`. `filter_commands` takes the output vector as an exclusive
+// borrow (Upstream's `mut out`), and the command list as a shared borrow.
+
+use derive = include(std/derive.craft);
+use esc = include(../terminal/src/escape.craft);
+use fuzz = include(../fuzzy/src/fuzzy.craft);
+use keys = include(../tokens/src/keys.craft);
+use vec = include(std/vec.craft);
+
+// Upstream reads `tui.engine.KEY_MOD_MASK`; this port spells the same full non-lock
+// Kitty modifier mask out (Shift|Alt|Ctrl|Super|Hyper|Meta) so the module stays
+// free of the heavier engine/packed dependency. Lock bits stay excluded.
+const KEY_MOD_MASK: u8 = 0x3f;
+
+// ---- key chords ---------------------------------------------------------------------------
+
+/// A key chord: a Unicode scalar / `KEY_*` code plus masked `MOD_*` bits.
+pub struct KeyChord {
+    pub code: u32,
+    pub mods: u8,
+}
+derive.derive_eq(KeyChord);
+
+/// Builds a key chord from a key code and modifier bits.
+pub fn chord(code: u32, mods: u8) -> KeyChord {
+    return KeyChord { code: code, mods: mods };
+}
+
+/// ASCII case fold, matching `tui.engine.lower_ascii` (only `A`..`Z` fold).
+fn lower_ascii(c: u32) -> u32 {
+    if c >= 65 && c <= 90 {
+        return c + 32;
+    }
+    return c;
+}
+
+/// Whether an event code (or `key` under Ctrl/Alt) matches the chord's normalized
+/// code. Upstream's private `chord_code_match`.
+fn chord_code_match(want: u32, code: u32, key: u32, m: u8) -> bool {
+    const want_n: u32 = lower_ascii(want);
+    if lower_ascii(code) == want_n {
+        return true;
+    }
+    if (m & (keys.MOD_CTRL | keys.MOD_ALT)) != 0 {
+        if key != 0 && lower_ascii(key) == want_n {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The exact body of Upstream's `matches_chord`, operating on the decoded event
+/// fields (`code`, `mods`, `kind`, `key`). Exposed so callers that already hold a
+/// decoded key (for example the P10.1 `input.KeyEvent`) can match without building
+/// a full `esc.Event`.
+///
+/// For unmodified ASCII letters (`c.mods == 0`) matching is case-sensitive on
+/// `code` so a legacy unmodified `'K'` stays distinct from `'k'`, while
+/// `chord('K', 0)` also matches a Kitty `Shift+K` and `chord('k', MOD_SHIFT)`
+/// also matches a legacy unmodified `'K'`. Other modifier chords match ASCII
+/// letters case-insensitively and fall back to `key` under `Ctrl`/`Alt`.
+pub fn matches_chord_fields(c: KeyChord, code: u32, mods: u8, kind: u8, key: u32) -> bool {
+    if kind == esc.KEY_RELEASE {
+        return false;
+    }
+    const m: u8 = mods & KEY_MOD_MASK;
+    const want_mods: u8 = c.mods & KEY_MOD_MASK;
+    if !chord_code_match(c.code, code, key, m) {
+        return false;
+    }
+    const want_upper: bool = c.code >= 65 && c.code <= 90;
+    const want_lower: bool = c.code >= 97 && c.code <= 122;
+    if want_mods == 0 && (want_upper || want_lower) {
+        if want_lower {
+            return m == 0 && code == c.code;
+        }
+        return (m == 0 && code == c.code) || m == keys.MOD_SHIFT;
+    }
+    if want_mods == keys.MOD_SHIFT && (want_upper || want_lower) && m == 0 {
+        return code >= 65 && code <= 90;
+    }
+    return m == want_mods;
+}
+
+/// Whether `ev` is a press/repeat matching chord `c` (release events never
+/// match). This is Upstream's `matches_chord`: a thin extractor over the decoder's
+/// `esc.Event`, delegating the matching rules to `matches_chord_fields`.
+pub fn matches_chord(c: KeyChord, ev: esc.Event) -> bool {
+    match ev {
+        esc.Event.Key(code, mods, kind, key, _) => {
+            return matches_chord_fields(c, code, mods, kind, key);
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// ---- command palette ------------------------------------------------------------------------
+
+/// A command-palette entry: a stable id, labels for matching and display, and a
+/// group name. (`hint` and `shortcut` are display-only; matching uses `title` and
+/// `group`, exactly as Upstream does.)
+pub struct CommandSpec {
+    pub id: u32,
+    pub title: str,
+    pub hint: str,
+    pub shortcut: str,
+    pub group: str,
+}
+
+/// Scores one folded Unicode-scalar subsequence using a reusable `pkg/fuzzy`
+/// matcher. Upstream's private `score_one`: an empty query scores `0`; otherwise the
+/// Gotoh score is scaled by 64 and reduced by a length penalty capped at 63.
+fn score_one(m: fuzz.Matcher, query: str, target: str) -> Option(i64) {
+    if query.len() == 0 {
+        return Option.Some(0);
+    }
+    const qb: vec.Vec(u8) = bytes_of(query);
+    const tb: vec.Vec(u8) = bytes_of(target);
+    const base: Option(i64) = m.score_only(qb.as_slice(), tb.as_slice());
+    match base {
+        Option.Some(b) => {
+            const tl: usize = target.len();
+            const len_pen: i64 = if tl > 63 { 63 } else { tl as i64 };
+            return Option.Some(b * 64 - len_pen);
+        },
+        Option.None => {
+            return Option.None;
+        },
+    }
+}
+
+/// Case-insensitive Unicode-scalar subsequence score via `pkg/fuzzy`: higher is
+/// better; `None` when `query` does not match.
+pub fn fuzzy_score(query: str, target: str) -> Option(i64) {
+    if query.len() == 0 {
+        return Option.Some(0);
+    }
+    const m: fuzz.Matcher = fuzz.Matcher.new(fuzz.CaseMode.Insensitive);
+    return score_one(m, query, target);
+}
+
+/// Scores command `idx` against `query`: the title first, then the group with a
+/// small penalty (768). Upstream's private `command_try_score`.
+fn command_try_score(m: fuzz.Matcher, cmds: &vec.Vec(CommandSpec), idx: u64, query: str) -> Option(i64) {
+    const spec: CommandSpec = cmds.get(idx as usize);
+    const t: Option(i64) = score_one(m, query, spec.title);
+    match t {
+        Option.Some(value) => {
+            return Option.Some(value);
+        },
+        Option.None => {
+            const g: Option(i64) = score_one(m, query, spec.group);
+            match g {
+                Option.Some(value) => {
+                    return Option.Some(value - 768);
+                },
+                Option.None => {
+                    return Option.None;
+                },
+            }
+        },
+    }
+}
+
+/// Stably sorts the matching command indices in `out` (scored through `scores`)
+/// by descending score, preserving original index order on ties, in O(M log M)
+/// time and O(M) scratch space. Upstream's private `sort_matches` (bottom-up merge
+/// sort; the `si >= sj` tie-break keeps it stable).
+fn sort_matches(out: ^vec.Vec(u64), scores: &vec.Vec(i64)) {
+    const m: usize = out.len();
+    if m <= 1 {
+        return;
+    }
+    var tmp: vec.Vec(u64) = vec.Vec(u64).filled(m, 0);
+    var width: usize = 1;
+    while width < m {
+        var left: usize = 0;
+        while left < m {
+            const mid: usize = if m - left > width { left + width } else { m };
+            const right: usize = if m - mid > width { mid + width } else { m };
+            var i: usize = left;
+            var j: usize = mid;
+            var k: usize = left;
+            while i < mid && j < right {
+                const si: i64 = scores.get(out.get(i) as usize);
+                const sj: i64 = scores.get(out.get(j) as usize);
+                if si >= sj {
+                    tmp.set(k, out.get(i));
+                    i = i + 1;
+                } else {
+                    tmp.set(k, out.get(j));
+                    j = j + 1;
+                }
+                k = k + 1;
+            }
+            while i < mid {
+                tmp.set(k, out.get(i));
+                i = i + 1;
+                k = k + 1;
+            }
+            while j < right {
+                tmp.set(k, out.get(j));
+                j = j + 1;
+                k = k + 1;
+            }
+            left = right;
+        }
+        var p: usize = 0;
+        while p < m {
+            out.set(p, tmp.get(p));
+            p = p + 1;
+        }
+        width = width * 2;
+    }
+}
+
+/// Clears `out` and pushes the matching command indices in descending score order
+/// (stable). An empty query keeps every command in declaration order; a query
+/// that matches nothing leaves `out` empty.
+pub fn filter_commands(cmds: &vec.Vec(CommandSpec), query: str, out: ^vec.Vec(u64)) {
+    out.clear();
+    const n: usize = cmds.len();
+    if n == 0 {
+        return;
+    }
+    if query.len() == 0 {
+        var i: usize = 0;
+        while i < n {
+            out.push(i as u64);
+            i = i + 1;
+        }
+        return;
+    }
+    var scores: vec.Vec(i64) = vec.Vec(i64).filled(n, 0);
+    const m: fuzz.Matcher = fuzz.Matcher.new(fuzz.CaseMode.Insensitive);
+    var i: usize = 0;
+    while i < n {
+        const hit: Option(i64) = command_try_score(m, cmds, i as u64, query);
+        match hit {
+            Option.Some(value) => {
+                scores.set(i, value);
+                out.push(i as u64);
+            },
+            Option.None => {},
+        }
+        i = i + 1;
+    }
+    sort_matches(out, &scores);
+}
+
+// ---- small helpers ---------------------------------------------------------------------------
+
+/// Copies a `str` into an owned byte vector so the `pkg/fuzzy` matcher (which
+/// scores `[]u8`) can consume it. The port's `Matcher` carries no scratch buffer,
+/// so this mirrors the byte-vector pattern the `packages/fuzzy` tests use.
+fn bytes_of(s: str) -> vec.Vec(u8) {
+    var v: vec.Vec(u8) = vec.Vec(u8).new();
+    var i: usize = 0;
+    const n: usize = s.len();
+    while i < n {
+        v.push(s[i]);
+        i = i + 1;
+    }
+    return v;
+}

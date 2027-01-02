@@ -1,0 +1,387 @@
+// p12_scroll.craft — P12.2 demo: scrollback scroll detection + split scrollback.
+//
+// Drives the two P12.2 modules and asserts state against hand-computed
+// expectations:
+//   - scroll.craft (scroll detection for the diff encoder): a frame whose
+//     changed rows say a band moved is searched (row-hash shift naming, or
+//     the cell search when no hash names one), priced, and either written as
+//     an edge LF/RI scroll or a DECSTBM+SU/SD scroll with the front buffer
+//     shifted and the band marked damaged — or left alone when repainting is
+//     cheaper / the frame is too small / scrolling is off.
+//   - split.craft (split-footer scrollback state): publish/wrap/saturate
+//     arithmetic, viewport trims, render offsets for two views sharing one
+//     history, and the transition escapes.
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+//
+// Grid frames are built with the compat `Grid.set` facade (raw lanes), which
+// marks rows damaged; `Grid.commit` records the frame as `front` (with row
+// hashes) before the next frame is drawn, mirroring what a diff encoder does
+// between frames.
+
+use io = include(std/io.craft);
+use text = include(std/str.craft);
+use grid = include(../terminal/src/grid.craft);
+use cm = include(../terminal/src/cell.craft);
+use scroll = include(../terminal/src/scroll.craft);
+use split = include(../terminal/src/split.craft);
+
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn bytes_eq(a: ref text.String, b: ref text.String) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var i: usize = 0;
+    while i < a.len() {
+        if a.as_str()[i] != b.as_str()[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn fill_row(g: ^grid.Grid, row: u32, ch: u32) -> void {
+    var c: u32 = 0;
+    while c < g.w {
+        g.set(c, row, ch, 0, 0, 0);
+        c = c + 1;
+    }
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+
+    // ---- A1: whole-screen up-scroll -> edge LF path --------------------------
+    // 6x4 list scrolling up one row: whole-screen band -> LF on the last row.
+    var g: grid.Grid = grid.Grid.new(6, 4);
+    fill_row(^g, 0, 65); // 'A'
+    fill_row(^g, 1, 66); // 'B'
+    fill_row(^g, 2, 67); // 'C'
+    fill_row(^g, 3, 68); // 'D'
+    g.commit();
+    fill_row(^g, 0, 66); // 'B'
+    fill_row(^g, 1, 67); // 'C'
+    fill_row(^g, 2, 68); // 'D'
+    fill_row(^g, 3, 90); // 'Z' (new line in)
+    const b1a: u64 = g.front_cell(0, 1).a; // old row 1 = 'B'
+    const changed1: u64 = g.settle_damage();
+    fails = fails + check(changed1 == 4, "A1 settle counts 4 changed rows");
+    var e1: scroll.ScrollEncoder = scroll.ScrollEncoder.new();
+    var out1: text.String = text.String.new();
+    var s1: scroll.ScrollScratch = scroll.ts_scratch(4);
+    const ok1: bool = scroll.scroll_if_cheaper(^g, ^e1, ^out1, ^s1, changed1);
+    fails = fails + check(ok1, "A1 scroll detected");
+    var exp1: text.String = text.String.new();
+    exp1.push_byte(27);
+    exp1.push_str("[4H");
+    exp1.push_byte(10);
+    fails = fails + check(bytes_eq(&out1, &exp1), "A1 edge LF scroll bytes (CUP row 4 + LF)");
+    fails = fails + check(e1.stats.scrolls == 1, "A1 one scroll");
+    fails = fails + check(e1.stats.scroll_lines == 1, "A1 one line");
+    fails = fails + check(e1.stats.scroll_bytes == 1, "A1 one byte (LF)");
+    fails = fails + check(e1.stats.scroll_searches == 1, "A1 one search");
+    fails = fails + check(g.front_cell(0, 0).a == b1a, "A1 front row 0 <- old row 1");
+    fails = fails + check(g.front_cell(0, 3).a == 0xffff_ffff_ffff_ffff, "A1 front row 3 unknown");
+    fails = fails + check(g.is_row_damaged(0) && g.is_row_damaged(3), "A1 band marked damaged");
+
+    // ---- A2: partial band -> DECSTBM + SU -------------------------------------
+    var g2: grid.Grid = grid.Grid.new(6, 5);
+    fill_row(^g2, 0, 72); // 'H' header, stays put
+    fill_row(^g2, 1, 65); // 'A'
+    fill_row(^g2, 2, 66); // 'B'
+    fill_row(^g2, 3, 67); // 'C'
+    fill_row(^g2, 4, 68); // 'D'
+    g2.commit();
+    fill_row(^g2, 1, 66); // 'B'
+    fill_row(^g2, 2, 67); // 'C'
+    fill_row(^g2, 3, 68); // 'D'
+    fill_row(^g2, 4, 90); // 'Z' (new)
+    const b2a: u64 = g2.front_cell(0, 2).a; // old row 2 = 'B'
+    const changed2: u64 = g2.settle_damage();
+    fails = fails + check(changed2 == 4, "A2 settle counts 4 changed rows");
+    var e2: scroll.ScrollEncoder = scroll.ScrollEncoder.new();
+    var out2: text.String = text.String.new();
+    var s2: scroll.ScrollScratch = scroll.ts_scratch(5);
+    const ok2: bool = scroll.scroll_if_cheaper(^g2, ^e2, ^out2, ^s2, changed2);
+    fails = fails + check(ok2, "A2 searched and returned");
+    var exp2: text.String = text.String.new();
+    exp2.push_byte(27);
+    exp2.push_str("[2;5r");
+    exp2.push_byte(27);
+    exp2.push_str("[S");
+    exp2.push_byte(27);
+    exp2.push_str("[r");
+    fails = fails + check(bytes_eq(&out2, &exp2), "A2 DECSTBM+SU+margins reset");
+    fails = fails + check(e2.stats.scrolls == 1, "A2 one scroll");
+    fails = fails + check(e2.stats.scroll_lines == 1, "A2 one line");
+    fails = fails + check(e2.stats.scroll_bytes == 12, "A2 twelve bytes");
+    fails = fails + check(!e2.pos_known, "A2 margins home the cursor");
+    fails = fails + check(g2.front_cell(0, 1).a == b2a, "A2 front row 1 <- old row 2");
+    fails = fails + check(g2.front_cell(0, 4).a == 0xffff_ffff_ffff_ffff, "A2 front row 4 unknown");
+    fails = fails + check(!g2.is_row_damaged(0), "A2 header row untouched");
+    fails = fails + check(g2.is_row_damaged(1) && g2.is_row_damaged(4), "A2 band damaged");
+
+    // ---- A3: no hash names a shift -> cell search (ts_find_one) --------------
+    // Front rows P,Q,P,Q: every changed row's hash occurs twice (or zero)
+    // times, so no shift is named; the run of changed rows still pays by
+    // cells (rows shift up under a duplicated-hash history).
+    var g3: grid.Grid = grid.Grid.new(24, 4);
+    fill_row(^g3, 0, 80); // 'P'
+    fill_row(^g3, 1, 81); // 'Q'
+    fill_row(^g3, 2, 80); // 'P'
+    fill_row(^g3, 3, 81); // 'Q'
+    g3.commit();
+    fill_row(^g3, 0, 81); // 'Q'
+    fill_row(^g3, 1, 80); // 'P'
+    fill_row(^g3, 2, 81); // 'Q'
+    fill_row(^g3, 3, 78); // 'N' (new)
+    const q0: u64 = g3.front_cell(0, 1).a;
+    const q1: u64 = g3.front_cell(0, 2).a;
+    const q2: u64 = g3.front_cell(0, 3).a;
+    const changed3: u64 = g3.settle_damage();
+    fails = fails + check(changed3 == 4, "A3 settle counts 4 changed rows");
+    var e3: scroll.ScrollEncoder = scroll.ScrollEncoder.new();
+    var out3: text.String = text.String.new();
+    var s3: scroll.ScrollScratch = scroll.ts_scratch(4);
+    const ok3: bool = scroll.scroll_if_cheaper(^g3, ^e3, ^out3, ^s3, changed3);
+    fails = fails + check(ok3, "A3 searched and returned");
+    var exp3: text.String = text.String.new();
+    exp3.push_byte(27);
+    exp3.push_str("[4H");
+    exp3.push_byte(10);
+    fails = fails + check(bytes_eq(&out3, &exp3), "A3 edge LF scroll by cells");
+    fails = fails + check(e3.stats.scroll_searches == 1, "A3 one search");
+    fails = fails + check(e3.stats.scrolls == 1, "A3 one scroll");
+    fails = fails + check(e3.stats.scroll_bytes == 1, "A3 one byte");
+    fails = fails + check(g3.front_cell(0, 0).a == q0, "A3 front row 0 <- old row 1");
+    fails = fails + check(g3.front_cell(0, 1).a == q1, "A3 front row 1 <- old row 2");
+    fails = fails + check(g3.front_cell(0, 2).a == q2, "A3 front row 2 <- old row 3");
+    fails = fails + check(g3.front_cell(0, 3).a == 0xffff_ffff_ffff_ffff, "A3 front row 3 unknown");
+
+    // ---- A4: fewer than 3 changed rows -> no search ---------------------------
+    var g4: grid.Grid = grid.Grid.new(6, 4);
+    fill_row(^g4, 0, 65);
+    fill_row(^g4, 1, 66);
+    fill_row(^g4, 2, 67);
+    fill_row(^g4, 3, 68);
+    g4.commit();
+    fill_row(^g4, 0, 88); // 'X'
+    fill_row(^g4, 1, 89); // 'Y'
+    const changed4: u64 = g4.settle_damage();
+    fails = fails + check(changed4 == 2, "A4 settle counts 2 changed rows");
+    var e4: scroll.ScrollEncoder = scroll.ScrollEncoder.new();
+    var out4: text.String = text.String.new();
+    var s4: scroll.ScrollScratch = scroll.ts_scratch(4);
+    const ok4: bool = scroll.scroll_if_cheaper(^g4, ^e4, ^out4, ^s4, changed4);
+    fails = fails + check(!ok4, "A4 under 3 changed rows: false");
+    fails = fails + check(out4.len() == 0, "A4 nothing written");
+    fails = fails + check(e4.stats.scroll_searches == 0, "A4 no search");
+
+    // ---- A5: hard_scroll off -> no search -------------------------------------
+    var g5: grid.Grid = grid.Grid.new(6, 4);
+    fill_row(^g5, 0, 65);
+    fill_row(^g5, 1, 66);
+    fill_row(^g5, 2, 67);
+    fill_row(^g5, 3, 68);
+    g5.commit();
+    fill_row(^g5, 0, 66);
+    fill_row(^g5, 1, 67);
+    fill_row(^g5, 2, 68);
+    fill_row(^g5, 3, 90);
+    const changed5: u64 = g5.settle_damage();
+    var e5: scroll.ScrollEncoder = scroll.ScrollEncoder.new();
+    e5.hard_scroll = false;
+    var out5: text.String = text.String.new();
+    var s5: scroll.ScrollScratch = scroll.ts_scratch(4);
+    const ok5: bool = scroll.scroll_if_cheaper(^g5, ^e5, ^out5, ^s5, changed5);
+    fails = fails + check(!ok5, "A5 hard_scroll off: false");
+    fails = fails + check(out5.len() == 0, "A5 nothing written");
+
+    // ---- A6: dot picture — every row changes in place, nothing pays -----------
+    var g6: grid.Grid = grid.Grid.new(24, 4);
+    fill_row(^g6, 0, 65);
+    fill_row(^g6, 1, 66);
+    fill_row(^g6, 2, 67);
+    fill_row(^g6, 3, 68);
+    g6.commit();
+    fill_row(^g6, 0, 80); // 'P'
+    fill_row(^g6, 1, 81); // 'Q'
+    fill_row(^g6, 2, 82); // 'R'
+    fill_row(^g6, 3, 83); // 'S'
+    const changed6: u64 = g6.settle_damage();
+    fails = fails + check(changed6 == 4, "A6 settle counts 4 changed rows");
+    var e6: scroll.ScrollEncoder = scroll.ScrollEncoder.new();
+    var out6: text.String = text.String.new();
+    var s6: scroll.ScrollScratch = scroll.ts_scratch(4);
+    const ok6: bool = scroll.scroll_if_cheaper(^g6, ^e6, ^out6, ^s6, changed6);
+    fails = fails + check(ok6, "A6 searched frame returns true");
+    fails = fails + check(out6.len() == 0, "A6 nothing scrolls");
+    fails = fails + check(e6.stats.scroll_searches == 0, "A6 rough estimate refuses the search");
+    fails = fails + check(g6.front_cell(0, 0).a != g6.cell(0, 0).a, "A6 front untouched");
+
+    // ---- A7: down-scroll -> RI on the first row -------------------------------
+    var g7: grid.Grid = grid.Grid.new(6, 4);
+    fill_row(^g7, 0, 65); // 'A'
+    fill_row(^g7, 1, 66);
+    fill_row(^g7, 2, 67);
+    fill_row(^g7, 3, 68);
+    g7.commit();
+    fill_row(^g7, 0, 90); // 'Z' (new line in at the top)
+    fill_row(^g7, 1, 65); // 'A'
+    fill_row(^g7, 2, 66); // 'B'
+    fill_row(^g7, 3, 67); // 'C'
+    const a7a: u64 = g7.front_cell(0, 0).a; // old row 0 = 'A'
+    const changed7: u64 = g7.settle_damage();
+    var e7: scroll.ScrollEncoder = scroll.ScrollEncoder.new();
+    var out7: text.String = text.String.new();
+    var s7: scroll.ScrollScratch = scroll.ts_scratch(4);
+    const ok7: bool = scroll.scroll_if_cheaper(^g7, ^e7, ^out7, ^s7, changed7);
+    fails = fails + check(ok7, "A7 searched and returned");
+    var exp7: text.String = text.String.new();
+    exp7.push_byte(27);
+    exp7.push_str("[1H");
+    exp7.push_byte(27);
+    exp7.push_str("M");
+    fails = fails + check(bytes_eq(&out7, &exp7), "A7 edge RI scroll (CUP row 1 + ESC M)");
+    fails = fails + check(e7.stats.scroll_bytes == 2, "A7 two bytes (RI)");
+    fails = fails + check(e7.stats.scrolls == 1, "A7 one scroll");
+    fails = fails + check(g7.front_cell(0, 1).a == a7a, "A7 front row 1 <- old row 0");
+    fails = fails + check(g7.front_cell(0, 0).a == 0xffff_ffff_ffff_ffff, "A7 front row 0 unknown");
+
+    // ---- B: split-footer scrollback state ------------------------------------
+    var sb: split.SplitScrollback = split.SplitScrollback.new();
+    fails = fails + check(sb.published_rows == 0 && sb.tail_column == 0, "B1 new is empty");
+    sb.publish_columns(5, 10);
+    fails = fails + check(sb.published_rows == 1 && sb.tail_column == 5, "B2 publish 5 of 10");
+    sb.publish_columns(8, 10);
+    fails = fails + check(sb.published_rows == 2 && sb.tail_column == 3, "B3 wrap to row 2, tail 3");
+    sb.publish_columns(0, 10);
+    fails = fails + check(sb.published_rows == 2 && sb.tail_column == 3, "B4 zero columns no-op");
+    sb.note_newline();
+    fails = fails + check(sb.published_rows == 3 && sb.tail_column == 0, "B5 newline seeds + clears tail");
+    sb.note_viewport_scroll(2);
+    fails = fails + check(sb.published_rows == 1, "B6 viewport scroll trims 2");
+    sb.note_viewport_scroll(5);
+    fails = fails + check(sb.published_rows == 0 && sb.tail_column == 0, "B7 trim to empty clears tail");
+    sb.reset(5);
+    fails = fails + check(sb.published_rows == 5 && sb.tail_column == 0, "B8 reset seeds rows");
+
+    // render_offset clamps into the published history.
+    var s9: split.SplitScrollback = split.SplitScrollback.new();
+    s9.publish_columns(10, 4);
+    fails = fails + check(s9.published_rows == 3 && s9.tail_column == 2, "B9 10 cells over width 4 -> 3 rows");
+    fails = fails + check(s9.render_offset(32) == 3, "B10 offset clamps to published");
+    fails = fails + check(s9.render_offset(2) == 2, "B11 offset takes the lesser");
+    fails = fails + check(s9.render_offset(0) == 0, "B12 zero surface offset");
+    fails = fails + check(s9.render_offset_for_viewport(10, 3) == 3, "B13 viewport minus footer");
+    fails = fails + check(s9.render_offset_for_viewport(2, 5) == 0, "B14 footer overflows viewport");
+
+    // snapshot rows: first + middles + last, with and without a final newline.
+    var s10: split.SplitScrollback = split.SplitScrollback.new();
+    s10.publish_snapshot_rows(3, 6, 4, split.RowEnd.Newline);
+    fails = fails + check(s10.published_rows == 7 && s10.tail_column == 0, "B15 3 snapshot rows end on a newline");
+    var s11: split.SplitScrollback = split.SplitScrollback.new();
+    s11.publish_snapshot_rows(3, 6, 4, split.RowEnd.Continue);
+    fails = fails + check(s11.published_rows == 6 && s11.tail_column == 2, "B16 3 snapshot rows, tail kept");
+    var s12: split.SplitScrollback = split.SplitScrollback.new();
+    s12.publish_snapshot_rows(2, 6, 4, split.RowEnd.Newline);
+    fails = fails + check(s12.published_rows == 5 && s12.tail_column == 0, "B17 2 snapshot rows");
+    var s13: split.SplitScrollback = split.SplitScrollback.new();
+    s13.publish_snapshot_rows(1, 5, 10, split.RowEnd.Newline);
+    fails = fails + check(s13.published_rows == 2 && s13.tail_column == 0, "B18 single row + newline");
+    s13.publish_snapshot_rows(0, 5, 10, split.RowEnd.Newline);
+    fails = fails + check(s13.published_rows == 2, "B19 zero rows no-op");
+
+    // saturation at u32::MAX.
+    var s14: split.SplitScrollback = split.SplitScrollback.new();
+    s14.published_rows = 0xffff_ffff;
+    s14.publish_columns(4, 1);
+    fails = fails + check(s14.published_rows == 0xffff_ffff && s14.tail_column == 1, "B20 saturates at u32 max");
+    s14.note_newline();
+    fails = fails + check(s14.published_rows == 0xffff_ffff && s14.tail_column == 0, "B21 newline saturates");
+
+    // ---- B: transition escapes -------------------------------------------------
+    var ob: text.String = text.String.new();
+    split.write_split_scroll_down(^ob, 3);
+    var ebx: text.String = text.String.new();
+    ebx.push_byte(27);
+    ebx.push_str("[3T");
+    fails = fails + check(bytes_eq(&ob, &ebx), "B22 scroll down CSI 3 T");
+    ob.clear();
+    split.write_split_scroll_down(^ob, 0);
+    fails = fails + check(ob.len() == 0, "B23 zero lines writes nothing");
+    ob.clear();
+    split.write_split_scroll_down(^ob, 70000);
+    ebx.clear();
+    ebx.push_byte(27);
+    ebx.push_str("[65535T");
+    fails = fails + check(bytes_eq(&ob, &ebx), "B24 scroll down clamps to 65535");
+    ob.clear();
+    split.write_split_linefeeds_at_bottom(^ob, 2);
+    ebx.clear();
+    ebx.push_byte(27);
+    ebx.push_str("[65535H");
+    ebx.push_byte(10);
+    ebx.push_byte(10);
+    fails = fails + check(bytes_eq(&ob, &ebx), "B25 line feeds at bottom row");
+    ob.clear();
+    split.write_split_clear_line(^ob);
+    ebx.clear();
+    ebx.push_byte(27);
+    ebx.push_str("[2K");
+    fails = fails + check(bytes_eq(&ob, &ebx), "B26 clear line");
+    ob.clear();
+    split.write_split_clear_row(^ob, 5);
+    ebx.clear();
+    ebx.push_byte(27);
+    ebx.push_str("[5;1H");
+    ebx.push_byte(27);
+    ebx.push_str("[2K");
+    fails = fails + check(bytes_eq(&ob, &ebx), "B27 clear row 5");
+    ob.clear();
+    split.write_split_viewport_scroll(^ob, 3, 5, 2);
+    ebx.clear();
+    ebx.push_byte(27);
+    ebx.push_str("[2T");
+    fails = fails + check(bytes_eq(&ob, &ebx), "B28 footer down -> SD");
+    ob.clear();
+    split.write_split_viewport_scroll(^ob, 5, 3, 2);
+    ebx.clear();
+    ebx.push_byte(27);
+    ebx.push_str("[65535H");
+    ebx.push_byte(10);
+    ebx.push_byte(10);
+    fails = fails + check(bytes_eq(&ob, &ebx), "B29 footer up -> LF at bottom");
+    ob.clear();
+    split.write_split_viewport_scroll(^ob, 3, 3, 2);
+    fails = fails + check(ob.len() == 0, "B30 equal top lines -> nothing");
+    ob.clear();
+    split.write_split_viewport_scroll(^ob, 3, 5, 0);
+    fails = fails + check(ob.len() == 0, "B31 zero scroll lines -> nothing");
+
+    // two split views reading one shared history.
+    var hist: split.SplitScrollback = split.SplitScrollback.new();
+    hist.publish_snapshot_rows(10, 20, 8, split.RowEnd.Newline);
+    fails = fails + check(hist.published_rows == 31, "B32 shared history grows to 31 rows");
+    const off_a: u32 = hist.render_offset_for_viewport(24, 2);
+    const off_b: u32 = hist.render_offset_for_viewport(10, 2);
+    fails = fails + check(off_a == 22 && off_b == 8, "B33 views clamp into the shared history");
+    hist.note_viewport_scroll(25);
+    fails = fails + check(hist.published_rows == 6, "B34 history trimmed to 6");
+    fails = fails + check(hist.render_offset_for_viewport(24, 2) == 6, "B35 tall view sees the trim");
+    fails = fails + check(hist.render_offset_for_viewport(10, 2) == 6, "B36 short view sees the trim");
+
+    if fails != 0 {
+        io.println("FAILED:", fails as i64);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

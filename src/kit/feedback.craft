@@ -1,0 +1,146 @@
+// feedback.craft — Phase-11 kit feedback widgets (task P11.3).
+//
+// Port of the upstream tui/kit/feedback (47 lines): `ToastKind`,
+// `SpinnerStyle`, `spinner_glyph`, and the compact one-row `toast`
+// notification. These compose the P8 `View<Msg>` builder (src/view.craft) and
+// the leaf emitters (src/leaves.craft) into the feedback widgets Upstream ships in
+// `tui/kit/feedback` (upstream).
+//
+// Deviations from upstream (recorded in examples/tui/PORT-PLAN.md under P11.3):
+//   * Upstream's `@derive(std.Eq, std.Show, Copy)` on the two unit enums: value
+//     enums are already Copy in Craft and structural `Eq` is provided by the
+//     compiler for unit enums (deriving it is an E506 error), so nothing is
+//     derived here. `Show` is not derived either — nothing formats these two
+//     enums, and the demo prints their cases through local name helpers.
+//   * Upstream gives `spinner_glyph` a default argument
+//     (`style: SpinnerStyle = SpinnerStyle.Braille`); Craft has no default
+//     parameter values, so `spinner_glyph_braille(frame)` reproduces the
+//     default and `spinner_glyph(frame, style)` is the explicit form (the
+//     P11.2 `confirm_options()` precedent).
+//   * Upstream's `priv fn toast_pen` and the two `priv const` glyph tables cannot
+//     stay private: Craft has no package-private tier, and a unit-private
+//     helper reached from a generic function does not link (P3.4 precedent).
+//     All three are `pub` and stay internal to the tui package by convention
+//     (the P11.1/P11.2 precedent).
+//   * Upstream's `toast` opens a `row_keyed` block whose child is the block body;
+//     Craft has no trailing closures, so `toast` opens the keyed row, emits the
+//     same child inline, and closes it — returning the close's `ViewErr` (the
+//     P11.1 `status_bar` / `key_hints` / `tabs` shape). Upstream returns nothing;
+//     the returned `ViewErr` is the builder's close status, which callers that
+//     do not care about discard.
+//
+// The public API mirrors Upstream's names and semantics; see PORT-PLAN.md P11.3.
+
+use sty = include(../style.craft);
+use theme = include(../theme.craft);
+use view = include(../view.craft);
+use leaves = include(../leaves.craft);
+
+// ---- data ---------------------------------------------------------------------------
+
+/// Semantic severity for compact inline `toast` notifications.
+pub enum ToastKind {
+    Info,
+    Ok,
+    Warn,
+    Danger,
+}
+
+/// Glyph set for `spinner_glyph`.
+pub enum SpinnerStyle {
+    Braille,
+    Ascii,
+}
+
+// ---- glyph tables ----------------------------------------------------------------------------
+
+/// Upstream's `priv const ASCII_SPINNER`: 4 frames.
+pub const ASCII_SPINNER: [4]str = [ "|", "/", "-", "\\" ];
+
+/// Upstream's `priv const BRAILLE_SPINNER`: 10 Braille frames.
+pub const BRAILLE_SPINNER: [10]str = [
+    "⠋",
+    "⠙",
+    "⠹",
+    "⠸",
+    "⠼",
+    "⠴",
+    "⠦",
+    "⠧",
+    "⠇",
+    "⠏",
+];
+
+// ---- shared helpers -------------------------------------------------------------------------
+
+/// The semantic ink a toast severity paints with: `Info` -> `link`, `Ok` ->
+/// `ok`, `Warn` -> `warn`, `Danger` -> `danger`. `pub` because Craft has no
+/// package-private tier and the generic `toast` must reach it (P3.4
+/// precedent); internal to the tui package by convention.
+pub fn toast_pen(kind: ToastKind, th: theme.Theme) -> sty.InkPen {
+    match kind {
+        ToastKind.Info => {
+            return th.link;
+        },
+        ToastKind.Ok => {
+            return th.ok;
+        },
+        ToastKind.Warn => {
+            return th.warn;
+        },
+        ToastKind.Danger => {
+            return th.danger;
+        },
+    }
+}
+
+// ---- widgets --------------------------------------------------------------------------------
+
+/// Returns the spinner frame glyph for `frame`: 10 Braille or 4 ASCII frames.
+pub fn spinner_glyph(frame: u64, style: SpinnerStyle) -> str(static) {
+    match style {
+        SpinnerStyle.Ascii => {
+            return ASCII_SPINNER[(frame % 4) as usize];
+        },
+        SpinnerStyle.Braille => {
+            return BRAILLE_SPINNER[(frame % 10) as usize];
+        },
+    }
+}
+
+/// `spinner_glyph` at Upstream's default style (Braille), for Craft's missing
+/// default parameter values.
+pub fn spinner_glyph_braille(frame: u64) -> str(static) {
+    return spinner_glyph(frame, SpinnerStyle.Braille);
+}
+
+/// Compact one-row toast notification colored by `ToastKind` on the raised
+/// surface.
+///
+/// Opens a keyed row (`width: Fill`, `height: Fixed(1)`, raised background,
+/// horizontal padding 1) and emits one hazard-stripped text leaf in the
+/// severity's ink, bold, on the raised surface. Returns the close's
+/// `ViewErr`.
+pub fn toast(
+    M: type,
+    v: ^view.View(M),
+    key: str,
+    kind: ToastKind,
+    msg: str,
+) -> view.ViewErr {
+    const th: theme.Theme = v.theme;
+    const pen: sty.InkPen = toast_pen(kind, th);
+    var b: sty.Box = sty.Box.hug();
+    b.width = sty.Sizing.Fill;
+    b.height = sty.Sizing.Fixed(1);
+    b.background = th.raised;
+    b.padding = sty.Insets.x(1);
+    const row: view.Group = v.open_row_keyed(key, b);
+    var to: sty.TextOptions = leaves.text_options();
+    to.foreground = pen.foreground;
+    to.background = th.raised;
+    to.attributes = pen.attributes;
+    to.bold = true;
+    leaves.text_untrusted(M, v, msg, to);
+    return v.end(row);
+}

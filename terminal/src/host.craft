@@ -1,0 +1,783 @@
+// host.craft — POSIX terminal host: raw mode, size, key read, output.
+//
+// Thin wrapper over the Craft runtime's `sc_term_*` C functions (in
+// libsc_os_posix.a). Importing std/poll pulls a `sc_poll_*` symbol into the
+// compilation unit so the capability linker includes the OS archive that
+// defines `sc_term_*` (see examples/tui/CONVENTIONS.md).
+
+use poll = include(std/poll.craft);
+use vec = include(std/vec.craft);
+use text = include(std/str.craft);
+use tm = include(std/time.craft);
+use wk = include(./wake.craft);
+use cc = include(./color_caps.craft);
+use cr = include(./caps_replies.craft);
+use esc = include(./escape.craft);
+use stream = include(./stream.craft);
+
+extern "C" {
+    fn sc_term_isatty(fd: c_int, out: ptr c_int) -> c_int;
+    fn sc_term_enter_raw(fd: c_int, saved: ptr void, saved_len: ptr usize) -> c_int;
+    fn sc_term_leave_raw(fd: c_int, saved: ptr const void, saved_len: usize) -> c_int;
+    fn sc_term_size(fd: c_int, cols: ptr u32, rows: ptr u32) -> c_int;
+    fn sc_term_read(fd: c_int, buf: ptr u8, cap: usize, timeout_ms: u64, got: ptr usize) -> c_int;
+    fn sc_term_write(fd: c_int, buf: ptr const u8, len: usize, wrote: ptr usize) -> c_int;
+    fn sc_term_clear(fd: c_int) -> c_int;
+}
+
+pub const FD_IN: c_int = 0;
+pub const FD_OUT: c_int = 1;
+pub const FD_ERR: c_int = 2;
+
+// Whether `fd` refers to a terminal.
+pub fn is_tty(fd: c_int) -> bool {
+    var out: c_int = 0;
+    var rc: c_int = 0;
+    unsafe { rc = sc_term_isatty(fd, ^out as ptr c_int); }
+    return rc == 0 && out != 0;
+}
+
+// Write all of `s` to `fd`. Returns false on error or a short write.
+pub fn write_str(fd: c_int, s: str) -> bool {
+    var off: usize = 0;
+    while off < s.len {
+        const rem: str = s[off..s.len];
+        var wrote: usize = 0;
+        var rc: c_int = 0;
+        unsafe { rc = sc_term_write(fd, raw_ptr(rem), rem.len, ^wrote as ptr usize); }
+        if rc != 0 { return false; }
+        if wrote == 0 { return false; }
+        off = off + wrote;
+    }
+    return true;
+}
+
+// Clear the screen (ESC[2J ESC[H).
+pub fn clear(fd: c_int) -> bool {
+    var rc: c_int = 0;
+    unsafe { rc = sc_term_clear(fd); }
+    return rc == 0;
+}
+
+// A terminal session: cached size plus raw-mode state.
+pub struct Term {
+    pub cols: u32,
+    pub rows: u32,
+    saved: vec.Vec(u8),
+    saved_len: usize,
+    pub raw: bool,
+}
+
+pub fn Term.new() -> Term {
+    var saved: vec.Vec(u8) = vec.Vec.with_capacity(256);
+    saved.resize(256, 0);
+    var t: Term = Term { cols: 80, rows: 24, saved: saved, saved_len: 256, raw: false };
+    t.refresh_size();
+    return t;
+}
+
+// Query the terminal size (falls back to the cached values on error).
+pub fn Term.refresh_size(self: ^Term) -> void {
+    var cols: u32 = 0;
+    var rows: u32 = 0;
+    var rc: c_int = 0;
+    unsafe { rc = sc_term_size(FD_OUT, ^cols as ptr u32, ^rows as ptr u32); }
+    if rc == 0 && cols > 0 && rows > 0 {
+        self.cols = cols;
+        self.rows = rows;
+    }
+}
+
+// Enter raw mode (no echo, no line buffering, no signals). Idempotent.
+pub fn Term.enter_raw(self: ^Term) -> bool {
+    if self.raw { return true; }
+    self.saved_len = self.saved.len();
+    const sv: ^[]u8 = self.saved.as_slice_mut();
+    var rc: c_int = 0;
+    unsafe { rc = sc_term_enter_raw(FD_IN, raw_ptr(sv) as ptr void, ^self.saved_len as ptr usize); }
+    if rc != 0 { return false; }
+    self.raw = true;
+    return true;
+}
+
+// Leave raw mode, restoring the saved termios. Idempotent.
+pub fn Term.leave_raw(self: ^Term) -> void {
+    if !self.raw { return; }
+    const sv: ^[]u8 = self.saved.as_slice_mut();
+    unsafe { const _ = sc_term_leave_raw(FD_IN, raw_ptr(sv) as ptr const void, self.saved_len); }
+    self.raw = false;
+}
+
+// Read up to `buf.len` bytes from `fd`, waiting at most `timeout_ms`.
+// Returns bytes read (>=0), -1 on EOF/pipe-closed, -2 on other error.
+pub fn read(fd: c_int, buf: []u8, timeout_ms: u64) -> isize {
+    var got: usize = 0;
+    var rc: c_int = 0;
+    unsafe { rc = sc_term_read(fd, raw_ptr(buf), buf.len, timeout_ms, ^got as ptr usize); }
+    if rc == 0 { return got as isize; }
+    if rc == -11 { return -1; }
+    return -2;
+}
+
+// ===========================================================================
+// P12.6: the full terminal host — port of the upstream terminal/host.
+//
+// Startup probes, alt-screen enter/leave, ground + capability sync, resize
+// handling and wake integration on top of the raw-mode/tty surface above
+// (which is unchanged, so existing consumers keep working).
+//
+// Deviations from upstream (the upstream terminal/host):
+//   * No Windows console path and no `std.os.term_exit` crash-snapshot
+//     registry: mode entry writes the forward sequence and `Host.close`
+//     writes the inverse (the same wire bytes as Upstream's on/off pairs).
+//   * Resize detection polls TIOCGWINSZ on each wait slice instead of
+//     Upstream's SIGWINCH handler + DEC mode 2048 in-band reports; 2048 is
+//     therefore never requested. The synthetic report keeps Upstream's
+//     `CSI = 48 ; rows ; cols ; height ; width t` format (pixels zero) and
+//     `Host.read` returns it like Upstream, with `HOST_READ_SHORT_BUF` (-2)
+//     when the caller buffer is smaller than `HOST_MIN_READ_BUF`.
+//   * `Host.read` takes a relative timeout in milliseconds (`HOST_READ_FOREVER`
+//     blocks) instead of Upstream's absolute monotonic-ns deadline; each wait is
+//     capped at `HOST_POLL_SLICE_MS` so a blocked read still notices window
+//     changes.
+//   * Wake integration: the host owns a `wake.WakeChannel` (Upstream's
+//     `WakeChannel.wait_host` deferral); `Host.waker` hands producers a handle
+//     that interrupts `Host.read`. If the channel cannot be opened (one wake
+//     channel per process), reads fall back to blocking `sc_term_read` slices
+//     without wake support.
+//   * Capability sync: `Host.read` feeds every byte it reads through an
+//     internal `stream.Stream`, applying reply events (`caps_replies
+//     .apply_event`) to `Host.caps` and OSC 11 backgrounds to `Host.ground`.
+//     Upstream leaves reply application to the app's decoder; here it is
+//     automatic, and the app still decodes the returned bytes for keys.
+//   * Kitty-keyboard / pixel-mouse / theme negotiation (`Modes`, `Host.apply`)
+//     is not ported: probe replies are recorded in `Host.caps`
+//     (`kitty_keyboard_queried`, `sgr_pixels`, `color_scheme_updates`, ...)
+//     but the host never pushes `CSI > flags u` or DEC 1016/2031 itself.
+//   * Cursor shape / cursor colour / progress OSC setters, `set_in_paste`,
+//     `sync_input_deadline`, the clipboard (OSC 52), `set_inline_rows` and the
+//     step clock (`StepClock`, `RunOptions`) are not ported (no cleanup-slot
+//     registry to hang their inverses on).
+//   * Inline mode reserves rows with Upstream's on/off sequences but has no
+//     SIGCONT replay slot.
+//   * A failed entry probe write does not abort the host (Upstream aborts); the
+//     host stays active best-effort.
+// ===========================================================================
+
+/// Terminal dimensions in cells and pixels (zero where unknown).
+pub struct Winsize {
+    pub cols: u16,
+    pub rows: u16,
+    pub xpixel: u16,
+    pub ypixel: u16,
+}
+
+pub fn winsize_cells(cols: u16, rows: u16) -> Winsize {
+    return Winsize { cols: cols, rows: rows, xpixel: 0, ypixel: 0 };
+}
+
+/// What the host asks the terminal for at entry (Upstream `HostOptions`).
+pub struct HostOptions {
+    pub mouse: bool,
+    pub kitty: bool,
+    pub probes: bool,
+    /// Inline rows drawn under the prompt instead of the alternate screen.
+    pub inline: u16,
+}
+
+/// Upstream `HostOptions {}` defaults.
+pub fn host_options_base() -> HostOptions {
+    return HostOptions { mouse: true, kitty: true, probes: true, inline: 0 };
+}
+
+/// Minimum destination length guaranteed to hold a synthetic host resize report.
+pub const HOST_MIN_READ_BUF: u64 = 32;
+/// Returned by `Host.read` when a resize is pending but `dest` is smaller than
+/// `HOST_MIN_READ_BUF`; the host stays active and keeps the report pending.
+pub const HOST_READ_SHORT_BUF: isize = -2;
+/// `Host.read` timeout meaning "wait forever".
+pub const HOST_READ_FOREVER: u64 = 0xffff_ffff_ffff_ffff;
+
+/// Resize-poll granularity: waits are capped at this many milliseconds so a
+/// blocked read still notices window changes (Upstream uses SIGWINCH here).
+const HOST_POLL_SLICE_MS: u64 = 25;
+
+/// One TIOCGWINSZ probe result.
+struct SizeProbe {
+    ok: bool,
+    cols: u32,
+    rows: u32,
+}
+
+fn host_probe_size(fd: c_int) -> SizeProbe {
+    var cols: u32 = 0;
+    var rows: u32 = 0;
+    var rc: c_int = 0;
+    unsafe { rc = sc_term_size(fd, ^cols as ptr u32, ^rows as ptr u32); }
+    if rc != 0 {
+        return SizeProbe { ok: false, cols: 0, rows: 0 };
+    }
+    return SizeProbe { ok: true, cols: cols, rows: rows };
+}
+
+fn host_clamp_dim(v: u32) -> u16 {
+    if v > 65535 {
+        return 65535 as u16;
+    }
+    return v as u16;
+}
+
+fn host_saved_vec() -> vec.Vec(u8) {
+    var sv: vec.Vec(u8) = vec.Vec.with_capacity(256);
+    sv.resize(256, 0);
+    return sv;
+}
+
+/// A live terminal host: raw mode, entry modes, capability sync, resize
+/// reports and wake integration. Consume with `Host.close`.
+pub struct Host {
+    pub in_fd: c_int,
+    pub out_fd: c_int,
+    /// True while the host owns a live terminal session.
+    pub active: bool,
+    /// 0 when ok, else a positive failure code.
+    pub status: i32,
+    pub opts: HostOptions,
+    /// Capability snapshot, updated by reply events seen on input.
+    pub caps: cc.Caps,
+    /// The terminal's ground (background), once it has said.
+    pub ground: cc.Ground,
+    /// Last known size; refreshed at open, on resize, by `Host.size`.
+    pub last_size: Winsize,
+    /// Active inline region height (rows); 0 for alternate-screen hosts.
+    pub inline_rows: u16,
+    entered_raw: bool,
+    alt_on: bool,
+    cursor_hidden: bool,
+    focus_on: bool,
+    paste_on: bool,
+    mouse_on: bool,
+    saved: vec.Vec(u8),
+    saved_len: usize,
+    size_probed: bool,
+    resized: bool,
+    last_read_synthetic: bool,
+    reply_stream: stream.Stream,
+    wake: wk.WakeChannel,
+    wake_ok: bool,
+}
+
+pub fn Host.open() -> Host {
+    return Host.open_fds(FD_IN, FD_OUT, host_options_base());
+}
+
+pub fn Host.open_options(opts: HostOptions) -> Host {
+    return Host.open_fds(FD_IN, FD_OUT, opts);
+}
+
+/// Opens a host borrowing `input`/`output`: raw mode, entry modes, capability
+/// probes, size probe, wake channel. On failure the host comes back inactive
+/// with `status` set and nothing left on the terminal.
+pub fn Host.open_fds(input: c_int, output: c_int, opts: HostOptions) -> Host {
+    var h: Host = Host {
+        in_fd: input,
+        out_fd: output,
+        active: false,
+        status: 0,
+        opts: opts,
+        caps: cc.caps_from_env(),
+        ground: cc.ground_base(),
+        last_size: winsize_cells(80, 24),
+        inline_rows: 0,
+        entered_raw: false,
+        alt_on: false,
+        cursor_hidden: false,
+        focus_on: false,
+        paste_on: false,
+        mouse_on: false,
+        saved: host_saved_vec(),
+        saved_len: 256,
+        size_probed: false,
+        resized: false,
+        last_read_synthetic: false,
+        reply_stream: stream.Stream.new(),
+        wake: wk.WakeChannel { rd: -1, wr: -1, gen: 0, status: -1 },
+        wake_ok: false,
+    };
+    if !host_enter_raw(^h) {
+        h.status = 1;
+        return h;
+    }
+    if !host_enter_modes(^h) {
+        host_leave_modes(^h);
+        host_leave_raw(^h);
+        h.status = 2;
+        return h;
+    }
+    if h.opts.probes {
+        host_ask(^h);
+    }
+    host_refresh_size(^h);
+    h.wake = wk.WakeChannel.open();
+    h.wake_ok = wk.WakeChannel.is_open(h.wake);
+    h.active = true;
+    return h;
+}
+
+/// Leaves every mode this host wrote, restores termios and retires the wake
+/// channel. Idempotent; returns the host status (0 when ok).
+pub fn Host.close(self: ^Host) -> i32 {
+    if !self.active {
+        return self.status;
+    }
+    host_leave_modes(self);
+    host_leave_raw(self);
+    if self.wake_ok {
+        wk.WakeChannel.close(self.wake);
+        self.wake_ok = false;
+    }
+    return self.status;
+}
+
+/// Whether this host holds a live terminal session (Upstream `Host.is_tty`).
+pub fn Host.is_tty(self: ref Host) -> bool {
+    return self.active;
+}
+
+/// Writes all of `s` to the host's output. False when inactive or the write
+/// failed / came up short.
+pub fn Host.write(self: ^Host, s: str) -> bool {
+    if !self.active {
+        return false;
+    }
+    return write_str(self.out_fd, s);
+}
+
+/// Current terminal size in cells (zero axes fall back to the in fd, then the
+/// cached size) and pixels (zero where unknown).
+pub fn Host.size(self: ref Host) -> Winsize {
+    var cols: u32 = 0;
+    var rows: u32 = 0;
+    const out_ws: SizeProbe = host_probe_size(self.out_fd);
+    if out_ws.ok {
+        cols = out_ws.cols;
+        rows = out_ws.rows;
+    }
+    if cols == 0 || rows == 0 {
+        if self.in_fd != self.out_fd {
+            const in_ws: SizeProbe = host_probe_size(self.in_fd);
+            if in_ws.ok {
+                if cols == 0 {
+                    cols = in_ws.cols;
+                }
+                if rows == 0 {
+                    rows = in_ws.rows;
+                }
+            }
+        }
+    }
+    if cols == 0 {
+        cols = self.last_size.cols as u32;
+    }
+    if rows == 0 {
+        rows = self.last_size.rows as u32;
+    }
+    return winsize_cells(host_clamp_dim(cols), host_clamp_dim(rows));
+}
+
+/// Whether the most recent `Host.read` returned a host-synthesized resize
+/// report rather than raw terminal bytes.
+pub fn Host.last_read_was_report(self: ref Host) -> bool {
+    return self.last_read_synthetic;
+}
+
+/// A copyable producer handle that interrupts `Host.read` (inert when the
+/// wake channel is unavailable).
+pub fn Host.waker(self: ref Host) -> wk.Waker {
+    return wk.WakeChannel.waker(self.wake);
+}
+
+/// Applies one complete, decoder-delimited terminal reply frame (XTVERSION,
+/// DA1, XTGETTCAP, DECRPM, Kitty APC, OSC ...) to `Host.caps`; true when a
+/// field changed. Thin wrapper over `caps_replies.apply_reply_raw`.
+pub fn Host.apply_reply(self: ^Host, frame: str) -> bool {
+    return cr.apply_reply_raw(^self.caps, frame);
+}
+
+/// Waits for input, a window resize or the deadline, in that order of
+/// priority. Positive return: bytes read (flagged by `last_read_was_report`
+/// when they are a synthetic resize report). `0`: the timeout elapsed with no
+/// input. `-1`: end of input or error (the host is torn down). `-2`
+/// (`HOST_READ_SHORT_BUF`): a resize is pending but `dest` is too small; the
+/// host stays active and keeps the pending report for the next call.
+///
+/// Every byte read is also fed through the host's internal reply stream, so
+/// capability replies update `Host.caps` / `Host.ground` automatically; the
+/// caller still decodes the returned bytes for keys.
+pub fn Host.read(self: ^Host, dest: ^[]u8, timeout_ms: u64) -> isize {
+    if !self.active {
+        return -1;
+    }
+    if dest.len == 0 {
+        return -1;
+    }
+    self.last_read_synthetic = false;
+    const start: tm.Instant = tm.Instant.now();
+    const forever: bool = timeout_ms == HOST_READ_FOREVER;
+    while true {
+        // Resize poll: has TIOCGWINSZ changed since the last cycle?
+        host_check_resize(self);
+        if self.resized {
+            if dest.len as u64 >= HOST_MIN_READ_BUF {
+                const n: isize = host_emit_resize(self, dest);
+                if n > 0 {
+                    self.last_read_synthetic = true;
+                    return n;
+                }
+            } else {
+                return HOST_READ_SHORT_BUF;
+            }
+        }
+        // Deadline?
+        var slice_ms: u64 = HOST_POLL_SLICE_MS;
+        if !forever {
+            const elapsed_ms: u64 = start.elapsed().as_nanos() / 1000000;
+            if elapsed_ms >= timeout_ms {
+                return 0;
+            }
+            const rem_ms: u64 = timeout_ms - elapsed_ms;
+            if rem_ms < slice_ms {
+                slice_ms = rem_ms;
+            }
+        }
+        const view: []u8 = dest[0..dest.len];
+        if self.wake_ok {
+            // Wait one slice on the wake channel + input fd.
+            const mask: i32 = wk.WakeChannel.wait(self.wake, self.in_fd, -1, (slice_ms as i64) * 1000000);
+            if mask < 0 {
+                if mask == -9 {
+                    // Channel gone (closed elsewhere): fall back to blocking reads.
+                    self.wake_ok = false;
+                }
+                // Channel busy or transient error: re-poll (deadline still applies).
+                continue;
+            }
+            if (mask & wk.WAIT_INPUT) != 0 {
+                const n: isize = read(self.in_fd, view, 0);
+                if n > 0 {
+                    host_sync_replies(self, view, n as usize);
+                    return n;
+                }
+                if n < 0 {
+                    const _s: i32 = self.close();
+                    return -1;
+                }
+                // Spurious readiness: loop.
+            }
+            // Slice elapsed or only a wake byte: loop (deadline checked above).
+        } else {
+            // No wake channel: the blocking read IS the wait.
+            const n: isize = read(self.in_fd, view, slice_ms);
+            if n > 0 {
+                host_sync_replies(self, view, n as usize);
+                return n;
+            }
+            if n < 0 {
+                const _s: i32 = self.close();
+                return -1;
+            }
+        }
+    }
+}
+
+// ---- private machinery ------------------------------------------------------
+
+fn host_enter_raw(h: ^Host) -> bool {
+    h.saved_len = h.saved.len();
+    const sv: ^[]u8 = h.saved.as_slice_mut();
+    var rc: c_int = 0;
+    unsafe { rc = sc_term_enter_raw(h.in_fd, raw_ptr(sv) as ptr void, ^h.saved_len as ptr usize); }
+    if rc != 0 {
+        return false;
+    }
+    h.entered_raw = true;
+    return true;
+}
+
+fn host_leave_raw(h: ^Host) -> void {
+    if !h.entered_raw {
+        return;
+    }
+    const sv: ^[]u8 = h.saved.as_slice_mut();
+    unsafe { const _ = sc_term_leave_raw(h.in_fd, raw_ptr(sv) as ptr const void, h.saved_len); }
+    h.entered_raw = false;
+}
+
+fn host_write(h: ^Host, s: str) -> bool {
+    return write_str(h.out_fd, s);
+}
+
+/// Wire order as Upstream's `host_enter_modes` (minus DEC 2048, which this port
+/// replaces with TIOCGWINSZ polling): alt screen (or inline reservation),
+/// hide cursor, focus reporting, bracketed paste, mouse.
+fn host_enter_modes(h: ^Host) -> bool {
+    if h.opts.inline == 0 {
+        if !host_write(h, "\x1b[?1049h") {
+            return false;
+        }
+        h.alt_on = true;
+    } else {
+        const ws: Winsize = host_query_size(h.in_fd, h.out_fd, h.last_size);
+        var n: u16 = h.opts.inline;
+        if ws.rows < n {
+            n = ws.rows;
+        }
+        if n < 1 {
+            n = 1;
+        }
+        var on: text.String = text.String.with_capacity(64);
+        host_inline_on_seq(n, ^on);
+        if !host_write(h, on.as_str()) {
+            return false;
+        }
+        h.inline_rows = n;
+    }
+    if !host_write(h, "\x1b[?25l") {
+        return false;
+    }
+    h.cursor_hidden = true;
+    if !host_write(h, "\x1b[?1004h") {
+        return false;
+    }
+    h.focus_on = true;
+    if !host_write(h, "\x1b[?2004h") {
+        return false;
+    }
+    h.paste_on = true;
+    if h.opts.inline == 0 && h.opts.mouse {
+        if !host_write(h, "\x1b[?1003h\x1b[?1006h") {
+            return false;
+        }
+        h.mouse_on = true;
+    }
+    return true;
+}
+
+/// Inverse of `host_enter_modes`, in reverse order, with Upstream's exact
+/// inverse bytes (the cursor-hide step also ends sync output, closes any link
+/// and resets SGR before showing the cursor).
+fn host_leave_modes(h: ^Host) -> void {
+    if h.mouse_on {
+        const _ = host_write(h, "\x1b[?1006l\x1b[?1003l");
+        h.mouse_on = false;
+    }
+    if h.paste_on {
+        const _ = host_write(h, "\x1b[?2004l");
+        h.paste_on = false;
+    }
+    if h.focus_on {
+        const _ = host_write(h, "\x1b[?1004l");
+        h.focus_on = false;
+    }
+    if h.cursor_hidden {
+        const _ = host_write(h, "\x1b[?2026l\x1b]8;;\x1b\\\x1b[0m\x1b[?25h");
+        h.cursor_hidden = false;
+    }
+    if h.alt_on {
+        const _ = host_write(h, "\x1b[r\x1b[?1049l");
+        h.alt_on = false;
+    }
+    if h.inline_rows > 0 {
+        var off: text.String = text.String.with_capacity(32);
+        host_inline_off_seq(h.inline_rows, ^off);
+        const _ = host_write(h, off.as_str());
+        h.inline_rows = 0;
+    }
+}
+
+/// Upstream `host_inline_seqs` on-sequence: CR, erase below, move down n-1 rows,
+/// save the cursor at the top-left (DECSC) so every exit can return (DECRC).
+fn host_inline_on_seq(n: u16, out: ^text.String) -> void {
+    out.push_str("\r\x1b[J");
+    var k: u16 = 1;
+    while k < n {
+        out.push_byte(10);
+        k = k + 1;
+    }
+    if n > 1 {
+        out.push_str("\x1b[");
+        host_push_u16(out, n - 1);
+        out.push_str("A");
+    }
+    out.push_str("\x1b7");
+}
+
+/// Upstream `host_inline_off`: DECRC, SGR reset, CR, move down n-1 rows, LF so
+/// the prompt lands below the reserved region.
+fn host_inline_off_seq(n: u16, out: ^text.String) -> void {
+    out.push_str("\x1b8\x1b[0m\r");
+    if n > 1 {
+        out.push_str("\x1b[");
+        host_push_u16(out, n - 1);
+        out.push_str("B");
+    }
+    out.push_byte(10);
+}
+
+fn host_push_u16(out: ^text.String, v: u16) -> void {
+    if v == 0 {
+        out.push_byte(48);
+        return;
+    }
+    var tmp: [8]u8;
+    var n: usize = 0;
+    var x: u16 = v;
+    while x > 0 {
+        tmp[n] = (((x % 10) + 48) as u8);
+        n = n + 1;
+        x = x / 10;
+    }
+    var i: usize = n;
+    while i > 0 {
+        i = i - 1;
+        out.push_byte(tmp[i]);
+    }
+}
+
+/// Asks the entered terminal what it can do (the P12.4 probe batch, DA1
+/// last); the replies arrive as input and are applied by `host_sync_replies`.
+fn host_ask(h: ^Host) -> void {
+    var probe: text.String = text.String.with_capacity(256);
+    var po: cc.CapsProbeOptions = cc.caps_probe_options_base();
+    po.mouse = h.opts.mouse;
+    po.kitty = h.opts.kitty;
+    cc.write_caps_probe_options(^probe, po);
+    const _ok: bool = host_write(h, probe.as_str());
+}
+
+fn host_refresh_size(h: ^Host) -> void {
+    h.size_probed = true;
+    h.last_size = host_query_size(h.in_fd, h.out_fd, h.last_size);
+}
+
+/// Resolves a live size from `out_fd` then `in_fd`, filling zero cell axes
+/// from `cached` (Upstream `resolve_winsize`).
+fn host_query_size(in_fd: c_int, out_fd: c_int, cached: Winsize) -> Winsize {
+    var cols: u32 = 0;
+    var rows: u32 = 0;
+    const out_ws: SizeProbe = host_probe_size(out_fd);
+    if out_ws.ok && (out_ws.cols > 0 || out_ws.rows > 0) {
+        if out_ws.cols > 0 {
+            cols = out_ws.cols;
+        }
+        if out_ws.rows > 0 {
+            rows = out_ws.rows;
+        }
+    } else if in_fd != out_fd {
+        const in_ws: SizeProbe = host_probe_size(in_fd);
+        if in_ws.ok {
+            if in_ws.cols > 0 {
+                cols = in_ws.cols;
+            }
+            if in_ws.rows > 0 {
+                rows = in_ws.rows;
+            }
+        }
+    }
+    if cols == 0 {
+        cols = cached.cols as u32;
+    }
+    if rows == 0 {
+        rows = cached.rows as u32;
+    }
+    return winsize_cells(host_clamp_dim(cols), host_clamp_dim(rows));
+}
+
+/// Marks a resize pending when TIOCGWINSZ disagrees with the cached size.
+fn host_check_resize(h: ^Host) -> void {
+    const ws: Winsize = h.size();
+    if ws.cols != h.last_size.cols || ws.rows != h.last_size.rows {
+        h.last_size = ws;
+        h.resized = true;
+    }
+}
+
+/// Writes one `;`-separated decimal field of the size report into `dest` at
+/// `at`; returns the index after the field.
+fn host_put_num(dest: ^[]u8, at: usize, v: u32) -> usize {
+    dest[at] = 59;
+    var at2: usize = at + 1;
+    var tmp: [12]u8;
+    var n: usize = 0;
+    var x: u32 = v;
+    if x == 0 {
+        dest[at2] = 48;
+        return at2 + 1;
+    }
+    while x > 0 {
+        tmp[n] = (((x % 10) + 48) as u8);
+        n = n + 1;
+        x = x / 10;
+    }
+    var i: usize = n;
+    while i > 0 {
+        i = i - 1;
+        dest[at2] = tmp[i];
+        at2 = at2 + 1;
+    }
+    return at2;
+}
+
+/// Upstream's synthetic resize report `CSI = 48 ; rows ; cols ; height ; width t`
+/// (pixels zero); returns its length in bytes.
+fn host_emit_resize(h: ^Host, dest: ^[]u8) -> isize {
+    dest[0] = 27;
+    dest[1] = 91;
+    dest[2] = 61;
+    dest[3] = 52;
+    dest[4] = 56;
+    var at: usize = 5;
+    at = host_put_num(dest, at, h.last_size.rows as u32);
+    at = host_put_num(dest, at, h.last_size.cols as u32);
+    at = host_put_num(dest, at, 0);
+    at = host_put_num(dest, at, 0);
+    dest[at] = 116;
+    h.resized = false;
+    return (at + 1) as isize;
+}
+
+/// Feeds read bytes through the host's reply stream: complete capability
+/// replies update `Host.caps` / `Host.ground` (Upstream leaves this to the app's
+/// decoder; here it is automatic).
+fn host_sync_replies(h: ^Host, data: []u8, n: usize) -> void {
+    const part: []u8 = data[0..n];
+    const s: str = str.from_bytes(part);
+    h.reply_stream.feed(s);
+    while true {
+        match h.reply_stream.next(false) {
+            Option.Some(ev) => {
+                match ev {
+                    esc.Event.None => {
+                        return;
+                    }
+                    _ => {}
+                }
+                const _changed: bool = cr.apply_event(^h.caps, ev);
+                match ev {
+                    esc.Event.Background(_light, rgb) => {
+                        match rgb {
+                            Option.Some(v) => {
+                                h.ground.rgb = Option.Some(v);
+                            }
+                            Option.None => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {
+                return;
+            }
+        }
+    }
+}

@@ -1,0 +1,481 @@
+// p7_focus.craft — P7.2 demo: retained focus state, keyboard traversal,
+// collapsed-focus sync, and overlay focus traps (src/engine/focus.craft,
+// port of the upstream engine/focus).
+//
+// Builds Decl/Laid trees with collapsible (scroll-clipped) sections and an
+// overlay, runs the real measure+place driver (`place.layout`), then drives
+// tab / shift-tab / set sequences and asserts the focused node after each
+// step against hand-computed expectations mirrored from
+// the upstream tui/focus_tests. Prints PASS and exits 0, or prints
+// FAIL lines and exits non-zero.
+//
+// Cases:
+//   cycle        — next/prev wrap, disabled skip, set semantics, clear_hover.
+//   trap         — trapping overlay cycles inside, out-of-scope rejects,
+//                  close restores saved focus.
+//   stacked      — two traps unwind/restore; saved focus falls back when the
+//                  restored node is now disabled.
+//   collapsed    — zero-size node skipped; scroll-clipped focus kept;
+//                  sync_collapsed_focus marks/clears FOCUS_COLLAPSED.
+//   r22          — tab/prev keep scroll-clipped focus when nothing visible
+//                  remains; set rejects a layout-collapsed node until a
+//                  no-layout sync clears the cache.
+//   fingerprint  — decl_fingerprint ignores transient focus bits, invalidates
+//                  on size/text change; active_trap_in_layout / is_laid_overlay.
+
+use io = include(std/io.craft);
+use place = include(../src/engine/place.craft);
+use focus = include(../src/engine/focus.craft);
+use slab = include(../src/engine/slab.craft);
+use packed = include(../src/engine/packed.craft);
+use nid = include(../src/id.craft);
+use sty = include(../src/style.craft);
+
+// Labelled check: prints FAIL with the description when `ok` is false.
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+// ---- tree builders ----------------------------------------------------------------
+
+// Pushes one node with all per-node Decl columns filled. `parent == NO_NODE`
+// makes it a root. Returns its index.
+fn mk(
+    d: ^slab.Decl,
+    parent: u32,
+    kind: slab.NodeKind,
+    w: sty.Sizing,
+    h: sty.Sizing,
+    id_bits: u64,
+    flags: u8,
+) -> u32 {
+    d.id.push(nid.Id { bits: id_bits });
+    d.kind.push(kind);
+    d.parent.push(parent);
+    d.first_child.push(slab.NO_NODE);
+    d.last_child.push(slab.NO_NODE);
+    d.next_sibling.push(slab.NO_NODE);
+    d.style.push(packed.TuiStyle.zero());
+    d.w.push(w);
+    d.h.push(h);
+    d.min_w.push(0);
+    d.max_w.push(65535);
+    d.min_h.push(0);
+    d.max_h.push(65535);
+    d.text_off.push(0);
+    d.text_len.push(0);
+    d.span_off.push(0);
+    d.span_len.push(0);
+    d.aux_color.push(0);
+    d.slot.push(0);
+    d.msg_idx.push(slab.NO_MSG);
+    d.hover_msg_idx.push(slab.NO_MSG);
+    d.pad_sides.push(0);
+    d.focus_flags.push(flags);
+    const idx: u32 = d.kind.len() as u32 - 1;
+    if parent != slab.NO_NODE {
+        if d.first_child.get(parent as usize) == slab.NO_NODE {
+            d.first_child.set(parent as usize, idx);
+        } else {
+            d.next_sibling.set(d.last_child.get(parent as usize) as usize, idx);
+        }
+        d.last_child.set(parent as usize, idx);
+    }
+    return idx;
+}
+
+// Registers a scroll slot for `node` (no scrollbar) and points `d.slot` at it.
+fn scroll_slot(d: ^slab.Decl, node: u32) {
+    d.scrolls.push(
+        slab.ScrollSlot {
+            id: nid.Id.none(),
+            node: node,
+            offset_y: 0,
+            offset_x: 0,
+            scrollbar: false,
+        },
+    );
+    d.slot.set(node as usize, (d.scrolls.len() - 1) as u32);
+}
+
+// Sets the scroll slot's `offset_y` for `node`.
+fn set_scroll_y(d: ^slab.Decl, node: u32, y: u32) {
+    const si: u32 = d.slot.get(node as usize);
+    var sl: slab.ScrollSlot = d.scrolls.get(si as usize);
+    sl.offset_y = y;
+    d.scrolls.set(si as usize, sl);
+}
+
+// Registers an ABS-positioned overlay slot for `node` and points `d.slot`.
+fn overlay_slot(d: ^slab.Decl, node: u32, ox: i16, oy: i16) {
+    d.overlays.push(
+        slab.OverlaySlot {
+            node: node,
+            anchor: packed.OVERLAY_ABS,
+            backdrop_alpha: 0,
+            offset_x: ox,
+            offset_y: oy,
+            backdrop_msg_idx: slab.NO_MSG,
+        },
+    );
+    d.slot.set(node as usize, (d.overlays.len() - 1) as u32);
+}
+
+// ---- case: tab/shift-tab cycle ------------------------------------------------------
+
+// root(id 90) > a(id 1, CAN), b(id 2, CAN|DISABLED), c(id 3, CAN).
+// Traversal order: a, c. Mirrors `tui_focus_next_prev_wraps_and_skips_disabled`.
+fn case_cycle() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    const root: u32 = mk(^d, slab.NO_NODE, slab.NodeKind.Col, sty.Sizing.fill(), sty.Sizing.fill(), 90, 0);
+    const _a: u32 = mk(^d, root, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 1, slab.FOCUS_CAN);
+    const _b: u32 = mk(^d, root, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 2, slab.FOCUS_CAN | slab.FOCUS_DISABLED);
+    const _c: u32 = mk(^d, root, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 3, slab.FOCUS_CAN);
+    var fails: u32 = 0;
+    fails = fails + check(focus.active_trap(&d) == slab.NO_NODE, "cycle: no active trap");
+    fails = fails + check(focus.is_focusable(&d, 1), "cycle: a focusable");
+    fails = fails + check(!focus.is_focusable(&d, 2), "cycle: b disabled");
+    fails = fails + check(focus.is_focusable(&d, 3), "cycle: c focusable");
+    var f: focus.FocusState = focus.FocusState.new();
+    f.sync(&d);
+    fails = fails + check(f.current.bits == 1, "cycle: sync lands on a");
+    fails = fails + check(!f.in_trap, "cycle: not in trap");
+    fails = fails + check(f.prev(&d), "cycle: prev changed");
+    fails = fails + check(f.current.bits == 3, "cycle: prev wraps to c");
+    fails = fails + check(f.next(&d) && f.current.bits == 1, "cycle: next to a");
+    fails = fails + check(f.next(&d) && f.current.bits == 3, "cycle: next to c");
+    fails = fails + check(f.next(&d) && f.current.bits == 1, "cycle: next wraps to a");
+    fails = fails + check(!f.set(&d, nid.Id { bits: 2 }), "cycle: set disabled rejected");
+    fails = fails + check(f.current.bits == 1, "cycle: still a after rejected set");
+    fails = fails + check(f.set(&d, nid.Id { bits: 3 }), "cycle: set c accepted");
+    fails = fails + check(f.current.bits == 3, "cycle: c focused");
+    fails = fails + check(!f.set(&d, nid.Id { bits: 3 }), "cycle: re-set c no change");
+    fails = fails + check(!f.set(&d, nid.Id { bits: 90 }), "cycle: set root rejected");
+    fails = fails + check(f.current.bits == 3, "cycle: still c");
+    f.hovered = nid.Id { bits: 1 };
+    f.clear_hover();
+    fails = fails + check(nid.Id.is_none(f.hovered), "cycle: clear_hover");
+    return fails;
+}
+
+// ---- case: overlay trap --------------------------------------------------------------
+
+// base: root(90) > a(1), b(2). open adds overlay ov(3, TRAP) > m1(4), m2(5),
+// and a non-trapping nested overlay nov(6) > hidden(7). Mirrors
+// `tui_focus_trap_cycles_inside_and_restores_focus`.
+fn case_trap() -> u32 {
+    var d_base: slab.Decl = slab.Decl.new(8);
+    const r0: u32 = mk(^d_base, slab.NO_NODE, slab.NodeKind.Col, sty.Sizing.fill(), sty.Sizing.fill(), 90, 0);
+    const _a0: u32 = mk(^d_base, r0, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 1, slab.FOCUS_CAN);
+    const _b0: u32 = mk(^d_base, r0, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 2, slab.FOCUS_CAN);
+    var d_open: slab.Decl = slab.Decl.new(16);
+    const r1: u32 = mk(^d_open, slab.NO_NODE, slab.NodeKind.Col, sty.Sizing.fill(), sty.Sizing.fill(), 90, 0);
+    const _a1: u32 = mk(^d_open, r1, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 1, slab.FOCUS_CAN);
+    const _b1: u32 = mk(^d_open, r1, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 2, slab.FOCUS_CAN);
+    const ov: u32 = mk(^d_open, r1, slab.NodeKind.Overlay, sty.Sizing.fixed(10), sty.Sizing.fixed(4), 3, slab.FOCUS_TRAP);
+    const _m1: u32 = mk(^d_open, ov, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 4, slab.FOCUS_CAN);
+    const _m2: u32 = mk(^d_open, ov, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 5, slab.FOCUS_CAN);
+    const _nov: u32 = mk(^d_open, ov, slab.NodeKind.Overlay, sty.Sizing.fixed(6), sty.Sizing.fixed(2), 6, 0);
+    const _hid: u32 = mk(^d_open, _nov, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 7, slab.FOCUS_CAN);
+    var fails: u32 = 0;
+    fails = fails + check(focus.active_trap(&d_base) == slab.NO_NODE, "trap: base has none");
+    fails = fails + check(focus.active_trap(&d_open) == ov, "trap: open trap is ov");
+    var f: focus.FocusState = focus.FocusState.new();
+    f.sync(&d_base);
+    fails = fails + check(f.current.bits == 1 && !f.in_trap, "trap: base focus a");
+    f.sync(&d_open);
+    fails = fails + check(f.in_trap, "trap: in trap");
+    fails = fails + check(f.current.bits == 4, "trap: focus m1");
+    fails = fails + check(f.saved.len() == 1, "trap: saved stack 1");
+    f.sync(&d_open);
+    fails = fails + check(f.in_trap && f.current.bits == 4 && f.saved.len() == 1, "trap: re-sync idempotent");
+    fails = fails + check(f.next(&d_open) && f.current.bits == 5, "trap: next m2");
+    fails = fails + check(f.next(&d_open) && f.current.bits == 4, "trap: wrap m1");
+    fails = fails + check(f.prev(&d_open) && f.current.bits == 5, "trap: prev m2");
+    fails = fails + check(!f.set(&d_open, nid.Id { bits: 1 }), "trap: set base a rejected");
+    fails = fails + check(!f.set(&d_open, nid.Id { bits: 7 }), "trap: set hidden rejected");
+    fails = fails + check(f.current.bits == 5, "trap: still m2");
+    fails = fails + check(!focus.in_focus_scope(&d_open, focus.active_trap(&d_open), 7), "trap: hidden out of scope");
+    f.sync(&d_base);
+    fails = fails + check(!f.in_trap, "trap: closed");
+    fails = fails + check(f.current.bits == 1, "trap: restored a");
+    fails = fails + check(f.saved.len() == 0 && f.trap_ids.len() == 0, "trap: stack empty");
+    return fails;
+}
+
+// ---- case: stacked traps ------------------------------------------------------------
+
+// v0: root(90) > a(1), b(2). v1: root > a, t1(10, TRAP) > x1(11).
+// v2: root > a, t1(10) > x1(11), t2(12, TRAP) > y1(13). v_dis: root > a, b(2, DISABLED).
+// Mirrors `tui_focus_stacked_traps_unwind_and_fallback_when_saved_missing`.
+fn case_stacked() -> u32 {
+    var v0: slab.Decl = slab.Decl.new(8);
+    const r0: u32 = mk(^v0, slab.NO_NODE, slab.NodeKind.Col, sty.Sizing.fill(), sty.Sizing.fill(), 90, 0);
+    const _a0: u32 = mk(^v0, r0, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 1, slab.FOCUS_CAN);
+    const _b0: u32 = mk(^v0, r0, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 2, slab.FOCUS_CAN);
+    var v1: slab.Decl = slab.Decl.new(8);
+    const r1: u32 = mk(^v1, slab.NO_NODE, slab.NodeKind.Col, sty.Sizing.fill(), sty.Sizing.fill(), 90, 0);
+    const _a1: u32 = mk(^v1, r1, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 1, slab.FOCUS_CAN);
+    const t1: u32 = mk(^v1, r1, slab.NodeKind.Overlay, sty.Sizing.fixed(8), sty.Sizing.fixed(3), 10, slab.FOCUS_TRAP);
+    const _x1: u32 = mk(^v1, t1, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 11, slab.FOCUS_CAN);
+    var v2: slab.Decl = slab.Decl.new(16);
+    const r2: u32 = mk(^v2, slab.NO_NODE, slab.NodeKind.Col, sty.Sizing.fill(), sty.Sizing.fill(), 90, 0);
+    const _a2: u32 = mk(^v2, r2, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 1, slab.FOCUS_CAN);
+    const t1b: u32 = mk(^v2, r2, slab.NodeKind.Overlay, sty.Sizing.fixed(8), sty.Sizing.fixed(3), 10, slab.FOCUS_TRAP);
+    const _x1b: u32 = mk(^v2, t1b, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 11, slab.FOCUS_CAN);
+    const t2: u32 = mk(^v2, r2, slab.NodeKind.Overlay, sty.Sizing.fixed(8), sty.Sizing.fixed(3), 12, slab.FOCUS_TRAP);
+    const _y1: u32 = mk(^v2, t2, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 13, slab.FOCUS_CAN);
+    var v_dis: slab.Decl = slab.Decl.new(8);
+    const r3: u32 = mk(^v_dis, slab.NO_NODE, slab.NodeKind.Col, sty.Sizing.fill(), sty.Sizing.fill(), 90, 0);
+    const _a3: u32 = mk(^v_dis, r3, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 1, slab.FOCUS_CAN);
+    const _b3: u32 = mk(^v_dis, r3, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 2, slab.FOCUS_CAN | slab.FOCUS_DISABLED);
+    var fails: u32 = 0;
+    var f: focus.FocusState = focus.FocusState.new();
+    f.sync(&v0);
+    fails = fails + check(f.current.bits == 1, "stacked: v0 focus a");
+    fails = fails + check(f.set(&v0, nid.Id { bits: 2 }), "stacked: set b");
+    fails = fails + check(f.current.bits == 2, "stacked: b focused");
+    f.sync(&v1);
+    fails = fails + check(f.current.bits == 11, "stacked: t1 opens, x1 focused");
+    fails = fails + check(f.saved.len() == 1, "stacked: saved 1");
+    f.sync(&v2);
+    fails = fails + check(f.current.bits == 13, "stacked: t2 opens, y1 focused");
+    fails = fails + check(f.saved.len() == 2, "stacked: saved 2");
+    f.sync(&v1);
+    fails = fails + check(f.current.bits == 11, "stacked: back to t1, x1 restored");
+    fails = fails + check(f.saved.len() == 1, "stacked: saved 1 again");
+    f.sync(&v_dis);
+    fails = fails + check(!f.in_trap, "stacked: traps closed");
+    fails = fails + check(f.current.bits == 1, "stacked: saved b disabled, falls back to a");
+    return fails;
+}
+
+// ---- case: collapsed sections and scroll-clipped focus -------------------------------
+
+// root(90) > before(10), sc(Scroll 10x3) > b0(20), b1(21), b2(22), ok(30).
+// Mirrors the r11 scroll-clipping tests at focus.craft level.
+fn case_collapsed() -> u32 {
+    var d: slab.Decl = slab.Decl.new(16);
+    var l: slab.Laid = slab.Laid.new(16);
+    const root: u32 = mk(^d, slab.NO_NODE, slab.NodeKind.Col, sty.Sizing.fill(), sty.Sizing.fill(), 90, 0);
+    const _before: u32 = mk(^d, root, slab.NodeKind.Button, sty.Sizing.fixed(10), sty.Sizing.fixed(1), 10, slab.FOCUS_CAN);
+    const sc: u32 = mk(^d, root, slab.NodeKind.Scroll, sty.Sizing.fixed(10), sty.Sizing.fixed(3), 0, 0);
+    scroll_slot(^d, sc);
+    const _b0: u32 = mk(^d, sc, slab.NodeKind.Button, sty.Sizing.fixed(10), sty.Sizing.fixed(1), 20, slab.FOCUS_CAN);
+    const _b1: u32 = mk(^d, sc, slab.NodeKind.Button, sty.Sizing.fixed(10), sty.Sizing.fixed(1), 21, slab.FOCUS_CAN);
+    const _b2: u32 = mk(^d, sc, slab.NodeKind.Button, sty.Sizing.fixed(10), sty.Sizing.fixed(1), 22, slab.FOCUS_CAN);
+    const _ok: u32 = mk(^d, root, slab.NodeKind.Button, sty.Sizing.fixed(10), sty.Sizing.fixed(1), 30, slab.FOCUS_CAN);
+    place.layout(&d, 16, 8, ^l);
+    var fails: u32 = 0;
+    var f: focus.FocusState = focus.FocusState.new();
+    f.sync_with_layout(&d, &l);
+    fails = fails + check(f.current.bits == 10, "collapsed: first focus = before");
+    fails = fails + check(f.next(&d) && f.current.bits == 20, "collapsed: tab to b0");
+    // Scroll b0 out of the viewport: focus stays on b0 (scroll-clipped).
+    set_scroll_y(^d, sc, 1);
+    place.layout(&d, 16, 8, ^l);
+    f.sync_with_layout(&d, &l);
+    fails = fails + check(f.current.bits == 20, "collapsed: b0 kept while scrolled out");
+    // Tab advances past the scrolled-out b0 to b1.
+    fails = fails + check(f.next(&d) && f.current.bits == 21, "collapsed: tab to b1");
+    // Scroll b0+b1 out: focus stays on b1.
+    set_scroll_y(^d, sc, 2);
+    place.layout(&d, 16, 8, ^l);
+    f.sync_with_layout(&d, &l);
+    fails = fails + check(f.current.bits == 21, "collapsed: b1 kept while scrolled out");
+    // Tab to b2, then back to full: focus preserved, shift-tab walks back.
+    fails = fails + check(f.next(&d) && f.current.bits == 22, "collapsed: tab to b2");
+    set_scroll_y(^d, sc, 0);
+    place.layout(&d, 16, 8, ^l);
+    f.sync_with_layout(&d, &l);
+    fails = fails + check(f.current.bits == 22, "collapsed: b2 kept after unscroll");
+    fails = fails + check(f.prev(&d) && f.current.bits == 21, "collapsed: shift-tab to b1");
+    fails = fails + check(f.prev(&d) && f.current.bits == 20, "collapsed: shift-tab to b0");
+    fails = fails + check(f.prev(&d) && f.current.bits == 10, "collapsed: shift-tab to before");
+    fails = fails + check(f.prev(&d) && f.current.bits == 30, "collapsed: shift-tab wraps to ok");
+    // sync_collapsed_focus records/clears FOCUS_COLLAPSED from geometry.
+    set_scroll_y(^d, sc, 2);
+    place.layout(&d, 16, 8, ^l);
+    focus.sync_collapsed_focus(^d, &l);
+    fails = fails + check(!focus.is_focusable(&d, 3), "collapsed: b0 flagged collapsed");
+    fails = fails + check(!focus.is_focusable(&d, 4), "collapsed: b1 flagged collapsed");
+    fails = fails + check(focus.is_focusable(&d, 5), "collapsed: b2 still focusable");
+    fails = fails + check(focus.is_focusable(&d, 1), "collapsed: before still focusable");
+    set_scroll_y(^d, sc, 0);
+    place.layout(&d, 16, 8, ^l);
+    focus.sync_collapsed_focus(^d, &l);
+    fails = fails + check(focus.is_focusable(&d, 3), "collapsed: flag cleared after unscroll");
+    return fails;
+}
+
+// ---- case: r22 — keep scroll-clipped focus when nothing visible remains ---------------
+
+// root > sc(16x1) > b0(20), b1(21). Scrolling both out keeps focus on b0 and
+// tab/prev become no-ops; set rejects the layout-collapsed b1 until a
+// no-layout sync clears the cache. Mirrors `r22 tab preserves scroll-clipped
+// focus when no visible focusable remains`.
+fn case_r22() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = mk(^d, slab.NO_NODE, slab.NodeKind.Col, sty.Sizing.fill(), sty.Sizing.fill(), 90, 0);
+    const sc: u32 = mk(^d, root, slab.NodeKind.Scroll, sty.Sizing.fixed(16), sty.Sizing.fixed(1), 0, 0);
+    scroll_slot(^d, sc);
+    const _b0: u32 = mk(^d, sc, slab.NodeKind.Button, sty.Sizing.fixed(16), sty.Sizing.fixed(1), 20, slab.FOCUS_CAN);
+    const _b1: u32 = mk(^d, sc, slab.NodeKind.Button, sty.Sizing.fixed(16), sty.Sizing.fixed(1), 21, slab.FOCUS_CAN);
+    place.layout(&d, 16, 4, ^l);
+    var fails: u32 = 0;
+    var f: focus.FocusState = focus.FocusState.new();
+    f.sync_with_layout(&d, &l);
+    fails = fails + check(f.current.bits == 20, "r22: focus b0");
+    set_scroll_y(^d, sc, 1);
+    place.layout(&d, 16, 4, ^l);
+    f.sync_with_layout(&d, &l);
+    fails = fails + check(f.current.bits == 20, "r22: b0 kept at offset 1");
+    set_scroll_y(^d, sc, 2);
+    place.layout(&d, 16, 4, ^l);
+    f.sync_with_layout(&d, &l);
+    fails = fails + check(f.current.bits == 20, "r22: b0 kept at offset 2");
+    fails = fails + check(!f.next(&d), "r22: tab no-op keeps focus");
+    fails = fails + check(f.current.bits == 20, "r22: still b0 after tab");
+    fails = fails + check(!f.prev(&d), "r22: shift-tab no-op keeps focus");
+    fails = fails + check(!f.set(&d, nid.Id { bits: 21 }), "r22: set collapsed b1 rejected");
+    fails = fails + check(f.current.bits == 20, "r22: still b0 after rejected set");
+    // A no-layout sync clears the layout cache: flags decide again.
+    f.sync(&d);
+    fails = fails + check(f.set(&d, nid.Id { bits: 21 }), "r22: set b1 after plain sync");
+    fails = fails + check(f.current.bits == 21, "r22: b1 focused");
+    return fails;
+}
+
+// ---- case: zero-sized node never receives focus ---------------------------------------
+
+// root > z(fixed 0x1, id 40), k(fixed 8x1, id 41). z collapses; k is the only
+// focusable node. Mirrors the r16 zero-size input cases.
+fn case_zero() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = mk(^d, slab.NO_NODE, slab.NodeKind.Col, sty.Sizing.fill(), sty.Sizing.fill(), 90, 0);
+    const _z: u32 = mk(^d, root, slab.NodeKind.Button, sty.Sizing.fixed(0), sty.Sizing.fixed(1), 40, slab.FOCUS_CAN);
+    const _k: u32 = mk(^d, root, slab.NodeKind.Button, sty.Sizing.fixed(8), sty.Sizing.fixed(1), 41, slab.FOCUS_CAN);
+    place.layout(&d, 16, 4, ^l);
+    var fails: u32 = 0;
+    fails = fails + check(focus.tui_node_is_collapsed(&d, &l, 1), "zero: z collapsed");
+    fails = fails + check(!focus.tui_node_is_collapsed(&d, &l, 2), "zero: k visible");
+    var f: focus.FocusState = focus.FocusState.new();
+    f.sync_with_layout(&d, &l);
+    fails = fails + check(f.current.bits == 41, "zero: focus skips z to k");
+    fails = fails + check(!f.set(&d, nid.Id { bits: 40 }), "zero: set z rejected");
+    fails = fails + check(f.current.bits == 41, "zero: still k");
+    fails = fails + check(!f.next(&d), "zero: tab no-op (single focusable)");
+    fails = fails + check(f.current.bits == 41, "zero: still k after tab");
+    return fails;
+}
+
+// ---- case: laid-out trapping overlay ----------------------------------------------------
+
+// Closed frame: root(90) > a(1), b(2). Open frame adds a trapping overlay
+// ov(3, ABS 2,1; 10x4) > m1(4), m2(5). Drives the full trap lifecycle through
+// sync_with_layout: focus jumps into the trap, tab cycles m1/m2, an
+// out-of-scope set is rejected, and closing restores the saved focus.
+fn case_trap_laid() -> u32 {
+    var dc: slab.Decl = slab.Decl.new(8);
+    var lc: slab.Laid = slab.Laid.new(8);
+    const rc: u32 = mk(^dc, slab.NO_NODE, slab.NodeKind.Col, sty.Sizing.fill(), sty.Sizing.fill(), 90, 0);
+    mk(^dc, rc, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 1, slab.FOCUS_CAN);
+    mk(^dc, rc, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 2, slab.FOCUS_CAN);
+    place.layout(&dc, 20, 8, ^lc);
+    var d_open: slab.Decl = slab.Decl.new(8);
+    var l_open: slab.Laid = slab.Laid.new(8);
+    const ro: u32 = mk(^d_open, slab.NO_NODE, slab.NodeKind.Col, sty.Sizing.fill(), sty.Sizing.fill(), 90, 0);
+    mk(^d_open, ro, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 1, slab.FOCUS_CAN);
+    mk(^d_open, ro, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 2, slab.FOCUS_CAN);
+    const ov: u32 = mk(^d_open, slab.NO_NODE, slab.NodeKind.Overlay, sty.Sizing.fixed(10), sty.Sizing.fixed(4), 3, slab.FOCUS_TRAP);
+    overlay_slot(^d_open, ov, 2, 1);
+    mk(^d_open, ov, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 4, slab.FOCUS_CAN);
+    mk(^d_open, ov, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 5, slab.FOCUS_CAN);
+    place.layout(&d_open, 20, 8, ^l_open);
+    var fails: u32 = 0;
+    var f: focus.FocusState = focus.FocusState.new();
+    f.sync_with_layout(&dc, &lc);
+    fails = fails + check(f.current.bits == 1, "trap_laid: closed focus a");
+    f.sync_with_layout(&d_open, &l_open);
+    fails = fails + check(f.in_trap, "trap_laid: in trap");
+    fails = fails + check(f.current.bits == 4, "trap_laid: focus m1");
+    fails = fails + check(f.saved.len() == 1, "trap_laid: saved 1");
+    fails = fails + check(f.next(&d_open) && f.current.bits == 5, "trap_laid: next m2");
+    fails = fails + check(f.next(&d_open) && f.current.bits == 4, "trap_laid: wrap m1");
+    fails = fails + check(f.prev(&d_open) && f.current.bits == 5, "trap_laid: prev m2");
+    fails = fails + check(!f.set(&d_open, nid.Id { bits: 1 }), "trap_laid: set a rejected");
+    fails = fails + check(f.current.bits == 5, "trap_laid: still m2");
+    f.sync_with_layout(&dc, &lc);
+    fails = fails + check(!f.in_trap, "trap_laid: closed");
+    fails = fails + check(f.current.bits == 1, "trap_laid: restored a");
+    fails = fails + check(f.saved.len() == 0 && f.trap_ids.len() == 0, "trap_laid: stack empty");
+    return fails;
+}
+
+// ---- case: fingerprint + layout-restricted trap ---------------------------------------
+
+// root > a(1), b(2); overlay ov(3, TRAP) > m1(4), m2(5), nov(6) > hidden(7).
+// Checks decl_fingerprint stability/invalidation and that
+// active_trap_in_layout/is_laid_overlay see the laid-out overlay.
+fn case_fingerprint() -> u32 {
+    var d: slab.Decl = slab.Decl.new(16);
+    var l: slab.Laid = slab.Laid.new(16);
+    const root: u32 = mk(^d, slab.NO_NODE, slab.NodeKind.Col, sty.Sizing.fill(), sty.Sizing.fill(), 90, 0);
+    const _a: u32 = mk(^d, root, slab.NodeKind.Button, sty.Sizing.fixed(8), sty.Sizing.fixed(1), 1, slab.FOCUS_CAN);
+    const _b: u32 = mk(^d, root, slab.NodeKind.Button, sty.Sizing.fixed(8), sty.Sizing.fixed(1), 2, slab.FOCUS_CAN);
+    const ov: u32 = mk(^d, slab.NO_NODE, slab.NodeKind.Overlay, sty.Sizing.fixed(12), sty.Sizing.fixed(6), 3, slab.FOCUS_TRAP);
+    overlay_slot(^d, ov, 2, 1);
+    const _m1: u32 = mk(^d, ov, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 4, slab.FOCUS_CAN);
+    const _m2: u32 = mk(^d, ov, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 5, slab.FOCUS_CAN);
+    const nov: u32 = mk(^d, ov, slab.NodeKind.Overlay, sty.Sizing.fixed(8), sty.Sizing.fixed(4), 6, 0);
+    overlay_slot(^d, nov, 0, 0);
+    const _hid: u32 = mk(^d, nov, slab.NodeKind.Button, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 7, slab.FOCUS_CAN);
+    place.layout(&d, 20, 10, ^l);
+    var fails: u32 = 0;
+    fails = fails + check(focus.active_trap_in_layout(&d, &l) == ov, "fp: trap seen in layout");
+    var l_empty: slab.Laid = slab.Laid.new(8);
+    fails = fails + check(focus.active_trap_in_layout(&d, &l_empty) == ov, "fp: stale layout falls back");
+    fails = fails + check(focus.is_laid_overlay(&l, ov), "fp: ov is a laid overlay");
+    fails = fails + check(!focus.is_laid_overlay(&l, 200), "fp: unknown node not laid");
+    const fp0: u64 = focus.decl_fingerprint(&d);
+    // Transient focus bits must NOT invalidate the fingerprint.
+    var ff: u8 = d.focus_flags.get(1 as usize);
+    ff = ff | slab.FOCUS_ACTIVE | slab.FOCUS_HOVERED | slab.FOCUS_SELECTED | slab.FOCUS_PRIMARY;
+    d.focus_flags.set(1 as usize, ff);
+    fails = fails + check(focus.decl_fingerprint(&d) == fp0, "fp: transient focus bits ignored");
+    d.focus_flags.set(1 as usize, slab.FOCUS_CAN);
+    fails = fails + check(focus.decl_fingerprint(&d) == fp0, "fp: restored flags match");
+    // A size change must invalidate it.
+    d.w.set(1 as usize, sty.Sizing.fixed(9));
+    fails = fails + check(focus.decl_fingerprint(&d) != fp0, "fp: size change invalidates");
+    d.w.set(1 as usize, sty.Sizing.fixed(8));
+    fails = fails + check(focus.decl_fingerprint(&d) == fp0, "fp: size restored");
+    // Text growth must invalidate it.
+    d.text.push_str("hi");
+    fails = fails + check(focus.decl_fingerprint(&d) != fp0, "fp: text change invalidates");
+    return fails;
+}
+
+fn main() {
+    var fails: u32 = 0;
+    fails = fails + case_cycle();
+    fails = fails + case_trap();
+    fails = fails + case_stacked();
+    fails = fails + case_collapsed();
+    fails = fails + case_r22();
+    fails = fails + case_zero();
+    fails = fails + case_trap_laid();
+    fails = fails + case_fingerprint();
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

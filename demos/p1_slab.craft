@@ -1,0 +1,310 @@
+// p1_slab.craft — P1.4 demo: retained-frame slab collections (`Decl`,
+// `Laid`, `NodeKind`, `RichSpan`, `Hit`).
+//
+// Exercises push/clear/reuse cycles on every slab collection, verifies node
+// indices stay valid across clear/rebuild cycles, checks the NO_NODE sentinel
+// behavior, and verifies capacity is retained across clear (the Vec/String
+// capacity API reports the same capacity before and after clear and after
+// re-pushing within the original capacity — the observable stand-in for
+// "warm frames do zero heap allocations"). Prints PASS and exits 0, or
+// prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use slab = include(../src/engine/slab.craft);
+use nid = include(../src/id.craft);
+use sty = include(../src/style.craft);
+use packed = include(../src/engine/packed.craft);
+use area = include(../tokens/src/area.craft);
+
+// Labelled check: prints FAIL with the description when `ok` is false.
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+// Builds the same 4-node frame every time so indices can be compared across
+// clear/rebuild cycles. Tree:
+//
+//   0 (Box, root)
+//   +- 1 (Row)
+//   |  +- 3 (leaf)
+//   +- 2 (Text)
+fn fill_tree(d: ^slab.Decl) {
+    const root: nid.Id = nid.Id.root();
+    const a: nid.Id = nid.Id.child(root, "a");
+    const b: nid.Id = nid.Id.child(root, "b");
+    const c: nid.Id = nid.Id.child(a, "c");
+
+    // node 0: root box
+    d.id.push(root);
+    d.kind.push(slab.NodeKind.Box);
+    d.parent.push(slab.NO_NODE);
+    d.first_child.push(1);
+    d.last_child.push(2);
+    d.next_sibling.push(slab.NO_NODE);
+    d.style.push(packed.TuiStyle.zero());
+    d.w.push(sty.Sizing.fill());
+    d.h.push(sty.Sizing.hug());
+    d.min_w.push(0);
+    d.max_w.push(65535);
+    d.min_h.push(0);
+    d.max_h.push(80);
+    d.text_off.push(0);
+    d.text_len.push(15);
+    d.span_off.push(0);
+    d.span_len.push(2);
+    d.aux_color.push(0);
+    d.slot.push(0);
+    d.msg_idx.push(slab.NO_MSG);
+    d.hover_msg_idx.push(slab.NO_MSG);
+    d.pad_sides.push((1 as u32) << 24 | (2 as u32) << 16 | (3 as u32) << 8 | 4);
+    d.focus_flags.push(slab.FOCUS_CAN | slab.FOCUS_TRAP);
+
+    // node 1: row under the root (has the rich-text child 3)
+    d.id.push(a);
+    d.kind.push(slab.NodeKind.Row);
+    d.parent.push(0);
+    d.first_child.push(3);
+    d.last_child.push(3);
+    d.next_sibling.push(2);
+    d.style.push(packed.TuiStyle.zero());
+    d.w.push(sty.Sizing.hug());
+    d.h.push(sty.Sizing.fill());
+    d.min_w.push(4);
+    d.max_w.push(40);
+    d.min_h.push(1);
+    d.max_h.push(80);
+    d.text_off.push(0);
+    d.text_len.push(0);
+    d.span_off.push(0);
+    d.span_len.push(0);
+    d.aux_color.push(0x00ff_ff00);
+    d.slot.push(0);
+    d.msg_idx.push(7);
+    d.hover_msg_idx.push(slab.NO_MSG);
+    d.pad_sides.push(0);
+    d.focus_flags.push(slab.FOCUS_CAN | slab.FOCUS_TRAP);
+
+    // node 2: text leaf under the root
+    d.id.push(b);
+    d.kind.push(slab.NodeKind.Text);
+    d.parent.push(0);
+    d.first_child.push(slab.NO_NODE);
+    d.last_child.push(slab.NO_NODE);
+    d.next_sibling.push(slab.NO_NODE);
+    d.style.push(packed.TuiStyle.zero());
+    d.w.push(sty.Sizing.fixed(10));
+    d.h.push(sty.Sizing.hug());
+    d.min_w.push(2);
+    d.max_w.push(40);
+    d.min_h.push(1);
+    d.max_h.push(1);
+    d.text_off.push(0);
+    d.text_len.push(5);
+    d.span_off.push(0);
+    d.span_len.push(2);
+    d.aux_color.push(0);
+    d.slot.push(0);
+    d.msg_idx.push(9);
+    d.hover_msg_idx.push(9);
+    d.pad_sides.push(0);
+    d.focus_flags.push(slab.FOCUS_CAN | slab.FOCUS_DISABLED);
+    d.style.push(packed.TuiStyle.zero());
+
+    // node 3: rich text leaf under node 1
+    d.id.push(c);
+    d.kind.push(slab.NodeKind.RichText);
+    d.parent.push(1);
+    d.first_child.push(slab.NO_NODE);
+    d.last_child.push(slab.NO_NODE);
+    d.next_sibling.push(slab.NO_NODE);
+    d.w.push(sty.Sizing.hug());
+    d.h.push(sty.Sizing.hug());
+    d.min_w.push(0);
+    d.max_w.push(80);
+    d.min_h.push(1);
+    d.max_h.push(1);
+    d.text_off.push(0);
+    d.text_len.push(15);
+    d.span_off.push(0);
+    d.span_len.push(2);
+    d.aux_color.push(0x00ff_ff00);
+    d.slot.push(0);
+    d.msg_idx.push(slab.NO_MSG);
+    d.hover_msg_idx.push(slab.NO_MSG);
+    d.pad_sides.push(0);
+    d.focus_flags.push(slab.FOCUS_CAN);
+    d.style.push(packed.TuiStyle.zero());
+
+    // text + rich spans + link text
+    d.text.push_str("hello rich world");
+    d.spans.push(slab.RichSpan { off: 0, len: 5, fg: 0x00ff_0000, bg: 0 });
+    d.spans.push(slab.RichSpan { off: 6, len: 5, fg: 0, bg: 0x0000_ff00 });
+    d.span_attr.push(0x0001);
+    d.span_attr.push(0x0002);
+    d.link_text.push_str("https://example.org");
+    d.span_links.push(slab.SpanLink { span: 1, off: 8, len: 7 });
+
+    // slot collections
+    d.canvases.push(slab.CanvasSlot { id: root, node: 0, tag: 42 });
+    d.inputs.push(slab.InputSlot {
+        id: b, node: 2, cursor_col: 3, cursor_row: 0,
+        scroll_x: 0, scroll_y: 0, multiline: false, is_placeholder: false,
+    });
+    d.scrolls.push(slab.ScrollSlot { id: a, node: 1, offset_y: 4, offset_x: 0, scrollbar: true });
+    d.overlays.push(slab.OverlaySlot {
+        node: 3, anchor: packed.OVERLAY_TOP_RIGHT, backdrop_alpha: 128,
+        offset_x: -2, offset_y: 1, backdrop_msg_idx: 5,
+    });
+    d.active_canvas_slot = 0;
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+    const root_id: nid.Id = nid.Id.root();
+    const a_id: nid.Id = nid.Id.child(root_id, "a");
+    const b_id: nid.Id = nid.Id.child(root_id, "b");
+
+    // ---- sentinel constants -------------------------------------------------------
+    fails = fails + check(slab.NO_NODE == 0xFFFF_FFFF, "NO_NODE == u32 max");
+    fails = fails + check(slab.NO_MSG == -1, "NO_MSG == -1");
+    fails = fails + check(slab.MAX_TREE_DEPTH == 128, "MAX_TREE_DEPTH");
+    fails = fails + check(slab.FOCUS_CAN == 1 && slab.FOCUS_TRAP == 32 && slab.FOCUS_COLLAPSED == 128, "FOCUS bits");
+
+    // ---- build a frame --------------------------------------------------------------
+    var d: slab.Decl = slab.Decl.new(64);
+    fill_tree(^d);
+
+    fails = fails + check(d.len() == 4, "Decl.len");
+    fails = fails + check(d.kind.get(0) == slab.NodeKind.Box, "kind[0]");
+    fails = fails + check(d.kind.get(1) == slab.NodeKind.Row, "kind[1]");
+    fails = fails + check(d.parent.get(0) == slab.NO_NODE, "root parent sentinel");
+    fails = fails + check(d.parent.get(1) == 0 && d.parent.get(3) == 1, "parent indices");
+    fails = fails + check(d.first_child.get(0) == 1 && d.last_child.get(0) == 2, "child indices");
+    fails = fails + check(d.first_child.get(1) == 3, "first_child[1]");
+    fails = fails + check(d.next_sibling.get(1) == 2, "sibling index");
+    fails = fails + check(d.msg_idx.get(1) == 7 && d.msg_idx.get(0) == slab.NO_MSG, "msg idx");
+    fails = fails + check(d.pad_sides.get(3) == 0, "pad_sides[3]");
+
+    // padding round-trip + out-of-bounds contract
+    const (pt, pr, pb, pl) = d.node_pad_sides(0);
+    fails = fails + check(pt == 1 && pr == 2 && pb == 3 && pl == 4, "node_pad_sides");
+    const (qt, qr, qb, ql) = d.node_pad_sides(99);
+    fails = fails + check(qt == 0 && qr == 0 && qb == 0 && ql == 0, "node_pad_sides OOB");
+
+    // find: hits and misses
+    fails = fails + check(d.find(a_id) == 1, "find hit a");
+    fails = fails + check(d.find(b_id) == 2, "find hit b");
+    fails = fails + check(d.find(nid.Id.child(root_id, "nope")) == slab.NO_NODE, "find miss");
+    fails = fails + check(d.find(nid.Id.none()) == slab.NO_NODE, "find NO_ID");
+
+    // rich spans / text / links / slot vecs
+    fails = fails + check(d.text.len() == 16, "text len");
+    fails = fails + check(d.spans.len() == 2, "spans len");
+    fails = fails + check(d.span_links.len() == 1, "span_links len");
+    fails = fails + check(d.link_text.len() == 19, "link_text len");
+    fails = fails + check(d.canvases.len() == 1 && d.inputs.len() == 1 && d.scrolls.len() == 1 && d.overlays.len() == 1, "slot vecs");
+    fails = fails + check(d.overlays.get(0).offset_x == -2, "overlay offsets");
+    fails = fails + check(d.active_canvas_slot == 0, "active_canvas_slot");
+
+    // ---- capacity retention across clear (warm-frame contract) ---------------------
+    const kind_cap: usize = d.kind.capacity();
+    const id_cap: usize = d.id.capacity();
+    const text_cap: usize = d.text.capacity();
+    const span_cap: usize = d.spans.capacity();
+
+    d.clear();
+    if d.kind.capacity() != kind_cap || d.id.capacity() != id_cap {
+        io.println("FAIL: capacity lost on clear");
+        fails = fails + 1;
+    }
+    if d.text.capacity() != text_cap || d.spans.capacity() != span_cap {
+        io.println("FAIL: string/span capacity lost");
+        fails = fails + 1;
+    }
+
+    // ---- warm rebuild: same frame, indices must resolve identically ------------------
+    fill_tree(^d);
+    fails = fails + check(d.kind.capacity() == kind_cap && d.id.capacity() == id_cap, "no realloc warm rebuild");
+    if d.text.capacity() != text_cap || d.spans.capacity() != span_cap {
+        io.println("FAIL: warm rebuild reallocated strings/spans");
+        fails = fails + 1;
+    }
+    fails = fails + check(d.len() == 4, "warm rebuild len");
+    fails = fails + check(d.parent.get(0) == slab.NO_NODE && d.parent.get(1) == 0 && d.parent.get(3) == 1, "warm rebuild parents");
+    fails = fails + check(d.first_child.get(0) == 1 && d.last_child.get(0) == 2 && d.next_sibling.get(1) == 2, "warm rebuild children");
+    fails = fails + check(d.find(a_id) == 1 && d.find(b_id) == 2, "warm rebuild find");
+    const (wt, wr, wb, wl) = d.node_pad_sides(0);
+    fails = fails + check(wt == 1 && wr == 2 && wb == 3 && wl == 4, "warm rebuild pads");
+
+    // one more clear/rebuild cycle to prove the loop is stable
+    d.clear();
+    fill_tree(^d);
+    fails = fails + check(d.kind.capacity() == kind_cap && d.find(a_id) == 1, "second warm cycle");
+
+    // ---- Laid: prepare / clear / probe memo ------------------------------------------
+    var l: slab.Laid = slab.Laid.new(64);
+    l.prepare(4, 80, 24);
+    fails = fails + check(l.rect.len() == 4 && l.inner.len() == 4 && l.pos_x.len() == 4, "prepare lens");
+    fails = fails + check(l.cols == 80 && l.rows == 24, "prepare dims");
+    fails = fails + check(l.rect.get(0) == area.Area.zero(), "prepare zero fill");
+    fails = fails + check(l.pref_w.len() == 4 && l.main_sz.len() == 4 && l.rem_node.len() == 0 && l.rem_node.capacity() >= 4, "prepare all columns");
+
+    // write through, then clear and confirm capacity survives
+    l.rect.set(0, area.Area.new(1, 2, 3, 4));
+    l.pref_w.set(2, 17);
+    const rect_cap: usize = l.rect.capacity();
+    const pos_cap: usize = l.pos_x.capacity();
+    fails = fails + check(l.rect.get(0) == area.Area.new(1, 2, 3, 4), "rect write-through");
+
+    // probe memo: generation bump path
+    l.probe_keys.push(11);
+    l.probe_vals.push(22);
+    l.probe_gens.push(7);
+    l.probe_len = 1;
+    l.probe_on = true;
+    l.probe_truncated = true;
+    l.reprobe_steps = 5;
+    l.place_visits = 9;
+    l.clear();
+    fails = fails + check(l.rect.len() == 0 && l.overlays.len() == 0 && l.place_visits == 0, "laid clear lens");
+    fails = fails + check(l.rect.capacity() == rect_cap && l.pos_x.capacity() == pos_cap, "laid capacity kept");
+    fails = fails + check(l.probe_gen == 3, "probe gen bump");
+    fails = fails + check(!l.probe_on && !l.probe_truncated && l.probe_len == 0 && l.reprobe_steps == 0, "probe memo reset");
+
+    // probe memo: generation-overflow path (zero the backing table, gen -> 1)
+    l.probe_gen = 0xFFFF_FFFF;
+    l.probe_gens.push(3);
+    l.probe_gens.push(4);
+    l.clear();
+    fails = fails + check(l.probe_gen == 1, "probe gen wrap");
+    fails = fails + check(l.probe_gens.get(0) == 0 && l.probe_gens.get(1) == 0, "probe gens zeroed");
+
+    // warm prepare: same n must not reallocate
+    const rect_cap2: usize = l.rect.capacity();
+    l.prepare(4, 80, 24);
+    fails = fails + check(l.rect.capacity() == rect_cap2, "warm prepare no realloc");
+    fails = fails + check(l.rect.len() == 4 && l.rect.get(0) == area.Area.zero(), "re-prepare fill");
+
+    // ---- Hit / NodeKind / RichSpan value semantics ----------------------------------
+    const h1: slab.Hit = slab.Hit { node: 3, id: a_id, local_x: 1, local_y: 2 };
+    const h2: slab.Hit = slab.Hit { node: 3, id: a_id, local_x: 1, local_y: 2 };
+    const h3: slab.Hit = slab.Hit { node: 4, id: a_id, local_x: 1, local_y: 2 };
+    fails = fails + check(h1 == h2, "Hit eq");
+    fails = fails + check(h1 != h3, "Hit neq");
+    fails = fails + check(slab.NodeKind.Box != slab.NodeKind.Row, "NodeKind neq");
+    const rs: slab.RichSpan = slab.RichSpan { off: 1, len: 2, fg: 3, bg: 4 };
+    fails = fails + check(slab.NodeKind.Box == slab.NodeKind.Box, "NodeKind eq");
+    fails = fails + check(rs == slab.RichSpan { off: 1, len: 2, fg: 3, bg: 4 }, "RichSpan eq");
+
+    // ---- verdict ----------------------------------------------------------------------
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

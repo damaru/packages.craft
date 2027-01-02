@@ -1,0 +1,1427 @@
+// grid.craft — terminal cell grid (task P2.2).
+//
+// Port of the upstream terminal/grid onto the two-lane cell model from
+// cell.craft / subcell.craft (task P2.1):
+//   - 16-byte cells stored SoA in two `u64` lanes (front/next double buffer):
+//       a = glyph:u32 | attr:u16 | width:2 | flags:14
+//       b = fg:u32 | bg:u32   (each a tokens PackedColor word)
+//   - single-scalar graphemes sit inline in `glyph`; multi-scalar clusters are
+//     interned in the per-grid `GraphemePool` (`0x8000_0000 | pool_index`).
+//   - per-row damage bits (`row_damage`, 64 rows per u64) drive `commit` /
+//     `settle_damage` / `row_differs`; `painted` + `generation` back `clear`.
+//   - a reserved scissor clip stack, cursor state, and the link flags field.
+//
+// Backward compatibility: the pre-P2.2 simplified API (`Cell { ch, fg, bg,
+// attr }`, `get`/`set`/`glyph`/`text`/`fill`/`border`, public `w`/`h`) is kept
+// as a facade over the two-lane storage so demo.craft / encode.craft keep
+// working. The facade stores fg/bg as opaque raw words (its own convention);
+// the rich Upstream API (`cell`, `cell_style`, `cell_text`, `put_char`, ...)
+// interprets lane `b` as `PackedColor` words via cell.craft. Do not mix the
+// two conventions on the same cell.
+//
+// Deviations from upstream (see the task report):
+//   * Coordinates/dimensions are `u32` (Upstream uses `u64`); dims clamp to
+//     GRID_MAX_DIM = 65535 so u32 cannot overflow.
+//   * `clear()` blanks the whole `next` buffer unconditionally instead of
+//     Upstream's damage-gated per-row clear (the generation/`painted` machinery is
+//     still ported and used by `mark_row_damaged`).
+//   * `resize()` reallocates the lanes instead of Upstream's four-way buffer swap
+//     (`tg_reuse_u64_buf` lane recycling); semantics match, so the zero-alloc
+//     warm path applies to `clear()`/draw, not resize.
+//   * Row hashing folds the raw lanes (a pooled glyph hashes by its pooled id,
+//     not its cluster text); Upstream re-hashes pooled clusters by text so pool
+//     renumbering is invisible. Row hashes only feed scroll detection
+//     (the upstream scroll, P12.2, not ported), so this is inert here.
+//   * The scroll-search `anchors` scratch and `commit_hashed` fast path are
+//     omitted; `commit` hashes each damaged row itself.
+//   * Link URLs are stored without OSC-8 hazard sanitization
+//     (`is_term_hazard`, the upstream sanitize, P2.4); `link_slot` is a plain append.
+//   * `width_method` (tokens WidthMethod, P3.1) is not a field.
+//   * Clip slots are push/pop on a reserved Vec instead of fixed-slot overwrite;
+//     the 32-slot reserve keeps steady-state frames allocation-free.
+//   * Reader methods that touch the grapheme pool (`cell_text`,
+//     `write_cell_utf8`) take `self: ^Grid`: Craft cannot downgrade an
+//     exclusive borrow to a shared one at a call site. Pure-read accessors
+//     (`cell`, `front_cell`, ...) are `ref`.
+
+use vec = include(std/vec.craft);
+use text = include(std/str.craft);
+use cm = include(./cell.craft);
+use area = include(../../tokens/src/area.craft);
+use sc = include(./subcell.craft);
+use san = include(./sanitize.craft);
+
+// ---- lane layout (restated privately, as cell.craft does) -------------------
+
+const WIDTH_SHIFT: u64 = 48;
+const WIDTH_MASK: u64 = 0x3;
+const FLAGS_SHIFT: u64 = 50;
+const GLYPH_MASK: u64 = 0xffff_ffff;
+const GLYPH_POOL_BIT: u32 = 0x8000_0000;
+const GLYPH_POOL_BIT64: u64 = 0x8000_0000;
+const LINK_MASK: u64 = 0x3fff;
+const BACKGROUND_MASK: u64 = 0xffff_ffff_0000_0000;
+const INVALID_CELL_A: u64 = 0xffff_ffff_ffff_ffff;
+const STALE_POOL_GLYPH: u64 = 63; // '?'
+
+pub const GRID_MAX_DIM: u32 = 65535;
+
+// FNV-1a constants (std/hash.craft keeps these private; restated to match
+// Upstream's std.hash.fnv1a / FNV_BASIS / FNV_PRIME usage).
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+const ROW_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+
+fn fnv1a_str(s: str) -> u64 {
+    var h: u64 = ROW_SEED;
+    var i: usize = 0;
+    while i < s.len {
+        h = (h ^ (s[i] as u64)).wrapping_mul(FNV_PRIME);
+        i = i + 1;
+    }
+    return h;
+}
+
+fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+fn tg_last_damage_mask(rows: u64) -> u64 {
+    const rem: u64 = rows & 63;
+    if rem == 0 {
+        return 0xffff_ffff_ffff_ffff;
+    }
+    return ((1 as u64) << rem) - 1;
+}
+
+fn damage_words(rows: u64) -> u64 {
+    if rows == 0 {
+        return 0;
+    }
+    return ((rows - 1) / 64) + 1;
+}
+
+fn tg_sat_add(a: u64, b: u64) -> u64 {
+    if b > 0xffff_ffff_ffff_ffff - a {
+        return 0xffff_ffff_ffff_ffff;
+    }
+    return a + b;
+}
+
+fn pow10(n: u32) -> u64 {
+    var r: u64 = 1;
+    var i: u32 = 0;
+    while i < n {
+        r = r * 10;
+        i = i + 1;
+    }
+    return r;
+}
+
+fn decimal_len(v: u64) -> u32 {
+    if v == 0 {
+        return 1;
+    }
+    var n: u32 = 0;
+    var x: u64 = v;
+    while x > 0 {
+        n = n + 1;
+        x = x / 10;
+    }
+    return n;
+}
+
+// ---- GraphemePool ------------------------------------------------------------
+
+/// Per-grid intern pool for multi-scalar grapheme clusters: `spans[i] =
+/// off << 32 | len` into `bytes`; `slots` is an open-addressed power-of-two
+/// table storing `entry_index + 1` (0 = empty).
+pub struct GraphemePool {
+    pub bytes: vec.Vec(u8),
+    pub spans: vec.Vec(u64),
+    pub hashes: vec.Vec(u64),
+    pub slots: vec.Vec(u32),
+    pub compact_spans: u64,
+    pub compact_bytes: u64,
+}
+
+pub fn new_pool() -> GraphemePool {
+    return GraphemePool {
+        bytes: vec.Vec(u8).new(),
+        spans: vec.Vec(u64).new(),
+        hashes: vec.Vec(u64).new(),
+        slots: vec.Vec(u32).new(),
+        compact_spans: 256,
+        compact_bytes: 4096,
+    };
+}
+
+pub fn pool_len(p: ^GraphemePool) -> u64 {
+    return p.spans.len() as u64;
+}
+
+/// Byte span of pooled grapheme `idx` inside `p.bytes`, or `(0, 0)` when out
+/// of range or the packed range exceeds `bytes.len()`.
+fn pool_span_off_len(p: ^GraphemePool, idx: u64) -> (u64,u64) {
+    if idx >= p.spans.len() as u64 {
+        return (0, 0);
+    }
+    const raw: u64 = p.spans.get(idx as usize);
+    const off: u64 = raw >> 32;
+    const len: u64 = raw & 0xffff_ffff;
+    const blen: u64 = p.bytes.len() as u64;
+    if off > blen || len > blen - off {
+        return (0, 0);
+    }
+    return (off, len);
+}
+
+/// Owned `str` copy of pooled grapheme `idx`, or `""` when out of range.
+pub fn pool_str(p: ^GraphemePool, idx: u64) -> text.String {
+    const ol: (u64, u64) = pool_span_off_len(p, idx);
+    var out: text.String = text.String.new();
+    var i: u64 = 0;
+    while i < ol.1 {
+        out.push_byte(p.bytes.get((ol.0 + i) as usize));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn tg_pool_eq_str(p: ^GraphemePool, idx: u64, cluster: str) -> bool {
+    const raw: u64 = p.spans.get(idx as usize);
+    const off: u64 = raw >> 32;
+    const len: u64 = raw & 0xffff_ffff;
+    if len != (cluster.len as u64) {
+        return false;
+    }
+    var i: u64 = 0;
+    while i < len {
+        if p.bytes.get((off + i) as usize) != cluster[i as usize] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn tg_pool_place_slot(slots: ^vec.Vec(u32), h: u64, entry_plus_one: u32) -> void {
+    const mask: u64 = (slots.len() as u64) - 1;
+    var probe: u64 = h & mask;
+    while true {
+        if slots.get(probe as usize) == 0 {
+            slots.set(probe as usize, entry_plus_one);
+            return;
+        }
+        probe = (probe + 1) & mask;
+    }
+}
+
+fn tg_pool_reindex(p: ^GraphemePool, new_cap: u64) -> void {
+    var fresh: vec.Vec(u32) = vec.Vec(u32).filled(new_cap as usize, 0);
+    const n: u64 = p.hashes.len() as u64;
+    var idx: u64 = 0;
+    while idx < n {
+        tg_pool_place_slot(^fresh, p.hashes.get(idx as usize), (idx + 1) as u32);
+        idx = idx + 1;
+    }
+    p.slots = fresh;
+}
+
+fn tg_pool_insert_raw(p: ^GraphemePool, h: u64, off: u64, len: u64) -> u32 {
+    const idx: u64 = p.spans.len() as u64;
+    if off > 0xffff_ffff || len > 0xffff_ffff || idx >= 0x7fff_ffff {
+        return 0xfffd;
+    }
+    p.spans.push((off << 32) | len);
+    p.hashes.push(h);
+    const count: u64 = idx + 1;
+    const scap: u64 = p.slots.len() as u64;
+    if count * 4 > scap * 3 {
+        tg_pool_reindex(p, if scap == 0 { 16 } else { scap * 2 });
+    } else {
+        tg_pool_place_slot(^p.slots, h, count as u32);
+    }
+    return GLYPH_POOL_BIT | (idx as u32);
+}
+
+/// Interns `cluster`, returning `GLYPH_POOL_BIT | idx`. Zero heap allocations
+/// on a hit. Returned indices are invalidated or remapped by `compact_pool`,
+/// `maybe_compact_pool`, and `resize`.
+pub fn pool_intern(p: ^GraphemePool, cluster: str) -> u32 {
+    const h: u64 = fnv1a_str(cluster);
+    const scap: u64 = p.slots.len() as u64;
+    if scap > 0 {
+        const mask: u64 = scap - 1;
+        var probe: u64 = h & mask;
+        while true {
+            const slot: u32 = p.slots.get(probe as usize);
+            if slot == 0 {
+                break;
+            }
+            const idx: u64 = (slot - 1) as u64;
+            if p.hashes.get(idx as usize) == h && tg_pool_eq_str(p, idx, cluster) {
+                return GLYPH_POOL_BIT | (idx as u32);
+            }
+            probe = (probe + 1) & mask;
+        }
+    }
+    const off: u64 = p.bytes.len() as u64;
+    const clen: u64 = cluster.len as u64;
+    if off > 0xffff_ffff || clen > 0xffff_ffff || off > 0xffff_ffff - clen
+        || (p.spans.len() as u64) >= 0x7fff_ffff {
+        return 0xfffd;
+    }
+    p.bytes.reserve(clen as usize);
+    var i: u64 = 0;
+    while i < clen {
+        p.bytes.push(cluster[i as usize]);
+        i = i + 1;
+    }
+    return tg_pool_insert_raw(p, h, off, clen);
+}
+
+/// Copies pool entry `old_idx` into `fresh` and returns its new pooled id.
+fn tg_pool_copy_entry(old: ^GraphemePool, old_idx: u64, fresh: ^GraphemePool) -> u32 {
+    const raw: u64 = old.spans.get(old_idx as usize);
+    const old_off: u64 = raw >> 32;
+    const len: u64 = raw & 0xffff_ffff;
+    const h: u64 = old.hashes.get(old_idx as usize);
+    const new_off: u64 = fresh.bytes.len() as u64;
+    if len > 0 {
+        fresh.bytes.reserve(len as usize);
+        var i: u64 = 0;
+        while i < len {
+            fresh.bytes.push(old.bytes.get((old_off + i) as usize));
+            i = i + 1;
+        }
+    }
+    return tg_pool_insert_raw(fresh, h, new_off, len);
+}
+
+// ---- Grid ----------------------------------------------------------------------
+
+/// Double-buffered terminal cell grid: SoA `u64` lanes, retained `next`
+/// buffer, per-row damage bitset, scissor clip stack, and a shared
+/// multi-scalar `GraphemePool`. `w`/`h` are Upstream's `cols`/`rows` (kept under
+/// the pre-P2.2 names for backward compatibility).
+pub struct Grid {
+    pub w: u32,
+    pub h: u32,
+    // `front` lanes are public so scroll.craft (P12.2) can port Upstream's
+    // namespace-internal `ts_shift_front` front-buffer shift; mutate only
+    // through the grid/scroll APIs to keep damage tracking correct.
+    pub front_a: vec.Vec(u64),
+    pub front_b: vec.Vec(u64),
+    // `next` lanes are public so draw.craft (P2.3) can port Upstream's
+    // namespace-internal drawing primitives; mutate only through the draw
+    // API or `set_lanes`/`clear` to keep damage tracking correct.
+    pub next_a: vec.Vec(u64),
+    pub next_b: vec.Vec(u64),
+    cell_cap: u64,
+    generation: u64,
+    painted: vec.Vec(u64),
+    // Public for scroll.craft (P12.2): Upstream's scroll search reads the
+    // committed row hashes (`g.front_hashes`) directly; write only via
+    // `commit`/`commit_row`/`invalidate`/`resize`.
+    pub front_hashes: vec.Vec(u64),
+    row_damage: vec.Vec(u64),
+    clip: area.Area,
+    clips: vec.Vec(area.Area),
+    clip_depth: u64,
+    pub pool: GraphemePool,
+    cursor_col: u64,
+    cursor_row: u64,
+    cursor_visible: bool,
+    glyphs: sc.Glyphs,
+    links: vec.Vec(text.String),
+    link_gen: u64,
+}
+
+fn filled_u64(n: u64, v: u64) -> vec.Vec(u64) {
+    return vec.Vec(u64).filled(n as usize, v);
+}
+
+/// Creates a double-buffered `cols x rows` grid (each dimension clamped to
+/// GRID_MAX_DIM) initialized to blanks with clean damage bits and 32
+/// pre-reserved scissor stack slots.
+pub fn Grid.new(cols: u32, rows: u32) -> Grid {
+    const c: u32 = if cols > GRID_MAX_DIM { GRID_MAX_DIM } else { cols };
+    const r: u32 = if rows > GRID_MAX_DIM { GRID_MAX_DIM } else { rows };
+    const total: u64 = (c as u64) * (r as u64);
+    var g: Grid = Grid {
+        w: c,
+        h: r,
+        front_a: filled_u64(total, cm.BLANK_A),
+        front_b: filled_u64(total, cm.BLANK_B),
+        next_a: filled_u64(total, cm.BLANK_A),
+        next_b: filled_u64(total, cm.BLANK_B),
+        cell_cap: total,
+        generation: 1,
+        painted: filled_u64(r as u64, 0),
+        front_hashes: filled_u64(r as u64, 0),
+        row_damage: filled_u64(damage_words(r as u64), 0),
+        clip: area.Area { x: 0, y: 0, w: c as u16, h: r as u16 },
+        clips: vec.Vec(area.Area).new(),
+        clip_depth: 0,
+        pool: new_pool(),
+        cursor_col: 0,
+        cursor_row: 0,
+        cursor_visible: false,
+        glyphs: sc.Glyphs.Octant,
+        links: vec.Vec(text.String).new(),
+        link_gen: 0,
+    };
+    g.clips.reserve(32);
+    return g;
+}
+
+// ---- cell access --------------------------------------------------------------
+
+/// The pending (`next`) cell at `(col, row)`; out of bounds yields blank.
+pub fn Grid.cell(self: ref Grid, col: u32, row: u32) -> cm.Cell {
+    if col >= self.w || row >= self.h {
+        return cm.blank_cell();
+    }
+    const idx: usize = (row as usize) * (self.w as usize) + (col as usize);
+    return cm.Cell { a: self.next_a.get(idx), b: self.next_b.get(idx) };
+}
+
+/// The committed (`front`) cell at `(col, row)`; out of bounds yields blank.
+pub fn Grid.front_cell(self: ref Grid, col: u32, row: u32) -> cm.Cell {
+    if col >= self.w || row >= self.h {
+        return cm.blank_cell();
+    }
+    const idx: usize = (row as usize) * (self.w as usize) + (col as usize);
+    return cm.Cell { a: self.front_a.get(idx), b: self.front_b.get(idx) };
+}
+
+pub fn Grid.cell_width(self: ref Grid, col: u32, row: u32) -> u8 {
+    if col >= self.w || row >= self.h {
+        return 0;
+    }
+    const idx: usize = (row as usize) * (self.w as usize) + (col as usize);
+    return cm.unpack_width(self.next_a.get(idx));
+}
+
+pub fn Grid.cell_style(self: ref Grid, col: u32, row: u32) -> cm.Style {
+    if col >= self.w || row >= self.h {
+        return cm.default_style();
+    }
+    const idx: usize = (row as usize) * (self.w as usize) + (col as usize);
+    return cm.unpack_style(self.next_a.get(idx), self.next_b.get(idx));
+}
+
+/// Owned text of the cell at `(col, row)`: `""` on width-0 continuation cells,
+/// `"?"` for a stale pooled glyph index past `pool_len`, else the grapheme.
+pub fn Grid.cell_text(self: ^Grid, col: u32, row: u32) -> text.String {
+    if col >= self.w || row >= self.h {
+        return text.String.new();
+    }
+    const idx: usize = (row as usize) * (self.w as usize) + (col as usize);
+    const a: u64 = self.next_a.get(idx);
+    if cm.unpack_width(a) == 0 {
+        return text.String.new();
+    }
+    const gl: u32 = cm.unpack_glyph(a);
+    if cm.is_pooled_glyph(gl) {
+        const pidx: u64 = cm.pooled_glyph_index(gl) as u64;
+        if pidx >= pool_len(^self.pool) {
+            var q: text.String = text.String.new();
+            q.push_byte(63);
+            return q;
+        }
+        return pool_str(^self.pool, pidx);
+    }
+    var out: text.String = text.String.new();
+    out.push_char(gl as char);
+    return out;
+}
+
+/// Appends the UTF-8 encoding of cell lane `a` to `out` (writes nothing for
+/// width-0 continuation cells; `"?"` for a stale pooled index).
+pub fn Grid.write_cell_utf8(self: ^Grid, a: u64, out: ^text.String) -> void {
+    if cm.unpack_width(a) == 0 {
+        return;
+    }
+    const gl: u32 = cm.unpack_glyph(a);
+    if cm.is_pooled_glyph(gl) {
+        const pidx: u64 = cm.pooled_glyph_index(gl) as u64;
+        if pidx >= pool_len(^self.pool) {
+            out.push_byte(STALE_POOL_GLYPH as u8);
+            return;
+        }
+        const ol: (u64, u64) = pool_span_off_len(^self.pool, pidx);
+        var i: u64 = 0;
+        while i < ol.1 {
+            out.push_byte(self.pool.bytes.get((ol.0 + i) as usize));
+            i = i + 1;
+        }
+    } else {
+        out.push_char(gl as char);
+    }
+}
+
+// ---- damage tracking ----------------------------------------------------------
+
+pub fn Grid.is_row_damaged(self: ref Grid, row: u64) -> bool {
+    if row >= self.h as u64 {
+        return false;
+    }
+    const wi: u64 = row >> 6;
+    if wi >= self.row_damage.len() as u64 {
+        return false;
+    }
+    return ((self.row_damage.get(wi as usize) >> ((row & 63) as u32)) & 1) != 0;
+}
+
+pub fn Grid.mark_row_damaged(self: ^Grid, row: u64) -> void {
+    if row >= self.h as u64 {
+        return;
+    }
+    const r: usize = row as usize;
+    if self.painted.get(r) != self.generation {
+        self.painted.set(r, self.generation);
+    }
+    const wi: usize = (row >> 6) as usize;
+    const cur: u64 = self.row_damage.get(wi);
+    const next_w: u64 = cur | ((1 as u64) << ((row & 63) as u32));
+    if cur != next_w {
+        self.row_damage.set(wi, next_w);
+    }
+}
+
+pub fn Grid.mark_all_damaged(self: ^Grid) -> void {
+    if self.h == 0 {
+        return;
+    }
+    var r: usize = 0;
+    while r < self.h as usize {
+        self.painted.set(r, self.generation);
+        r = r + 1;
+    }
+    const words: usize = damage_words(self.h as u64) as usize;
+    var i: usize = 0;
+    while i + 1 < words {
+        self.row_damage.set(i, 0xffff_ffff_ffff_ffff);
+        i = i + 1;
+    }
+    if words > 0 {
+        self.row_damage.set(words - 1, tg_last_damage_mask(self.h as u64));
+    }
+}
+
+pub fn Grid.has_damage(self: ref Grid) -> bool {
+    var i: usize = 0;
+    while i < self.row_damage.len() {
+        if self.row_damage.get(i) != 0 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+pub fn Grid.damaged_row_count(self: ref Grid) -> u64 {
+    var n: u64 = 0;
+    var i: usize = 0;
+    while i < self.row_damage.len() {
+        n = n + (self.row_damage.get(i).count_ones() as u64);
+        i = i + 1;
+    }
+    return n;
+}
+
+/// Whether row `row` of `next` differs from `front`.
+pub fn Grid.row_differs(self: ref Grid, row: u64) -> bool {
+    const cols: u64 = self.w as u64;
+    if row >= self.h as u64 || cols == 0 {
+        return false;
+    }
+    const start: usize = (row * cols) as usize;
+    var c: u64 = 0;
+    while c < cols {
+        const i: usize = start + (c as usize);
+        if self.front_a.get(i) != self.next_a.get(i) || self.front_b.get(i) != self.next_b.get(i) {
+            return true;
+        }
+        c = c + 1;
+    }
+    return false;
+}
+
+fn copy_row_next_to_front(g: ^Grid, row: u64) -> void {
+    const cols: u64 = g.w as u64;
+    if cols == 0 {
+        return;
+    }
+    const start: usize = (row * cols) as usize;
+    var c: u64 = 0;
+    while c < cols {
+        const i: usize = start + (c as usize);
+        g.front_a.set(i, g.next_a.get(i));
+        g.front_b.set(i, g.next_b.get(i));
+        c = c + 1;
+    }
+}
+
+/// Copies row `row` of `next` over `front`, records its hash, clears its
+/// damage bit.
+pub fn Grid.commit_row(self: ^Grid, row: u64) -> void {
+    if row >= self.h as u64 {
+        return;
+    }
+    const h: u64 = row_hash(self, row);
+    self.front_hashes.set(row as usize, h);
+    copy_row_next_to_front(self, row);
+    const wi: usize = (row >> 6) as usize;
+    const cur: u64 = self.row_damage.get(wi);
+    self.row_damage.set(wi, cur & ~((1 as u64) << ((row & 63) as u32)));
+}
+
+/// Copies every damaged row from `next` into `front`, records its hash, and
+/// clears `row_damage`.
+pub fn Grid.commit(self: ^Grid) -> void {
+    var w_idx: usize = 0;
+    while w_idx < self.row_damage.len() {
+        var w: u64 = self.row_damage.get(w_idx);
+        if w != 0 {
+            const base_row: u64 = (w_idx as u64) * 64;
+            while w != 0 {
+                const bit: u64 = w.trailing_zeros() as u64;
+                const row: u64 = base_row + bit;
+                if row < self.h as u64 {
+                    const h: u64 = row_hash(self, row);
+                    self.front_hashes.set(row as usize, h);
+                    copy_row_next_to_front(self, row);
+                }
+                w = w & (w - 1);
+            }
+            self.row_damage.set(w_idx, 0);
+        }
+        w_idx = w_idx + 1;
+    }
+}
+
+/// P12.7 per-cell commit: copies every row whose `next` differs from `front`
+/// into `front` (recording its hash) and clears all damage bits. The per-cell
+/// encoder selects what to draw by comparing `front` against `next` cell by
+/// cell, so it commits by content too: a row whose cells changed outside the
+/// damage-marking write API (raw lane writes) still advances `front`, and a
+/// row that already matches has any stale damage bit dropped. For grids kept
+/// through the normal write API this is identical to `commit`.
+pub fn Grid.commit_per_cell(self: ^Grid) -> void {
+    var r: u64 = 0;
+    while r < self.h as u64 {
+        if self.row_differs(r) {
+            self.commit_row(r);
+        }
+        r = r + 1;
+    }
+    var w_idx: usize = 0;
+    while w_idx < self.row_damage.len() {
+        self.row_damage.set(w_idx, 0);
+        w_idx = w_idx + 1;
+    }
+}
+
+/// Drops the damage bit of every row whose `next` cells equal `front`; returns
+/// how many rows are left damaged (the rows this frame changes).
+pub fn Grid.settle_damage(self: ^Grid) -> u64 {
+    var changed: u64 = 0;
+    var w_idx: usize = 0;
+    while w_idx < self.row_damage.len() {
+        const w: u64 = self.row_damage.get(w_idx);
+        if w != 0 {
+            const base_row: u64 = (w_idx as u64) * 64;
+            var kept: u64 = w;
+            var rem: u64 = w;
+            while rem != 0 {
+                const bit: u64 = rem.trailing_zeros() as u64;
+                if self.row_differs(base_row + bit) {
+                    changed = changed + 1;
+                } else {
+                    kept = kept & ~((1 as u64) << bit);
+                }
+                rem = rem & (rem - 1);
+            }
+            if kept != w {
+                self.row_damage.set(w_idx, kept);
+            }
+        }
+        w_idx = w_idx + 1;
+    }
+    return changed;
+}
+
+/// Invalidates `front` (INVALID_CELL_A) and marks every row damaged while
+/// keeping `next` intact.
+pub fn Grid.invalidate(self: ^Grid) -> void {
+    const total: usize = (self.w as usize) * (self.h as usize);
+    var i: usize = 0;
+    while i < total {
+        self.front_a.set(i, INVALID_CELL_A);
+        i = i + 1;
+    }
+    var r: usize = 0;
+    while r < self.front_hashes.len() {
+        self.front_hashes.set(r, 0);
+        r = r + 1;
+    }
+    self.mark_all_damaged();
+}
+
+/// Debug check: every row whose cells differ between `front` and `next` has its
+/// damage bit set, and no out-of-range trailing bits are set in `row_damage`.
+pub fn Grid.verify_damage(self: ref Grid) -> bool {
+    var r: u64 = 0;
+    while r < self.h as u64 {
+        if self.row_differs(r) && !self.is_row_damaged(r) {
+            return false;
+        }
+        r = r + 1;
+    }
+    const words: usize = self.row_damage.len();
+    if words != damage_words(self.h as u64) as usize {
+        return false;
+    }
+    if words == 0 {
+        return true;
+    }
+    return (self.row_damage.get(words - 1) & ~tg_last_damage_mask(self.h as u64)) == 0;
+}
+
+/// Verifies buffer lengths, `verify_damage`, and the wide-glyph pairing
+/// invariant across `next`: `width` is `0 | 1 | 2`, and
+/// `width(c) == 2 <==> (c + 1 < cols && width(c + 1) == 0)`.
+pub fn Grid.verify_invariants(self: ref Grid) -> bool {
+    if !self.verify_damage() {
+        return false;
+    }
+    const total: u64 = (self.w as u64) * (self.h as u64);
+    if self.front_a.len() as u64 != total
+        || self.front_b.len() as u64 != total
+        || self.next_a.len() as u64 != total
+        || self.next_b.len() as u64 != total
+    {
+        return false;
+    }
+    var r: u64 = 0;
+    while r < self.h as u64 {
+        // cont_state: 0 = idle, 1 = must see continuation, 2 = extra continuations.
+        var c: u64 = 0;
+        var cont_state: u8 = 0;
+        var row_ok: bool = true;
+        while c < self.w as u64 {
+            const a: u64 = self.next_a.get(((r * (self.w as u64)) + c) as usize);
+            const w: u8 = cm.unpack_width(a);
+            if w == 0 && cm.unpack_glyph(a) == 0 {
+                if cont_state != 0 {
+                    cont_state = 2;
+                } else {
+                    row_ok = false;
+                    break;
+                }
+            } else if cont_state == 1 {
+                row_ok = false;
+                break;
+            } else if w == 1 {
+                cont_state = 0;
+            } else if w == 2 && c + 1 < self.w as u64 {
+                cont_state = 1;
+            } else {
+                row_ok = false;
+                break;
+            }
+            c = c + 1;
+        }
+        if !row_ok || cont_state == 1 {
+            return false;
+        }
+        r = r + 1;
+    }
+    return true;
+}
+
+// ---- clip stack and cursor ---------------------------------------------------
+
+pub fn Grid.clip_rect(self: ref Grid) -> area.Area {
+    return self.clip;
+}
+
+/// Pushes `r` intersected with the current clip (reserved slots: no allocation
+/// up to the pre-reserved depth).
+pub fn Grid.push_clip(self: ^Grid, r: area.Area) -> void {
+    if (self.clip_depth as usize) < self.clips.len() {
+        self.clips.set(self.clip_depth as usize, self.clip);
+    } else {
+        self.clips.push(self.clip);
+    }
+    self.clip_depth = self.clip_depth + 1;
+    self.clip = cm.rect_intersect(self.clip, r);
+}
+
+pub fn Grid.pop_clip(self: ^Grid) -> void {
+    if self.clip_depth > 0 {
+        self.clip_depth = self.clip_depth - 1;
+        self.clip = self.clips.get(self.clip_depth as usize);
+    }
+}
+
+pub fn Grid.reset_clips(self: ^Grid) -> void {
+    self.clip_depth = 0;
+    self.clips.clear();
+    self.clip = area.Area { x: 0, y: 0, w: self.w as u16, h: self.h as u16 };
+}
+
+pub fn Grid.set_cursor(self: ^Grid, col: u32, row: u32, visible: bool) -> void {
+    self.cursor_col = col as u64;
+    self.cursor_row = row as u64;
+    self.cursor_visible = visible;
+}
+
+pub fn Grid.hide_cursor(self: ^Grid) -> void {
+    self.cursor_visible = false;
+}
+
+/// The glyph set this grid draws with (Upstream reads `g.glyphs` in the widget
+/// rasterizers). Added in P5.3.
+pub fn Grid.glyph_mode(self: ref Grid) -> sc.Glyphs {
+    return self.glyphs;
+}
+
+/// Sets the glyph set (P5.3: demos switch to `Glyphs.Ascii` to exercise the
+/// widgets' ASCII fallbacks; the runtime sets it from terminal capabilities
+/// in P12).
+pub fn Grid.set_glyph_mode(self: ^Grid, mode: sc.Glyphs) -> void {
+    self.glyphs = mode;
+}
+
+/// The pending hardware cursor `(col, row, visible)`. Added in P5.3 so the
+/// widget demo can assert `paint_input`'s cursor placement.
+pub fn Grid.cursor(self: ref Grid) -> (u64, u64, bool) {
+    return (self.cursor_col, self.cursor_row, self.cursor_visible);
+}
+
+// ---- clear and resize ---------------------------------------------------------
+
+/// Blanks the whole `next` buffer in place (no reallocation), resets the clip
+/// stack, and marks every row damaged. Deviation: Upstream's `clear` blanks only
+/// rows painted in the current generation; this port blanks everything so the
+/// pre-P2.2 `clear()` contract (a full reset before drawing) is preserved.
+pub fn Grid.clear(self: ^Grid) -> void {
+    const total: usize = (self.w as usize) * (self.h as usize);
+    var i: usize = 0;
+    while i < total {
+        self.next_a.set(i, cm.BLANK_A);
+        self.next_b.set(i, cm.BLANK_B);
+        i = i + 1;
+    }
+    self.clip = area.Area { x: 0, y: 0, w: self.w as u16, h: self.h as u16 };
+    self.clip_depth = 0;
+    self.clips.clear();
+    self.mark_all_damaged();
+    if self.generation == 0xffff_ffff_ffff_ffff {
+        self.painted = filled_u64(self.h as u64, 0);
+        self.generation = 1;
+    } else {
+        self.generation = self.generation + 1;
+    }
+}
+
+/// Resizes to `cols x rows`, retaining overlapping `next` cells (blanking any
+/// wide glyph split by a narrower right edge), invalidating `front`, resetting
+/// clips, clamping the cursor, and compacting the pool.
+pub fn Grid.resize(self: ^Grid, cols: u32, rows: u32) -> void {
+    const nc: u32 = if cols > GRID_MAX_DIM { GRID_MAX_DIM } else { cols };
+    const nr: u32 = if rows > GRID_MAX_DIM { GRID_MAX_DIM } else { rows };
+    const old_cols: u32 = self.w;
+    const old_rows: u32 = self.h;
+    const total: u64 = (nc as u64) * (nr as u64);
+
+    // New `next`: overlap-copy of the old `next`, blanks elsewhere.
+    var new_na: vec.Vec(u64) = filled_u64(total, cm.BLANK_A);
+    var new_nb: vec.Vec(u64) = filled_u64(total, cm.BLANK_B);
+    const copy_cols: u32 = if old_cols < nc { old_cols } else { nc };
+    const copy_rows: u32 = if old_rows < nr { old_rows } else { nr };
+    if copy_cols > 0 {
+        var r: u32 = 0;
+        while r < copy_rows {
+            var c: u32 = 0;
+            while c < copy_cols {
+                const src: usize = (r as usize) * (old_cols as usize) + (c as usize);
+                const dst: usize = (r as usize) * (nc as usize) + (c as usize);
+                new_na.set(dst, self.next_a.get(src));
+                new_nb.set(dst, self.next_b.get(src));
+                c = c + 1;
+            }
+            r = r + 1;
+        }
+        // Blank a wide glyph split by a narrower right edge.
+        if nc < old_cols {
+            var r2: u32 = 0;
+            while r2 < copy_rows {
+                const new_base: usize = (r2 as usize) * (nc as usize);
+                const edge_a: u64 = self.next_a.get((r2 as usize) * (old_cols as usize) + (nc as usize));
+                const last_a: u64 = new_na.get(new_base + (nc as usize) - 1);
+                if cm.unpack_width(edge_a) == 0 || cm.unpack_width(last_a) == 2 {
+                    var k: u32 = nc;
+                    while k > 0 {
+                        k = k - 1;
+                        const kw: u8 = cm.unpack_width(new_na.get(new_base + (k as usize)));
+                        new_na.set(new_base + (k as usize), cm.BLANK_A);
+                        new_nb.set(new_base + (k as usize), cm.BLANK_B);
+                        if kw != 0 {
+                            break;
+                        }
+                    }
+                }
+                r2 = r2 + 1;
+            }
+        }
+    }
+
+    // New `front`: fully invalidated.
+    var front_a: vec.Vec(u64) = filled_u64(total, INVALID_CELL_A);
+    var front_b: vec.Vec(u64) = filled_u64(total, cm.BLANK_B);
+
+    self.next_a = new_na;
+    self.next_b = new_nb;
+    self.front_a = front_a;
+    self.front_b = front_b;
+    self.w = nc;
+    self.h = nr;
+    self.cell_cap = total;
+    self.generation = 1;
+    self.painted = filled_u64(nr as u64, 0);
+    self.front_hashes = filled_u64(nr as u64, 0);
+    self.row_damage = filled_u64(damage_words(nr as u64), 0);
+    self.mark_all_damaged();
+    self.clip = area.Area { x: 0, y: 0, w: nc as u16, h: nr as u16 };
+    self.clip_depth = 0;
+    self.clips.clear();
+    if nc == 0 {
+        self.cursor_col = 0;
+    } else if self.cursor_col >= (nc as u64) {
+        self.cursor_col = (nc as u64) - 1;
+    }
+    if nr == 0 {
+        self.cursor_row = 0;
+    } else if self.cursor_row >= (nr as u64) {
+        self.cursor_row = (nr as u64) - 1;
+    }
+    self.compact_pool();
+}
+
+// ---- low-level writes ---------------------------------------------------------
+
+/// Writes raw lanes at `(col, row)` (no clipping) and marks the row damaged.
+pub fn Grid.set_lanes(self: ^Grid, col: u32, row: u32, a: u64, b: u64) -> void {
+    if col >= self.w || row >= self.h {
+        return;
+    }
+    const idx: usize = (row as usize) * (self.w as usize) + (col as usize);
+    self.next_a.set(idx, a);
+    self.next_b.set(idx, b);
+    self.mark_row_damaged(row as u64);
+}
+
+/// Writes `ch` with `style` at `(col, row)` (no clipping); the Upstream `put_char`
+/// primitive minus the clip-stack application (callers push clips themselves).
+pub fn Grid.put_char(self: ^Grid, col: u32, row: u32, ch: u32, style: cm.Style) -> void {
+    const a: u64 = cm.pack_cell_a(ch, style.attr, 1);
+    const b: u64 = cm.pack_cell_b(style.fg, style.bg);
+    self.set_lanes(col, row, a, b);
+}
+
+/// Writes `v` in decimal right-aligned in `w` cells from `(col, row)`, padding
+/// with blanks in `style`; every digit lands even when `v` is wider than `w`.
+/// Returns the column after the last digit.
+pub fn Grid.put_u64(self: ^Grid, col: u32, row: u32, w: u32, v: u64, style: cm.Style) -> u32 {
+    const len: u32 = decimal_len(v);
+    const pad: u32 = if len < w { w - len } else { 0 };
+    const cy0: u32 = self.clip.y as u32;
+    const cy1: u32 = cy0 + (self.clip.h as u32);
+    const cx0: u32 = self.clip.x as u32;
+    const cx1: u32 = cx0 + (self.clip.w as u32);
+    if row >= cy0 && row < cy1 && cx0 < cx1 && col < cx1 {
+        var k: u32 = 0;
+        while k < pad {
+            if col + k < cx1 {
+                self.put_char(col + k, row, 32, style);
+            }
+            k = k + 1;
+        }
+        var d: u32 = 0;
+        while d < len {
+            const digit: u64 = (v / pow10(len - 1 - d)) % 10;
+            if col + pad + d < cx1 {
+                self.put_char(col + pad + d, row, (48 + digit) as u32, style);
+            }
+            d = d + 1;
+        }
+    }
+    return tg_sat_add(tg_sat_add(col as u64, pad as u64), len as u64) as u32;
+}
+
+// ---- links --------------------------------------------------------------------
+
+/// The link of cell lane `a`: its slot in `Grid.links`, or 0.
+pub fn cell_link(a: u64) -> u64 {
+    return (a >> FLAGS_SHIFT) & LINK_MASK;
+}
+
+/// Rollover counter for the link table.
+pub fn Grid.link_generation(self: ref Grid) -> u64 {
+    return self.link_gen;
+}
+
+/// Number of link slots in the table (slots are one-based). Added in P12.3
+/// for the diff encoder's OSC 8 path; the table itself stays module-private.
+pub fn Grid.link_count(self: ref Grid) -> u64 {
+    return self.links.len() as u64;
+}
+
+/// The sanitized URL of link slot `slot` (one-based, from `link_slot`); `""`
+/// for slot 0 or an out-of-range slot. Added in P12.3 for the diff encoder's
+/// OSC 8 path.
+pub fn Grid.link_url(a: lifetime, self: ref(a, Grid), slot: u64) -> str(a) {
+    if slot == 0 || slot > self.links.len() as u64 {
+        return "";
+    }
+    const maybe: Option(ref text.String) = self.links.at((slot - 1) as usize);
+    match maybe {
+        Some(s) => { return s.as_str(); }
+        None => { return ""; }
+    }
+}
+/// The slot of `url` in the link table, added when new. Returns 0 when `url` is
+/// empty, or when it sanitizes to empty. Upstream sanitizes OSC-8 URLs against
+/// terminal hazards (the upstream sanitize, task P2.4): a URL carrying any
+/// `is_term_hazard` scalar or invalid UTF-8 is stored as its cleaned copy
+/// (hazards and invalid bytes dropped); clean URLs are stored verbatim.
+pub fn Grid.link_slot(self: ^Grid, url: str) -> u64 {
+    if url.len == 0 {
+        return 0;
+    }
+    var cleaned_owned: text.String = text.String.new();
+    var cleaned: str = url;
+    if san.has_term_hazard(url) {
+        san.push_clean_url(^cleaned_owned, url);
+        if cleaned_owned.len() == 0 {
+            return 0;
+        }
+        cleaned = cleaned_owned.as_str();
+    }
+    var i: usize = 0;
+    while i < self.links.len() {
+        const maybe: Option(ref text.String) = self.links.at(i);
+        match maybe {
+            Some(s) => {
+                if s.as_str() == cleaned {
+                    return (i + 1) as u64;
+                }
+            }
+            None => {}
+        }
+        i = i + 1;
+    }
+    if self.links.len() == 0x3fff {
+        self.links.clear();
+        self.link_gen = self.link_gen + 1;
+        var j: usize = 0;
+        const total: usize = (self.w as usize) * (self.h as usize);
+        const keep: u64 = ~(LINK_MASK << FLAGS_SHIFT);
+        while j < total {
+            self.next_a.set(j, self.next_a.get(j) & keep);
+            j = j + 1;
+        }
+        self.invalidate();
+    }
+    var owned: text.String = text.String.new();
+    owned.push_str(cleaned);
+    self.links.push(owned);
+    return self.links.len() as u64;
+}
+
+/// Stamps hyperlink `slot` (from `link_slot`, or 0 to clear) onto `width` cells
+/// starting at `(col, row)`, clipped to the active scissor rectangle and grid
+/// bounds. Out-of-range slots clear the link bits; marks `row` damaged when any
+/// cell changes.
+pub fn Grid.set_link(self: ^Grid, col: u32, row: u32, width: u32, slot: u64) -> void {
+    if width == 0 {
+        return;
+    }
+    const cy0: u64 = self.clip.y as u64;
+    const cy1: u64 = min_u64(cy0 + (self.clip.h as u64), self.h as u64);
+    if row as u64 < cy0 || row as u64 >= cy1 {
+        return;
+    }
+    const cx0: u64 = self.clip.x as u64;
+    const cx1: u64 = min_u64(cx0 + (self.clip.w as u64), self.w as u64);
+    const end: u64 = tg_sat_add(col as u64, width as u64);
+    const lo: u64 = if col as u64 > cx0 { col as u64 } else { cx0 };
+    const hi: u64 = min_u64(end, cx1);
+    if lo >= hi {
+        return;
+    }
+    const keep: u64 = ~(LINK_MASK << FLAGS_SHIFT);
+    const eff: u64 = if slot <= LINK_MASK && slot <= self.links.len() as u64 { slot } else { 0 };
+    const bits: u64 = eff << FLAGS_SHIFT;
+    const base: u64 = (row as u64) * (self.w as u64);
+    var dirty: bool = false;
+    var c: u64 = lo;
+    while c < hi {
+        const idx: usize = (base + c) as usize;
+        const oa: u64 = self.next_a.get(idx);
+        const na: u64 = (oa & keep) | bits;
+        if na != oa {
+            self.next_a.set(idx, na);
+            dirty = true;
+        }
+        c = c + 1;
+    }
+    if dirty {
+        self.mark_row_damaged(row as u64);
+    }
+}
+
+// ---- pool compaction ----------------------------------------------------------
+
+/// Normalizes a stale pooled lane-`a` word: `width == 0` continuations clear
+/// their glyph to `0`; `width >= 1` becomes a 1-column `?`, preserving `attr`
+/// and `flags`.
+fn tg_sanitize_stale_word(a: u64) -> u64 {
+    const mask: u64 = GLYPH_MASK | (WIDTH_MASK << WIDTH_SHIFT);
+    if cm.unpack_width(a) == 0 {
+        return a & ~mask;
+    }
+    return (a & ~mask) | 63 | (1 << WIDTH_SHIFT);
+}
+
+/// Replaces a stale pooled cell: `width == 0` continuations clear their glyph
+/// keeping `bg`; `width >= 1` becomes a 1-column `?`, blanking any trailing
+/// `width == 0` continuations on the same row (and any immediately preceding
+/// `width == 2` head when `width == 3`) while preserving `bg`. Exported for
+/// draw.craft's `put_lanes` normalization (P2.3).
+pub fn tg_sanitize_stale_cell(lane_a: ^vec.Vec(u64), lane_b: ^vec.Vec(u64), cols: u64, i: u64, a: u64) -> void {
+    const w: u8 = cm.unpack_width(a);
+    lane_a.set(i as usize, tg_sanitize_stale_word(a));
+    if w >= 2 && cols > 0 {
+        const row_start: u64 = (i / cols) * cols;
+        if w == 3 && i > row_start {
+            const prev: u64 = i - 1;
+            if cm.unpack_width(lane_a.get(prev as usize)) == 2 {
+                lane_a.set(prev as usize, cm.BLANK_A);
+                if prev as usize < lane_b.len() {
+                    lane_b.set(prev as usize, lane_b.get(prev as usize) & BACKGROUND_MASK);
+                }
+            }
+        }
+        const row_end: u64 = row_start + cols;
+        const lim: u64 = min_u64(row_end, min_u64(lane_a.len() as u64, lane_b.len() as u64));
+        var k: u64 = i + 1;
+        while k < lim && cm.unpack_width(lane_a.get(k as usize)) == 0 {
+            lane_a.set(k as usize, cm.BLANK_A);
+            lane_b.set(k as usize, lane_b.get(k as usize) & BACKGROUND_MASK);
+            k = k + 1;
+        }
+    }
+}
+
+/// Remaps pooled indices in one lane pair through `remap`, copying referenced
+/// entries into `fresh`; stale indices (`>= pool_n`) are sanitized. Returns
+/// whether anything was sanitized.
+fn tg_remap_lane(lane_a: ^vec.Vec(u64), lane_b: ^vec.Vec(u64), cols: u64, old: ^GraphemePool, remap: ^vec.Vec(u32), fresh: ^GraphemePool) -> bool {
+    const total: u64 = lane_a.len() as u64;
+    const pool_n: u64 = remap.len() as u64;
+    var sanitized: bool = false;
+    var i: u64 = 0;
+    while i < total {
+        const a: u64 = lane_a.get(i as usize);
+        if a != INVALID_CELL_A {
+            const gl: u32 = cm.unpack_glyph(a);
+            if cm.is_pooled_glyph(gl) {
+                const idx: u64 = cm.pooled_glyph_index(gl) as u64;
+                if idx < pool_n {
+                    var mapped: u32 = remap.get(idx as usize);
+                    if mapped == 0xffff_ffff {
+                        mapped = tg_pool_copy_entry(old, idx, fresh);
+                        remap.set(idx as usize, mapped);
+                    }
+                    lane_a.set(i as usize, (a & ~GLYPH_MASK) | (mapped as u64));
+                } else {
+                    tg_sanitize_stale_cell(lane_a, lane_b, cols, i, a);
+                    sanitized = true;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return sanitized;
+}
+
+fn tg_lane_has_pooled(lane: ^vec.Vec(u64)) -> bool {
+    const total: u64 = lane.len() as u64;
+    var i: u64 = 0;
+    while i < total {
+        const a: u64 = lane.get(i as usize);
+        if a != INVALID_CELL_A && (a & 0x8000_0000) != 0 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tg_clear_stale_pool_lane(lane_a: ^vec.Vec(u64), lane_b: ^vec.Vec(u64), cols: u64) -> bool {
+    const total: u64 = lane_a.len() as u64;
+    var sanitized: bool = false;
+    var i: u64 = 0;
+    while i < total {
+        const a: u64 = lane_a.get(i as usize);
+        if a != INVALID_CELL_A && (a & 0x8000_0000) != 0 {
+            tg_sanitize_stale_cell(lane_a, lane_b, cols, i, a);
+            sanitized = true;
+        }
+        i = i + 1;
+    }
+    return sanitized;
+}
+
+fn tg_mark_live_lane(lane: ^vec.Vec(u64), seen: ^vec.Vec(bool), live: ^u64, has_stale: ^bool) -> void {
+    const total: u64 = lane.len() as u64;
+    const n: u64 = seen.len() as u64;
+    var i: u64 = 0;
+    while i < total {
+        const a: u64 = lane.get(i as usize);
+        if a != INVALID_CELL_A {
+            const gl: u32 = cm.unpack_glyph(a);
+            if cm.is_pooled_glyph(gl) {
+                const idx: u64 = cm.pooled_glyph_index(gl) as u64;
+                if idx >= n {
+                    *has_stale = true;
+                } else if !seen.get(idx as usize) {
+                    seen.set(idx as usize, true);
+                    *live = *live + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn tg_pool_should_compact(g: ^Grid, check_bytes: bool) -> bool {
+    const n: u64 = pool_len(^g.pool);
+    if n == 0 {
+        return tg_lane_has_pooled(^g.next_a) || tg_lane_has_pooled(^g.front_a);
+    }
+    var seen: vec.Vec(bool) = vec.Vec(bool).filled(n as usize, false);
+    var live: u64 = 0;
+    var has_stale: bool = false;
+    tg_mark_live_lane(^g.next_a, ^seen, ^live, ^has_stale);
+    tg_mark_live_lane(^g.front_a, ^seen, ^live, ^has_stale);
+    if has_stale || n > live * 2 {
+        return true;
+    }
+    if check_bytes && n > live {
+        var live_b: u64 = 0;
+        var idx: u64 = 0;
+        while idx < n {
+            if seen.get(idx as usize) {
+                live_b = live_b + (g.pool.spans.get(idx as usize) & 0xffff_ffff);
+            }
+            idx = idx + 1;
+        }
+        return (g.pool.bytes.len() as u64) > live_b * 2;
+    }
+    return false;
+}
+
+/// Compacts `g.pool` to only the multi-scalar graphemes still referenced by
+/// `next_a` or `front_a`, rewriting their pooled indices in place and replacing
+/// stale pooled indices with 1-column `?`.
+pub fn Grid.compact_pool(self: ^Grid) -> void {
+    const n: u64 = pool_len(^self.pool);
+    var front_sanitized: bool = false;
+    if n > 0 {
+        var remap: vec.Vec(u32) = vec.Vec(u32).filled(n as usize, 0xffff_ffff);
+        var fresh: GraphemePool = new_pool();
+        const _a: bool = tg_remap_lane(^self.next_a, ^self.next_b, self.w as u64, ^self.pool, ^remap, ^fresh);
+        front_sanitized = tg_remap_lane(^self.front_a, ^self.front_b, self.w as u64, ^self.pool, ^remap, ^fresh);
+        self.pool = fresh;
+    } else {
+        const _b: bool = tg_clear_stale_pool_lane(^self.next_a, ^self.next_b, self.w as u64);
+        front_sanitized = tg_clear_stale_pool_lane(^self.front_a, ^self.front_b, self.w as u64);
+    }
+    if front_sanitized && self.w > 0 {
+        var r: u32 = 0;
+        while r < self.h {
+            if self.front_a.get((r as usize) * (self.w as usize)) != INVALID_CELL_A {
+                self.front_hashes.set(r as usize, tg_row_hash_lanes(^self.front_a, ^self.front_b, self.w as u64, r as u64));
+            }
+            r = r + 1;
+        }
+    }
+}
+
+/// Compacts when total interned entries exceed `2 * live_entries` or any cell
+/// holds a stale pooled index.
+pub fn Grid.maybe_compact_pool(self: ^Grid) -> void {
+    if tg_pool_should_compact(self, false) {
+        self.compact_pool();
+    }
+}
+
+// ---- row hashes ---------------------------------------------------------------
+
+fn row_mix(h: u64, word: u64) -> u64 {
+    return (h ^ word).wrapping_mul(FNV_PRIME);
+}
+
+fn row_cell(a: u64, b: u64) -> u64 {
+    return a ^ b.wrapping_mul(GOLDEN);
+}
+
+fn row_fold(h0: u64, h1: u64, h2: u64, h3: u64) -> u64 {
+    return row_mix(row_mix(row_mix(row_mix(ROW_SEED, h0), h1), h2), h3);
+}
+
+fn tg_row_hash_lanes(lane_a: ^vec.Vec(u64), lane_b: ^vec.Vec(u64), cols: u64, row: u64) -> u64 {
+    const base: u64 = row * cols;
+    var h0: u64 = ROW_SEED;
+    var h1: u64 = ROW_SEED;
+    var h2: u64 = ROW_SEED;
+    var h3: u64 = ROW_SEED;
+    var c: u64 = 0;
+    while c < cols {
+        const i: usize = ((row * cols) + c) as usize;
+        const cell: u64 = row_cell(lane_a.get(i), lane_b.get(i));
+        if c & 3 == 0 {
+            h0 = row_mix(h0, cell);
+        } else if c & 3 == 1 {
+            h1 = row_mix(h1, cell);
+        } else if c & 3 == 2 {
+            h2 = row_mix(h2, cell);
+        } else {
+            h3 = row_mix(h3, cell);
+        }
+        c = c + 1;
+    }
+    return row_fold(h0, h1, h2, h3);
+}
+
+/// Identity of the rasterized row, independent of its position. Public for
+/// scroll.craft (P12.2): Upstream's `ts_odds` hashes changed rows with it.
+pub fn row_hash(g: ^Grid, row: u64) -> u64 {
+    return tg_row_hash_lanes(^g.next_a, ^g.next_b, g.w as u64, row);
+}
+
+// ---- backward-compatible facade (pre-P2.2 simplified API) --------------------
+
+/// The pre-P2.2 simplified cell: a scalar glyph plus opaque raw fg/bg words and
+/// an SGR attr bitmask. `Grid.get`/`set` translate to/from the two-lane storage;
+/// fg/bg are stored verbatim (the demo/encode convention: 0 = default,
+/// 1..=16 = ANSI 0..15), NOT as `PackedColor` words.
+pub struct Cell {
+    pub ch: u32,
+    pub fg: u32,
+    pub bg: u32,
+    pub attr: u16,
+}
+
+pub fn Cell.blank() -> Cell {
+    return Cell { ch: 32, fg: 0, bg: 0, attr: 0 };
+}
+
+/// Set one compat cell (no-op if out of bounds). Width 1, raw fg/bg words.
+pub fn Grid.set(self: ^Grid, x: u32, y: u32, ch: u32, fg: u32, bg: u32, attr: u16) -> void {
+    if x >= self.w || y >= self.h {
+        return;
+    }
+    const a: u64 = cm.pack_cell_a(ch, cm.Attr { bits: attr }, 1);
+    const b: u64 = (fg as u64) | ((bg as u64) << 32);
+    self.set_lanes(x, y, a, b);
+}
+
+/// Read one compat cell (blank when out of bounds).
+pub fn Grid.get(self: ref Grid, x: u32, y: u32) -> Cell {
+    if x >= self.w || y >= self.h {
+        return Cell.blank();
+    }
+    const idx: usize = (y as usize) * (self.w as usize) + (x as usize);
+    const a: u64 = self.next_a.get(idx);
+    const b: u64 = self.next_b.get(idx);
+    return Cell {
+        ch: cm.unpack_glyph(a),
+        fg: cm.unpack_fg_raw(b),
+        bg: cm.unpack_bg_raw(b),
+        attr: cm.unpack_attr(a).bits,
+    };
+}
+
+/// Draw an ASCII string at (x, y), clipping at the right/bottom edge.
+pub fn Grid.text(self: ^Grid, x: u32, y: u32, s: str, fg: u32, bg: u32, attr: u16) -> void {
+    var i: usize = 0;
+    while i < s.len {
+        const cx: u32 = x + (i as u32);
+        if cx >= self.w {
+            return;
+        }
+        self.set(cx, y, (s[i] as u32), fg, bg, attr);
+        i = i + 1;
+    }
+}
+
+/// Draw a single-cell glyph at (x, y).
+pub fn Grid.glyph(self: ^Grid, x: u32, y: u32, ch: u32, fg: u32, bg: u32, attr: u16) -> void {
+    self.set(x, y, ch, fg, bg, attr);
+}
+
+/// Fill a rectangle with one glyph.
+pub fn Grid.fill(self: ^Grid, x: u32, y: u32, w: u32, h: u32, ch: u32, fg: u32, bg: u32, attr: u16) -> void {
+    var yy: u32 = 0;
+    while yy < h {
+        var xx: u32 = 0;
+        while xx < w {
+            self.set(x + xx, y + yy, ch, fg, bg, attr);
+            xx = xx + 1;
+        }
+        yy = yy + 1;
+    }
+}
+
+// Box-drawing codepoints (U+2500 block).
+pub const BOX_H: u32 = 0x2500;
+pub const BOX_V: u32 = 0x2502;
+pub const BOX_TL: u32 = 0x250c;
+pub const BOX_TR: u32 = 0x2510;
+pub const BOX_BL: u32 = 0x2514;
+pub const BOX_BR: u32 = 0x2518;
+
+/// Draw a single-line border rectangle from (x, y) with the given size
+/// (inclusive of the border cells). Requires w >= 2 and h >= 2.
+pub fn Grid.border(self: ^Grid, x: u32, y: u32, w: u32, h: u32, fg: u32, bg: u32, attr: u16) -> void {
+    if w < 2 || h < 2 {
+        return;
+    }
+    self.glyph(x, y, BOX_TL, fg, bg, attr);
+    self.glyph(x + w - 1, y, BOX_TR, fg, bg, attr);
+    self.glyph(x, y + h - 1, BOX_BL, fg, bg, attr);
+    self.glyph(x + w - 1, y + h - 1, BOX_BR, fg, bg, attr);
+    var i: u32 = 1;
+    while i < w - 1 {
+        self.glyph(x + i, y, BOX_H, fg, bg, attr);
+        self.glyph(x + i, y + h - 1, BOX_H, fg, bg, attr);
+        i = i + 1;
+    }
+    var j: u32 = 1;
+    while j < h - 1 {
+        self.glyph(x, y + j, BOX_V, fg, bg, attr);
+        self.glyph(x + w - 1, y + j, BOX_V, fg, bg, attr);
+        j = j + 1;
+    }
+}

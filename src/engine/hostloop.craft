@@ -1,0 +1,1357 @@
+// hostloop.craft — host I/O, the flush state machine, resize/capability/ground
+// sync, and input buffering with Rx provenance for the tui engine.
+//
+// Named `hostloop.craft`, not `host.craft` (the Upstream file name): the Craft
+// build cache keys artifacts by base file name (`build/<name>.o`), and
+// `packages/terminal/src/host.craft` already owns that base — two `host.craft`
+// modules in one cache tree link stale objects (verified: alternating
+// p9_host / demo.craft builds fail without a cache clear). The demo alias
+// stays `host`.
+//
+// Port of the upstream tui/engine/host (644 lines) — the host-facing
+// half of `Runtime<Msg>`. In Upstream these are `tui`-namespace functions over
+// `Runtime<Msg>` (the upstream runtime, task P9.2 — not yet ported); this module
+// carries that state in a self-contained `Host` struct so the host loop can
+// be built and tested headless ahead of the retained runtime. P9.2's
+// `Runtime<Msg>` should embed this struct (or absorb its fields) rather than
+// re-derive them.
+//
+// Naming: this is `tui/engine/host` (upstream)'s port — NOT to be confused
+// with `packages/terminal/src/host.craft` (the POSIX FFI terminal wrapper,
+// `Term`) or Upstream's `terminal.Host` (the real TTY host, P12.6). Upstream's
+// private `HostState` (host-side resize/ground/theme/metadata tracking)
+// ports as `HostMeta`, kept as the `Host.host` field mirroring `rt.host`.
+//
+// Host I/O abstraction: Upstream's `Runtime.flush` writes through a
+// `terminal.Host` (apply modes, cursor shape, inline rows, write, is_tty).
+// The port routes that through the `HostSink` protocol (the P5.6
+// CanvasPainter seam): a headless host records writes in memory (see
+// demos/p9_host.craft); the P12.6 real terminal host will implement the
+// same protocol.
+//
+// Port notes (Upstream -> Craft), deviations:
+//   * Upstream's by-value `mut rt: Runtime<Msg>` in-out params are `self: ^Host`
+//     methods / `h: ^Host` params (Craft has no mut value params; P5.4
+//     precedent).
+//   * Upstream's `terminal.decode` / `terminal.decode_host_report` /
+//     `terminal.compact_input` map to the P6.2 `stream.Stream`
+//     (feed/next/next_host_report/pending). The port's stream is feed-driven
+//     (no clock/deadline layer — P6.2 deviation), so Upstream's `now_ns`
+//     parameters are dropped and `Host.drain_final` (final = true) stands in
+//     for the timeout-driven flush.
+//   * Trusted-report flushing: Upstream's `decode_host_report` flushes any open
+//     control string / partial sequence *before* a trusted report and drops
+//     it silently. The port's stream has no silent-flush mode; draining a
+//     Report chunk with `final = true` resolves pending incomplete sequences
+//     as `Event.Unknown` instead (see demos/p9_host.craft).
+//   * Chunk decode bounds: Upstream decodes each data chunk within
+//     `[0, chunk.end)` with that chunk's decoder (raw vs host-report). The
+//     port's stream decodes from the buffer front, so a chunk's trusted hint
+//     applies to whatever the front sequence is; chunk boundaries still
+//     govern provenance accounting (merge/dedupe/queue rules), HostSize
+//     ordering, and the report/raw distinction.
+//   * `rx` compaction: Upstream compacts the decoded prefix out of its byte
+//     buffer in place; the port keeps a shadow `text.String` log and rebuilds
+//     it without the consumed prefix (O(pending); the zero-alloc warm path is
+//     P12 territory).
+//   * `reset_hover` on an out-of-range resize: hover state belongs to
+//     the upstream settle (P9.3); the port keeps `mouse_col`/`mouse_row` and leaves
+//     the reset a TODO.
+//   * Frame encoding: Upstream's incremental diff encoder (`terminal.diff`,
+//     P12.3) is not ported; `encode_frame` renders through the simple
+//     full-frame `packages/terminal/src/encode.craft`. The encoder state the
+//     diff encoder carried (`inline`, `area`, `rows_clamped`, `note_resume`,
+//     `encoder_forget`) reduces to the `inline_on` / `inline_area` /
+//     `rows_clamped` fields plus the dirty flags.
+//   * `Ground.heard` (OKLCH ground stepping, the upstream color_caps, P12.4) is not
+//     ported (theme.craft P1.2 note): an rgb report keeps the current ground,
+//     a none report sets `follow`, and the rebuild goes through
+//     `Theme.from_ground` as-is.
+//   * `Modes.hear`: Upstream's full mode tracker (the upstream input) is not ported;
+//     the port's `Modes` keeps the `mouse`/`kitty` flags and stores the kitty
+//     flags byte from `KittyFlags` events.
+//   * `poll_host` / `open_host` need the P12.5 wake channel and the real TTY
+//     host. The resize side of `poll_host` (`apply_wait_resize`) and the
+//     deadline helpers (`left_ns`, `add_ns`, `min_deadline`, `deadline_due`)
+//     are ported; the read/wait loop and `open_host` are P12.5/P12.6.
+//   * NOT wired into lib.craft — engine-internal, consumed by path like
+//     packed/slab/metrics/flex/measure/place/scratch/text/widgets/raster/
+//     surface/hit/focus.
+
+use text = include(std/str.craft);
+use vec = include(std/vec.craft);
+use esc = include(../../terminal/src/escape.craft);
+use stream = include(../../terminal/src/stream.craft);
+use grid = include(../../terminal/src/grid.craft);
+use frame = include(../../terminal/src/encode.craft);
+use sc = include(../../terminal/src/subcell.craft);
+use san = include(../../terminal/src/sanitize.craft);
+use th = include(../theme.craft);
+use tok = include(../../tokens/src/theme.craft);
+
+// ---- metadata bit flags (the upstream runtime) ------------------------------------------------------
+
+/// Window-title metadata bit (Upstream `META_TITLE`).
+pub const META_TITLE: u8 = 1;
+/// Progress-bar metadata bit (Upstream `META_PROGRESS`).
+pub const META_PROGRESS: u8 = 2;
+/// Cursor-shape metadata bit (Upstream `META_CURSOR`).
+pub const META_CURSOR: u8 = 4;
+
+// ---- wait bits (the upstream wake) -------------------------------------------------------------------
+
+/// Wait bitmask: the terminal input descriptor is readable (or at EOF).
+pub const WAIT_INPUT: i32 = 1;
+/// Wait bitmask: a window-size change arrived (already drained).
+pub const WAIT_RESIZE: i32 = 2;
+/// Wait bitmask: the process resumed from SIGTSTP/SIGCONT (paired with
+/// WAIT_RESIZE).
+pub const WAIT_RESUMED: i32 = 16;
+
+// ---- window geometry ---------------------------------------------------------------------------
+
+/// Terminal dimensions in cells and pixels (zero where unknown). Port of
+/// Upstream's `terminal.Winsize` (the upstream terminal/host); kept local because
+/// the port's terminal `host.craft` is the FFI wrapper and carries no types.
+pub struct Winsize {
+    pub ws_row: u16,
+    pub ws_col: u16,
+    pub ws_xpixel: u16,
+    pub ws_ypixel: u16,
+}
+
+/// A cell-form `Winsize` (pixels zero), mirroring `terminal.winsize_cells`.
+pub fn winsize_cells(cols: u16, rows: u16) -> Winsize {
+    return Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
+}
+
+fn ws_eq(a: Winsize, b: Winsize) -> bool {
+    return a.ws_row == b.ws_row && a.ws_col == b.ws_col
+        && a.ws_xpixel == b.ws_xpixel && a.ws_ypixel == b.ws_ypixel;
+}
+
+// ---- Rx provenance ----------------------------------------------------------------------------
+
+/// Provenance of a contiguous `Host.rx` byte range: raw wire bytes, a
+/// host-synthesized report, or a host-resize boundary that applies pixel/mode
+/// geometry at that exact offset. Upstream: `RxChunkKind`.
+pub enum RxChunkKind {
+    Raw,
+    Report,
+    HostSize(Winsize),
+}
+
+/// A contiguous byte range or host-resize boundary in `Host.rx` sharing one
+/// provenance, so repeated feeds before draining never merge or cross
+/// boundaries. Upstream: `RxChunk`.
+pub struct RxChunk {
+    pub end: u64,
+    pub kind: RxChunkKind,
+}
+
+/// Whether two chunk kinds are data chunks with the same provenance and may
+/// merge adjacently. Upstream: `rx_same_data_kind`.
+fn rx_same_data_kind(a: RxChunkKind, b: RxChunkKind) -> bool {
+    match a {
+        RxChunkKind.Raw => {
+            match b {
+                RxChunkKind.Raw => { return true; }
+                _ => { return false; }
+            }
+        }
+        RxChunkKind.Report => {
+            match b {
+                RxChunkKind.Report => { return true; }
+                _ => { return false; }
+            }
+        }
+        RxChunkKind.HostSize(_) => { return false; }
+    }
+}
+
+/// Drops chunks whose range lies entirely past `limit`. Upstream:
+/// `rx_truncate_chunks_past`.
+fn rx_truncate_chunks_past(h: ^Host, limit: u64) -> void {
+    while h.rx_chunks.len() > 0 {
+        const last: RxChunk = h.rx_chunks.get(h.rx_chunks.len() - 1);
+        if last.end > limit {
+            h.rx_chunks.truncate(h.rx_chunks.len() - 1);
+        } else {
+            break;
+        }
+    }
+}
+
+/// Ensures a Raw chunk covers up to `limit`; `anchor` is the decoder's
+/// consumed count (Upstream `keys.observed` / `keys.cursor.at`). Upstream:
+/// `rx_fill_raw_tail`.
+fn rx_fill_raw_tail(h: ^Host, limit: u64, anchor: u64) -> void {
+    const n: usize = h.rx_chunks.len();
+    if n == 0 {
+        if limit > anchor {
+            h.rx_chunks.push(RxChunk { end: limit, kind: RxChunkKind.Raw });
+        }
+        return;
+    }
+    const last: RxChunk = h.rx_chunks.get(n - 1);
+    if last.end < limit {
+        var is_raw: bool = false;
+        match last.kind {
+            RxChunkKind.Raw => { is_raw = true; }
+            _ => {}
+        }
+        if is_raw {
+            h.rx_chunks.set(n - 1, RxChunk { end: limit, kind: RxChunkKind.Raw });
+        } else {
+            h.rx_chunks.push(RxChunk { end: limit, kind: RxChunkKind.Raw });
+        }
+    }
+}
+
+/// Whether the chunk list ends with a `HostSize` chunk for exactly `ws`
+/// covering `end`. Upstream: `rx_ends_with_host_size` (`len` is the chunk count).
+fn rx_ends_with_host_size(h: ^Host, len: u64, end: u64, ws: Winsize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    const last: RxChunk = h.rx_chunks.get((len - 1) as usize);
+    if last.end != end {
+        return false;
+    }
+    var same: bool = false;
+    match last.kind {
+        RxChunkKind.HostSize(prev) => { same = ws_eq(prev, ws); }
+        _ => { same = false; }
+    }
+    return same;
+}
+
+/// Bytes of `Host.rx` the decoder has consumed (Upstream's `keys.cursor.at` /
+/// `keys.observed`): everything fed since the last compaction except what the
+/// stream still holds unconsumed.
+fn consumed_anchor(h: ^Host) -> u64 {
+    const fed: u64 = h.rx.len() as u64;
+    const pend: u64 = h.stream.pending() as u64;
+    if pend >= fed {
+        return 0;
+    }
+    return fed - pend;
+}
+
+// ---- dimension clamps (the upstream runtime priv) ----------------------------------------------------
+
+fn clamp_cols(cols: u16) -> u16 {
+    const max_c: u16 = esc.MAX_TERM_COLS as u16;
+    if cols == 0 {
+        return 1;
+    } else if cols > max_c {
+        return max_c;
+    }
+    return cols;
+}
+
+fn clamp_rows(rows: u16) -> u16 {
+    const max_r: u16 = esc.MAX_TERM_ROWS as u16;
+    if rows == 0 {
+        return 1;
+    } else if rows > max_r {
+        return max_r;
+    }
+    return rows;
+}
+
+fn u16_from_u32(v: u32) -> u16 {
+    if v > 65535 {
+        return 65535 as u16;
+    }
+    return v as u16;
+}
+
+fn imin_u16(a: u16, b: u16) -> u16 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+// ---- host-side metadata (Upstream's private HostState) ------------------------------------------
+
+/// Host-side resize, ground-report, theme-override and metadata tracking
+/// state — Upstream's private `HostState`, kept as `Host.host` (Upstream `rt.host`).
+pub struct HostMeta {
+    pub custom_palette: bool,
+    pub seen_ground: bool,
+    pub seen_ground_light: bool,    pub seen_ground_rgb: Option(u32),
+    pub out_progress_visible: bool,
+    pub term_rows: u16,
+    pub inband_resize: bool,
+    pub host_meta_dirty: u8,
+}
+
+/// Upstream: `host_state_new`.
+pub fn HostMeta.new(term_rows: u16, host_meta_dirty: u8) -> HostMeta {
+    return HostMeta {
+        custom_palette: false,
+        seen_ground: false,
+        seen_ground_light: false,
+        seen_ground_rgb: Option.None,
+        out_progress_visible: false,
+        term_rows: term_rows,
+        inband_resize: false,
+        host_meta_dirty: host_meta_dirty,
+    };
+}
+
+// ---- capabilities / modes ----------------------------------------------------------------------
+
+/// Terminal capabilities the host sync reads (minimal stand-in for Upstream's
+/// `terminal.Caps`; the probe/mapping machinery is the upstream color_caps, P12.4).
+/// `width_method` is deliberately absent — the ported grid fixes cluster
+/// segmentation to Unicode (P2.2/P5.2), so there is no field to set.
+pub struct Caps {
+    pub color: th.ColorDepth,
+    pub glyphs: sc.Glyphs,
+    pub bce: bool,
+    pub rep: bool,
+    pub explicit_cursor_pos: bool,
+    pub kitty_keyboard: bool,
+}
+
+/// Terminal mode state the host reads/writes (minimal stand-in for Upstream's
+/// `terminal.Modes`; the full tracker lives in the upstream input, unported).
+pub struct Modes {
+    pub mouse: bool,
+    pub kitty: u8,
+}
+
+pub fn Modes.new() -> Modes {
+    return Modes { mouse: false, kitty: 0 };
+}
+
+/// Update from a decoded event (Upstream `Modes.hear`). The port tracks the
+/// kitty flags byte; other events are no-ops here.
+pub fn Modes.hear(self: ^Modes, ev: esc.Event) -> void {
+    match ev {
+        esc.Event.KittyFlags(flags) => {
+            self.kitty = (flags & 255) as u8;
+        }
+        _ => {}
+    }
+}
+
+// ---- terminal metadata writers (the upstream encode ports) -------------------------------------------
+
+/// Terminal progress state (Upstream `terminal.ProgressState`).
+pub enum ProgressState {
+    Hidden,
+    Normal(u8),
+    Error(u8),
+    Indeterminate,
+    Paused(u8),
+}
+
+/// Cursor shape (Upstream `terminal.CursorShape`).
+pub enum CursorShape {
+    Default,
+    BlockBlink,
+    Block,
+    UnderlineBlink,
+    Underline,
+    BarBlink,
+    Bar,
+}
+
+fn progress_is_hidden(p: ProgressState) -> bool {
+    match p {
+        ProgressState.Hidden => { return true; }
+        _ => { return false; }
+    }
+}
+
+fn clamp_pct(p: u8) -> u32 {
+    if p > 100 {
+        return 100;
+    }
+    return p as u32;
+}
+
+/// Appends OSC 2 (window title) with `title` sanitized, terminated by ST
+/// (Upstream `write_title`; sanitization via P2.4 `push_sanitized`).
+pub fn write_title(out: ^text.String, title: str) -> void {
+    out.push_str("\x1b]2;");
+    san.push_sanitized(out, title, false);
+    out.push_byte(27);
+    out.push_byte(92);
+}
+
+/// Appends OSC 9;4 progress state and percentage (`0..100` on the wire),
+/// terminated by ST (Upstream `write_progress`; percentages clamp to 100).
+pub fn write_progress(out: ^text.String, state: ProgressState) -> void {
+    var st: u32 = 0;
+    var pct: u32 = 0;
+    match state {
+        ProgressState.Hidden => {}
+        ProgressState.Normal(p) => { st = 1; pct = clamp_pct(p); }
+        ProgressState.Error(p) => { st = 2; pct = clamp_pct(p); }
+        ProgressState.Indeterminate => { st = 3; }
+        ProgressState.Paused(p) => { st = 4; pct = clamp_pct(p); }
+    }
+    out.push_str("\x1b]9;4;");
+    frame.push_u32(out, st);
+    out.push_byte(59);
+    frame.push_u32(out, pct);
+    out.push_byte(27);
+    out.push_byte(92);
+}
+
+/// Appends DECSCUSR (`CSI <code> SP q`), `0..6` in `CursorShape` order
+/// (Upstream `write_cursor_shape`).
+pub fn write_cursor_shape(out: ^text.String, shape: CursorShape) {
+    var code: u32 = 0;
+    match shape {
+        CursorShape.Default => { code = 0; }
+        CursorShape.BlockBlink => { code = 1; }
+        CursorShape.Block => { code = 2; }
+        CursorShape.UnderlineBlink => { code = 3; }
+        CursorShape.Underline => { code = 4; }
+        CursorShape.BarBlink => { code = 5; }
+        CursorShape.Bar => { code = 6; }
+    }
+    out.push_str("\x1b[");
+    frame.push_u32(out, code);
+    out.push_byte(32);
+    out.push_byte(113);
+}
+
+// ---- flush state machine ------------------------------------------------------------------------
+
+/// One step of the inline/flush state machine. Upstream: `FlushAction`.
+pub enum FlushAction {
+    Grow(u16),
+    Write(u64, u64),
+    Shrink(u16),
+    Done,
+}
+
+/// The host output seam (Upstream's `terminal.Host` surface used by
+/// `Runtime.flush`): apply pending modes, cursor shape, inline rows, write,
+/// is_tty. A headless host records writes in memory (demos/p9_host.craft);
+/// the P12.6 real terminal host will implement the same protocol.
+pub protocol HostSink(V: type) {
+    fn sink_write(self: ^V, data: str) -> bool;
+    fn sink_apply_modes(self: ^V) -> bool;
+    fn sink_set_cursor_shape(self: ^V, shape: CursorShape) -> bool;
+    fn sink_set_inline_rows(self: ^V, rows: u16) -> bool;
+    fn sink_inline_rows(self: ^V) -> u16;
+    fn sink_inline_cap(self: ^V) -> u16;
+    fn sink_is_tty(self: ^V) -> bool;
+}
+
+// ---- the host state ----------------------------------------------------------------------------
+
+/// The host-loop state: everything `engine/host` (upstream) operates on. Upstream
+/// splits this across `Runtime<Msg>` (P9.2) and its private `HostState`; the
+/// fields keep Upstream's names where they are unambiguous. Engine-internal:
+/// consumed by path like the other `src/engine` modules, not wired into
+/// lib.craft.
+pub struct Host {
+    // -- geometry --
+    pub cols: u16,
+    pub rows: u16,
+    /// Inline row limit (0 = full-screen / alt screen). Upstream `rt.inline_rows`.
+    pub inline_rows: u16,
+    /// Whether the requested rows exceeded `MAX_TERM_ROWS`. Upstream's
+    /// `enc.rows_clamped` (the port's frame encoder carries no state).
+    pub rows_clamped: bool,
+    // -- render state --
+    pub grid: grid.Grid,
+    pub dirty: bool,
+    pub layout_dirty: bool,
+    // -- capabilities / theme --
+    pub caps: Caps,
+    /// The caps snapshot the encoder-visible flags were last synced from
+    /// (Upstream reads `rt.enc.bce/rep/explicit_cursor_pos`; the port's simple
+    /// encoder has no such state, so the snapshot stands in).
+    pub applied: Caps,
+    pub mode: tok.Theme,
+    pub ground: th.Ground,
+    pub theme: th.Theme,
+    pub modes: Modes,
+    // -- window metadata --
+    pub title: text.String,
+    pub progress: ProgressState,
+    pub cursor_shape: CursorShape,
+    pub meta_dirty: u8,
+    /// Upstream's `rt.host_cursor_dirty`.
+    pub cursor_dirty: bool,
+    // -- flush state machine --
+    pub out: text.String,
+    pub out_flushed: bool,
+    pub out_written_from: u64,
+    pub out_cursor_end: u64,
+    pub out_inline_rows: u16,
+    pub out_has_progress: bool,
+    pub out_meta_mask: u8,
+    pub pending_inline_rows: u16,
+    pub host_progress_active: bool,
+    pub frame_count: u64,
+    /// Encoder inline mode (Upstream's `enc.inline`).
+    pub inline_on: bool,
+    /// Encoder inline-area rows (Upstream's `enc.area`).
+    pub inline_area: u16,
+    // -- host-side tracking --
+    /// Upstream's `rt.host` (HostState).
+    pub host: HostMeta,
+    // -- input buffering (Rx provenance) --
+    /// Shadow log of the stream's unconsumed bytes plus any consumed-but-not
+    /// -yet-compacted prefix; chunk offsets index this log.
+    pub rx: text.String,
+    pub rx_chunks: vec.Vec(RxChunk),
+    pub stream: stream.Stream,
+    pub pending_resumed: bool,
+    // -- mouse tracking (resize hover reset; hover itself is P9.3 settle) --
+    pub mouse_col: i32,
+    pub mouse_row: i32,
+}
+
+/// Creates the host state for a `cols x rows` terminal. `alt_screen` selects
+/// full-screen vs inline mode; `inline_pref` is the configured inline row
+/// count (0 = the default 12). Upstream's `Runtime.new` RunConfig fields
+/// (`mouse`, `kitty`, `title`, `init_cap`) arrive with P9.2.
+pub fn Host.new(
+    cols: u16,
+    rows: u16,
+    alt_screen: bool,
+    inline_pref: u16,
+    caps: Caps,
+    mode: tok.Theme,
+) -> Host {
+    const c: u16 = clamp_cols(cols);
+    const r0: u16 = clamp_rows(rows);
+    const inline: bool = !alt_screen;
+    const inline_limit: u16 = resolve_inline_rows(alt_screen, inline_pref);
+    var r: u16 = r0;
+    if inline && r0 > inline_limit {
+        r = inline_limit;
+    } else {
+        r = r0;
+    }
+    var g: grid.Grid = grid.Grid.new(c as u32, r as u32);
+    g.set_glyph_mode(caps.glyphs);
+    var area: u16 = 0;
+    if !alt_screen {
+        area = r;
+    }
+    return Host {
+        cols: c,
+        rows: r,
+        inline_rows: inline_limit,
+        rows_clamped: (rows as u32) > esc.MAX_TERM_ROWS,
+        grid: g,
+        dirty: true,
+        layout_dirty: true,
+        caps: caps,
+        applied: caps,
+        mode: mode,
+        ground: th.Ground.none(),
+        theme: th.Theme.from(mode, caps.color),
+        modes: Modes.new(),
+        title: text.String.new(),
+        progress: ProgressState.Hidden,
+        cursor_shape: CursorShape.Default,
+        meta_dirty: 0,
+        cursor_dirty: false,
+        out: text.String.new(),
+        out_flushed: true,
+        out_written_from: 0,
+        out_cursor_end: 0,
+        out_inline_rows: 0,
+        out_has_progress: false,
+        out_meta_mask: 0,
+        pending_inline_rows: 0,
+        host_progress_active: false,
+        frame_count: 0,
+        inline_on: !alt_screen,
+        inline_area: area,
+        host: HostMeta.new(r0, 0),
+        rx: text.String.new(),
+        rx_chunks: vec.Vec(RxChunk).new(),
+        stream: stream.Stream.new(),
+        pending_resumed: false,
+        mouse_col: -1,
+        mouse_row: -1,
+    };
+}
+
+// ---- resize / capability / ground sync -----------------------------------------------------------
+
+/// Resizes the grid and invalidates the frame for a full redraw. When
+/// `resumed` is true (after `SIGTSTP`/`SIGCONT`) Upstream calls
+/// `Encoder.note_resume()`; the port's frame encoder is stateless, so the
+/// dirty flags carry the repaint. Upstream: `resize_runtime` (priv).
+pub fn Host.resize_runtime(self: ^Host, cols: u16, rows: u16, rows_clamped: bool, resumed: bool) -> void {
+    const c: u16 = clamp_cols(cols);
+    const r0: u16 = clamp_rows(rows);
+    var r: u16 = r0;
+    if self.inline_rows > 0 && r0 > self.inline_rows {
+        r = self.inline_rows;
+    }
+    self.cols = c;
+    self.rows = r;
+    self.host.term_rows = r0;
+    // Upstream: reset_hover when the mouse sits outside the new bounds. Hover
+    // state belongs to the upstream settle (P9.3); the mouse position is kept and
+    // the reset is a TODO there.
+    self.grid.resize(c as u32, r as u32);
+    if self.inline_rows > 0 {
+        // Upstream: terminal.inline_area(enc, r) — the inline area tracks rows.
+        self.inline_area = r;
+    }
+    self.rows_clamped = rows_clamped;
+    // Upstream: resumed -> enc.note_resume(); otherwise terminal.encoder_forget.
+    // The port's encoder carries no tracked state; `dirty` forces the redraw.
+    self.dirty = true;
+    self.layout_dirty = true;
+}
+
+/// Applies an inbound or host-reported resize, mirroring `terminal.Screen`'s
+/// `sc_resized`: ignores `0x0` unless `resumed`, deduplicates matching
+/// host/in-band resizes, and repaints on resume. Upstream: `apply_resize_event`.
+pub fn Host.apply_resize_event(self: ^Host, cols: u32, rows: u32, inband: bool, resumed: bool) -> void {
+    if cols > 0 && rows > 0 {
+        const clamped: bool = rows > esc.MAX_TERM_ROWS;
+        const cc: u16 = clamp_cols(u16_from_u32(cols));
+        const rr: u16 = clamp_rows(u16_from_u32(rows));
+        if cc != self.cols || rr != self.host.term_rows {
+            self.resize_runtime(cc, rr, clamped, resumed);
+            self.host.inband_resize = inband;
+        } else if inband && !resumed {
+            self.rows_clamped = clamped;
+            self.host.inband_resize = true;
+        } else if resumed || !self.host.inband_resize {
+            self.resize_runtime(cc, rr, clamped, resumed);
+            if inband {
+                self.host.inband_resize = true;
+            }
+        }
+    } else if resumed {
+        const cur_c: u16 = self.cols;
+        var cur_r: u16 = self.rows;
+        if self.host.term_rows > 0 {
+            cur_r = self.host.term_rows;
+        }
+        self.resize_runtime(cur_c, cur_r, self.rows_clamped, true);
+    }
+}
+
+/// Applies an inbound resize directly (Upstream's `Runtime.resize` ->
+/// `host_resize`): clears the in-band flag, consumes `pending_resumed`, and
+/// resizes with the clamped-row flag.
+pub fn Host.host_resize(self: ^Host, cols: u16, rows: u16) -> void {
+    self.host.inband_resize = false;
+    const res: bool = self.pending_resumed;
+    self.pending_resumed = false;
+    const clamped: bool = (rows as u32) > esc.MAX_TERM_ROWS;
+    self.resize_runtime(cols, rows, clamped, res);
+}
+
+/// Syncs the cached cell-pixel geometry from a host-queried `Winsize` (used
+/// on startup, when `wait_host` drains `SIGWINCH` directly, and for external
+/// callers). Upstream routes through `terminal.note_host_resize` +
+/// `Modes.hear`; the port's stream carries the geometry in `form`, and the
+/// pixel dims apply only when known.
+pub fn Host.note_host_size(self: ^Host, ws: Winsize) -> void {
+    if ws.ws_col > 0 && ws.ws_row > 0 {
+        if ws.ws_xpixel > 0 && ws.ws_ypixel > 0 {
+            self.stream.form.w = (ws.ws_xpixel as u32) / (ws.ws_col as u32);
+            self.stream.form.h = (ws.ws_ypixel as u32) / (ws.ws_row as u32);
+        }
+        // Upstream also feeds the synthetic Resize event to Modes.hear; the
+        // port's Modes tracks only the kitty flags (P9.3 extends).
+    }
+}
+
+/// Applies `WAIT_RESIZE` / `WAIT_RESUMED` wait bits returned by a host wait,
+/// preserving any previously latched `pending_resumed` while keeping ordinary
+/// `WAIT_RESIZE` non-resumed. Also refreshes pixel mouse geometry via
+/// `note_host_size`, deferring to the buffered `rx` boundary when undecoded
+/// input is pending so queued reports decode in order.
+pub fn Host.apply_wait_resize(self: ^Host, ws: Winsize, ready: i32) -> void {
+    var res: bool = false;
+    if (ready & WAIT_RESUMED) != 0 {
+        res = true;
+    }
+    if self.pending_resumed {
+        res = true;
+    }
+    self.pending_resumed = false;
+    if ws.ws_col > 0 && ws.ws_row > 0 {
+        var undecoded: bool = false;
+        if (self.stream.pending() as u64) > 0 {
+            undecoded = true;
+        }
+        if self.rx_chunks.len() > 0 {
+            undecoded = true;
+        }
+        if undecoded {
+            queue_host_size(self, ws);
+        } else {
+            self.note_host_size(ws);
+        }
+    }
+    self.apply_resize_event(ws.ws_col as u32, ws.ws_row as u32, false, res);
+}
+
+/// Syncs the grid, theme and encoder after a capability update, triggering a
+/// full redraw whenever visible capabilities or encoder flags changed
+/// (matching `sc_apply_caps`). Upstream compares against the encoder's
+/// `bce`/`rep`/`explicit_cursor_pos`; the port's frame encoder carries no
+/// state, so the `applied` snapshot stands in.
+pub fn Host.apply_caps(self: ^Host, old_color: th.ColorDepth, changed: bool) -> void {
+    const enc_changed: bool = self.applied.bce != self.caps.bce
+        || self.applied.rep != self.caps.rep
+        || self.applied.explicit_cursor_pos != self.caps.explicit_cursor_pos;
+    self.applied.bce = self.caps.bce;
+    self.applied.rep = self.caps.rep;
+    self.applied.explicit_cursor_pos = self.caps.explicit_cursor_pos;
+    if !self.caps.kitty_keyboard {
+        self.modes.kitty = 0;
+    }
+    if changed || enc_changed {
+        if self.caps.color != old_color && !self.host.custom_palette {
+            self.theme = th.Theme.from_ground(self.mode, self.caps.color, self.ground);
+        }
+        self.grid.set_glyph_mode(self.caps.glyphs);
+        // Upstream also sets grid/laid/view width_method from caps; the ported
+        // grid fixes segmentation to Unicode (P2.2/P5.2), so there is no
+        // width_method to set.
+        self.grid.mark_all_damaged();
+        self.dirty = true;
+        self.layout_dirty = true;
+    }
+}
+
+/// Applies a ground/background report. `rgb` Some keeps the current ground
+/// (Upstream steps `ground.heard(value, mode, palette)` — the OKLCH machinery is
+/// P12.4, so the port keeps the ground as-is); None installs a following
+/// ground. Upstream: `apply_background` (priv).
+pub fn Host.apply_background(self: ^Host, light: bool, rgb: Option(u32), force_rebuild: bool) -> void {
+    var new_mode: tok.Theme = tok.Theme.Dark;
+    if light {
+        new_mode = tok.Theme.Light;
+    }
+    const was_light: bool = self.mode == tok.Theme.Light;
+    var target_mode: tok.Theme = new_mode;
+    if self.host.custom_palette {
+        target_mode = self.mode;
+    }
+    // Upstream compares the ground's heard rgb; the port's Ground carries none
+    // (P12.4), so any rgb report counts as a change against an unheard ground.
+    var rgb_changed: bool = false;
+    match rgb {
+        Option.Some(_) => { rgb_changed = true; }
+        Option.None => {}
+    }
+    const mode_changed: bool = !self.host.custom_palette && light != was_light;
+    match rgb {
+        Option.Some(_value) => {
+            // TODO(P12.4): Upstream steps ground = ground.heard(value, target_mode, palette);
+            // the port's Ground carries no rgb, so the ground stays as-is.
+        }
+        Option.None => {
+            self.ground = th.Ground { follow: true };
+        }
+    }
+    if force_rebuild || mode_changed || rgb_changed {
+        if mode_changed {
+            self.mode = new_mode;
+        }
+        if !self.host.custom_palette {
+            self.theme = th.Theme.from_ground(self.mode, self.caps.color, self.ground);
+        }
+        self.dirty = true;
+        self.layout_dirty = true;
+    }
+}
+
+/// Records a terminal background report and applies it while the ground
+/// follows. Upstream: `note_background`.
+pub fn Host.note_background(self: ^Host, light: bool, rgb: Option(u32)) -> void {
+    self.host.seen_ground = true;
+    self.host.seen_ground_light = light;
+    self.host.seen_ground_rgb = rgb;
+    if self.ground.follow {
+        self.apply_background(light, rgb, false);
+    }
+}
+
+/// Switches ground following; re-applies the last seen background when
+/// re-enabled. Upstream: `host_set_ground_follow`.
+pub fn Host.host_set_ground_follow(self: ^Host, follow: bool) -> void {
+    if self.ground.follow == follow {
+        return;
+    }
+    self.ground = th.Ground { follow: follow };
+    if follow && self.host.seen_ground {
+        const light: bool = self.host.seen_ground_light;
+        const rgb: Option(u32) = self.host.seen_ground_rgb;
+        self.apply_background(light, rgb, true);
+        match rgb {
+            Option.None => {
+                self.modes.hear(esc.Event.Background(light, rgb));
+            }
+            _ => {}
+        }
+        return;
+    }
+    if !self.host.custom_palette {
+        self.theme = th.Theme.from_ground(self.mode, self.caps.color, self.ground);
+    }
+    self.dirty = true;
+    self.layout_dirty = true;
+}
+
+/// Marks the theme as caller-owned (no automatic rebuilds). Upstream's
+/// `host_set_custom_palette`.
+pub fn Host.host_set_custom_palette(self: ^Host, custom: bool) -> void {
+    self.host.custom_palette = custom;
+}
+
+/// Flags host-side metadata as pending an out-of-band write. Upstream's
+/// `host_mark_meta_dirty`.
+pub fn Host.host_mark_meta_dirty(self: ^Host, bit: u8) -> void {
+    self.host.host_meta_dirty = self.host.host_meta_dirty | bit;
+}
+
+/// Resolves the inline row limit (default 12, clamped to `MAX_TERM_ROWS`);
+/// alt screen disables inline. Upstream: `resolve_inline_rows(RunConfig)` —
+/// P9.2's `RunConfig` feeds the two parameters.
+pub fn resolve_inline_rows(alt_screen: bool, inline_pref: u16) -> u16 {
+    if alt_screen {
+        return 0;
+    }
+    var want: u16 = 12;
+    if inline_pref > 0 {
+        want = inline_pref;
+    }
+    return clamp_rows(want);
+}
+
+// ---- input buffering (Rx provenance) -----------------------------------------------------------
+
+/// Appends `bytes` as raw wire bytes or a host-synthesized report, recording
+/// provenance so repeated feeds before draining never merge or cross chunk
+/// boundaries. Compacts the decoded prefix first (Upstream `step_host_bytes`
+/// order). Upstream's `now_ns` parameter is dropped: the port's stream is
+/// feed-driven (P6.2).
+pub fn Host.step_host_bytes(self: ^Host, bytes: str, is_report: bool, out: ^vec.Vec(esc.Event)) -> void {
+    self.feed_bytes(bytes, is_report);
+    drain_events(self, out, false);
+}
+
+/// Appends raw terminal `bytes` and decodes every complete event into `out`.
+/// Compacts previously consumed bytes *before* appending so returned `Paste`
+/// spans remain valid inside `Host.rx` until the next `step_bytes` or
+/// `compact_rx` call. Upstream: `Runtime.step_bytes`.
+pub fn Host.step_bytes(self: ^Host, bytes: str, out: ^vec.Vec(esc.Event)) -> void {
+    self.step_host_bytes(bytes, false, out);
+}
+
+/// Feeds `bytes` with their provenance *without* draining — the test/
+/// inspection seam Upstream's tests use via `test_append` + a later
+/// `step_bytes(b"")`. Compacts the decoded prefix first, then appends and
+/// records the chunk.
+pub fn Host.feed_bytes(self: ^Host, bytes: str, is_report: bool) -> void {
+    self.compact_rx();
+    if bytes.len() > 0 {
+        const prev_len: u64 = self.rx.len() as u64;
+        self.rx.push_str(bytes);
+        self.stream.feed(bytes);
+        note_rx_bytes(self, prev_len, self.rx.len() as u64, is_report);
+    }
+}
+
+/// Drains every decodable event with `final = true`: incomplete sequences
+/// resolve (`Event.Unknown` over the tail, Alt+ESC for a lone ESC) instead of
+/// waiting. Stands in for Upstream's timeout-driven flush (the feed-driven
+/// stream has no clock — P6.2).
+pub fn Host.drain_final(self: ^Host, out: ^vec.Vec(esc.Event)) -> void {
+    drain_events(self, out, true);
+}
+
+/// Records that `rx[prev_len..new_len]` came from a host-synthesized report
+/// (`is_report`) or raw wire bytes. Stays empty (zero-alloc) when only raw
+/// bytes are pending. Upstream: `note_rx_bytes`.
+fn note_rx_bytes(h: ^Host, prev_len: u64, new_len: u64, is_report: bool) -> void {
+    if new_len <= prev_len {
+        return;
+    }
+    rx_truncate_chunks_past(h, prev_len);
+    var kind: RxChunkKind = RxChunkKind.Raw;
+    if is_report {
+        kind = RxChunkKind.Report;
+    }
+    if h.rx_chunks.len() == 0 && !is_report {
+        return;
+    }
+    rx_fill_raw_tail(h, prev_len, consumed_anchor(h));
+    const m: usize = h.rx_chunks.len();
+    if m > 0 && rx_same_data_kind(h.rx_chunks.get(m - 1).kind, kind) {
+        h.rx_chunks.set(m - 1, RxChunk { end: new_len, kind: kind });
+    } else {
+        h.rx_chunks.push(RxChunk { end: new_len, kind: kind });
+    }
+}
+
+/// Records one decoded event. Upstream also forwards the decoder's
+/// `cursor.resumed` flag to `pending_resumed`; the port's stream carries no
+/// resume state (P6.2 dropped the clock layer), so this only records.
+fn record_decoded(out: ^vec.Vec(esc.Event), ev: esc.Event) -> void {
+    out.push(ev);
+}
+
+/// Decodes every complete event from the stream, honouring Rx chunk
+/// provenance: `HostSize` chunks apply the queried geometry when reached,
+/// `Report` chunks decode trusted (`next_host_report`), `Raw` chunks decode
+/// untrusted. Upstream: `drain_events`.
+fn drain_events(h: ^Host, out: ^vec.Vec(esc.Event), final: bool) -> void {
+    const cn: usize = h.rx_chunks.len();
+    if cn == 0 {
+        while true {
+            match h.stream.next(final) {
+                Option.Some(ev) => { record_decoded(out, ev); }
+                Option.None => { break; }
+            }
+        }
+        return;
+    }
+    const total: u64 = h.rx.len() as u64;
+    const start_pending: u64 = h.stream.pending() as u64;
+    var covered: u64 = 0;
+    var decoded: bool = false;
+    var ci: usize = 0;
+    while ci < cn {
+        const ch: RxChunk = h.rx_chunks.get(ci);
+        match ch.kind {
+            RxChunkKind.HostSize(ws) => {
+                h.note_host_size(ws);
+            }
+            _ => {
+                var limit: u64 = ch.end;
+                if limit > total {
+                    limit = total;
+                }
+                if limit > covered {
+                    covered = limit;
+                    decoded = true;
+                    var trusted: bool = false;
+                    match ch.kind {
+                        RxChunkKind.Report => { trusted = true; }
+                        _ => {}
+                    }
+                    while true {
+                        // Decode within the chunk's window only: the stream
+                        // resumes at its front, `total - start_pending + cs`
+                        // rx bytes in, bounded by the chunk end (Upstream decodes
+                        // each chunk within [0, chunk.end)).
+                        const cs: u64 = start_pending - (h.stream.pending() as u64);
+                        const front: u64 = total - start_pending + cs;
+                        if limit <= front {
+                            break;
+                        }
+                        const w: u64 = limit - front;
+                        var got: Option(esc.Event) = Option.None;
+                        if trusted {
+                            got = h.stream.next_bounded(final, true, w as usize);
+                        } else {
+                            got = h.stream.next_bounded(final, false, w as usize);
+                        }
+                        match got {
+                            Option.Some(ev) => { record_decoded(out, ev); }
+                            Option.None => { break; }
+                        }
+                    }
+                }
+            }
+        }
+        ci = ci + 1;
+    }
+    h.rx_chunks.clear();
+    // Upstream's fallback: when nothing was decoded or the chunks did not cover
+    // the buffer, decode the tail unchunked. This tail pass catches
+    // HostSize-only chunk lists and mirrors Upstream's
+    // `!decoded || covered < total` fallback.
+    var need_tail: bool = !decoded;
+    if covered < total {
+        need_tail = true;
+    }
+    if need_tail {
+        while true {
+            match h.stream.next(final) {
+                Option.Some(ev) => { record_decoded(out, ev); }
+                Option.None => { break; }
+            }
+        }
+    }
+}
+/// Compacts already-decoded bytes out of `Host.rx`, firing any `HostSize`
+/// chunk whose bytes were dropped. Callers should read any `Event.Paste` /
+/// `Event.Unknown` spans out of `rx` before the next `step_bytes` or
+/// `compact_rx` call. Upstream: `compact_rx_impl` / `Runtime.compact_rx`.
+/// Deviation: Upstream compacts its byte buffer in place; the port rebuilds the
+/// shadow log without the consumed prefix (O(pending)).
+pub fn Host.compact_rx(self: ^Host) -> void {
+    const before: u64 = self.rx.len() as u64;
+    const pending: u64 = self.stream.pending() as u64;
+    var dropped: u64 = 0;
+    if before > pending {
+        dropped = before - pending;
+    }
+    if dropped > 0 {
+        const tmp: text.String = self.rx.clone();
+        self.rx.clear();
+        var i: usize = dropped as usize;
+        while i < tmp.len() {
+            self.rx.push_byte(tmp.as_str()[i]);
+            i = i + 1;
+        }
+    }
+    const n: usize = self.rx_chunks.len();
+    if n == 0 {
+        return;
+    }
+    const after: u64 = self.rx.len() as u64;
+    var w: usize = 0;
+    var i: usize = 0;
+    while i < n {
+        const ch: RxChunk = self.rx_chunks.get(i);
+        match ch.kind {
+            RxChunkKind.HostSize(ws) => {
+                if ch.end <= dropped {
+                    self.note_host_size(ws);
+                } else {
+                    var ne: u64 = ch.end - dropped;
+                    if ne > after {
+                        ne = after;
+                    }
+                    if !rx_ends_with_host_size(self, w as u64, ne, ws) {
+                        self.rx_chunks.set(w, RxChunk { end: ne, kind: ch.kind });
+                        w = w + 1;
+                    }
+                }
+            }
+            _ => {
+                if ch.end > dropped {
+                    var ne: u64 = ch.end - dropped;
+                    if ne > after {
+                        ne = after;
+                    }
+                    if ne > 0 {
+                        if w > 0 && rx_same_data_kind(self.rx_chunks.get(w - 1).kind, ch.kind) {
+                            self.rx_chunks.set(w - 1, RxChunk { end: ne, kind: ch.kind });
+                        } else {
+                            self.rx_chunks.set(w, RxChunk { end: ne, kind: ch.kind });
+                            w = w + 1;
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    self.rx_chunks.truncate(w);
+}
+
+/// Queues a host resize at the current end of `Host.rx` so undecoded input
+/// before it applies in order and later buffered bytes decode with the
+/// refreshed pixel/mode geometry. Upstream: `queue_host_size` (priv).
+fn queue_host_size(h: ^Host, ws: Winsize) -> void {
+    const end: u64 = h.rx.len() as u64;
+    rx_truncate_chunks_past(h, end);
+    rx_fill_raw_tail(h, end, consumed_anchor(h));
+    if rx_ends_with_host_size(h, h.rx_chunks.len() as u64, end, ws) {
+        return;
+    }
+    h.rx_chunks.push(RxChunk { end: end, kind: RxChunkKind.HostSize(ws) });
+}
+
+// ---- frame encoding and the flush state machine --------------------------------------------------
+
+/// Clears the frame buffer, writes any pending metadata prefixes (cursor
+/// shape, title, progress), encodes the grid, and reports the frame length.
+/// Upstream's `encode_frame` runs the incremental diff encoder; the port renders
+/// the full frame through `packages/terminal/src/encode.craft` (P12.3 will
+/// swap in the diff encoder). Returns the encoded length; `out_flushed` is
+/// set when the frame is empty and no inline shrink is pending.
+pub fn Host.encode_frame(self: ^Host) -> u64 {
+    self.out.clear();
+    self.out_inline_rows = 0;
+    self.out_cursor_end = 0;
+    self.out_written_from = 0;
+    self.out_has_progress = false;
+    self.out_meta_mask = 0;
+    if self.meta_dirty != 0 {
+        if (self.meta_dirty & META_CURSOR) != 0 {
+            write_cursor_shape(^self.out, self.cursor_shape);
+            self.out_cursor_end = self.out.len() as u64;
+        }
+        if (self.meta_dirty & META_TITLE) != 0 {
+            write_title(^self.out, self.title.as_str());
+            self.out_meta_mask = self.out_meta_mask | META_TITLE;
+        }
+        if (self.meta_dirty & META_PROGRESS) != 0 {
+            write_progress(^self.out, self.progress);
+            self.out_has_progress = true;
+            if progress_is_hidden(self.progress) {
+                self.host.out_progress_visible = false;
+            } else {
+                self.host.out_progress_visible = true;
+            }
+            self.out_meta_mask = self.out_meta_mask | META_PROGRESS;
+        }
+        self.meta_dirty = 0;
+    }
+    var had_area: u16 = 0;
+    if self.inline_rows > 0 && self.inline_on && self.inline_area > 0 {
+        had_area = self.inline_area;
+    }
+    frame.encode(&self.grid, ^self.out);
+    self.out_inline_rows = had_area;
+    self.frame_count = self.frame_count + 1;
+    const n: u64 = self.out.len() as u64;
+    if n == 0 && self.pending_inline_rows == 0 {
+        self.out_flushed = true;
+    } else {
+        self.out_flushed = false;
+    }
+    return n;
+}
+
+/// Computes the next flush action: grow the inline area, write the unflushed
+/// byte range, shrink the inline area, or done. Upstream: `flush_next` (priv).
+pub fn Host.flush_next(self: ^Host, inline_cap: u16, prev_inline: u16) -> FlushAction {
+    if self.out_flushed && self.pending_inline_rows == 0 {
+        return FlushAction.Done;
+    }
+    const total: u64 = self.out.len() as u64;
+    var start: u64 = 0;
+    if self.out_flushed {
+        start = total;
+    } else if self.out_written_from > total {
+        start = total;
+    } else {
+        start = self.out_written_from;
+    }
+    if total > start {
+        if self.inline_rows > 0 && inline_cap > 0 && self.out_inline_rows > 0 {
+            const cur_rows: u16 = imin_u16(self.out_inline_rows, inline_cap);
+            if cur_rows > prev_inline {
+                return FlushAction.Grow(cur_rows);
+            }
+        }
+        return FlushAction.Write(start, total);
+    }
+    var shrink_rows: u16 = 0;
+    if self.inline_rows > 0 && inline_cap > 0 && self.pending_inline_rows > 0 {
+        shrink_rows = imin_u16(self.pending_inline_rows, inline_cap);
+    }
+    if shrink_rows > 0 && shrink_rows < prev_inline {
+        return FlushAction.Shrink(shrink_rows);
+    }
+    return FlushAction.Done;
+}
+
+/// Records a completed write. `wrote_frame` latches the inline-row count for
+/// the pending shrink; progress and meta-mask state rolls into the host-side
+/// tracking. Upstream: `flush_mark_written` (pub: reached from the generic
+/// `flush`, P3.4 precedent; engine-internal by convention).
+pub fn Host.flush_mark_written(self: ^Host, total: u64, wrote_frame: bool) -> void {
+    self.out_written_from = total;
+    if wrote_frame && self.out_inline_rows > 0 {
+        self.pending_inline_rows = self.out_inline_rows;
+    }
+    if self.out_has_progress {
+        self.host_progress_active = self.host.out_progress_visible;
+        self.out_has_progress = false;
+    }
+    if self.out_meta_mask != 0 {
+        self.host.host_meta_dirty = self.host.host_meta_dirty & ((255 as u8) ^ self.out_meta_mask);
+        self.out_meta_mask = 0;
+    }
+}
+
+/// Resets the per-frame flush bookkeeping after a completed flush. Upstream:
+/// `clear_flush_state` (pub: reached from the generic `flush`; engine-
+/// internal by convention).
+pub fn Host.clear_flush_state(self: ^Host) -> void {
+    self.pending_inline_rows = 0;
+    self.out_inline_rows = 0;
+    self.out_written_from = 0;
+    self.out_cursor_end = 0;
+    self.out_has_progress = false;
+    self.out_meta_mask = 0;
+    self.out_flushed = true;
+}
+
+/// Applies pending terminal modes and cursor shape, then writes the last
+/// unflushed encoded frame to `sink`. Idempotent across repeated calls
+/// without a new encode (leaving `Host.out` intact for inspection), and
+/// preserves the consumed cursor-shape prefix offset across partial-flush
+/// retries. Partial-flush retries must target the same sink; a replacement
+/// sink wants a fresh `Host` (Upstream's note on `Runtime.flush` host swaps).
+pub fn flush(V: type, h: ^Host, sink: ^V) -> bool where HostSink(V) {
+    if !sink.sink_apply_modes() {
+        return false;
+    }
+    if h.cursor_dirty {
+        if !sink.sink_set_cursor_shape(h.cursor_shape) {
+            return false;
+        }
+        h.cursor_dirty = false;
+        h.meta_dirty = h.meta_dirty & ((255 as u8) ^ META_CURSOR);
+        if h.out_cursor_end > h.out_written_from {
+            h.out_written_from = h.out_cursor_end;
+        }
+        h.out_cursor_end = 0;
+    } else {
+        h.out_cursor_end = 0;
+    }
+    if !h.out_flushed || h.pending_inline_rows > 0 {
+        const inline_cap: u16 = sink.sink_inline_cap();
+        match h.flush_next(inline_cap, sink.sink_inline_rows()) {
+            FlushAction.Grow(rows) => {
+                if !sink.sink_set_inline_rows(rows) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        match h.flush_next(inline_cap, sink.sink_inline_rows()) {
+            FlushAction.Write(start, total) => {
+                const seg: str = h.out.as_str()[start as usize..(total as usize)];
+                if !sink.sink_write(seg) {
+                    return false;
+                }
+                h.flush_mark_written(total, true);
+            }
+            FlushAction.Shrink(rows) => {
+                h.flush_mark_written(h.out.len() as u64, false);
+            }
+            FlushAction.Done => {
+                h.flush_mark_written(h.out.len() as u64, false);
+            }
+            FlushAction.Grow(rows) => {
+                return false;
+            }
+        }
+        match h.flush_next(inline_cap, sink.sink_inline_rows()) {
+            FlushAction.Shrink(rows) => {
+                if !sink.sink_set_inline_rows(rows) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        h.clear_flush_state();
+    }
+    if h.host.host_meta_dirty != 0 {
+        var mb: text.String = text.String.new();
+        if (h.host.host_meta_dirty & META_TITLE) != 0 {
+            write_title(^mb, h.title.as_str());
+        }
+        if (h.host.host_meta_dirty & META_PROGRESS) != 0 {
+            write_progress(^mb, h.progress);
+        }
+        if mb.len() > 0 {
+            if !sink.sink_write(mb.as_str()) {
+                return false;
+            }
+        }
+        if (h.host.host_meta_dirty & META_PROGRESS) != 0 {
+            if progress_is_hidden(h.progress) {
+                h.host_progress_active = false;
+            } else {
+                h.host_progress_active = true;
+            }
+        }
+        h.meta_dirty = h.meta_dirty & ((255 as u8) ^ h.host.host_meta_dirty);
+        h.host.host_meta_dirty = 0;
+    }
+    return true;
+}
+
+/// Hides an active progress bar on the sink and clears every progress flag.
+/// Upstream: `clear_host_progress` (priv); pub for the P9.3 run-loop exit path.
+pub fn clear_host_progress(V: type, h: ^Host, sink: ^V) -> void where HostSink(V) {
+    if h.host_progress_active {
+        if sink.sink_is_tty() {
+            var clear: text.String = text.String.new();
+            write_progress(^clear, ProgressState.Hidden);
+            const wrote: bool = sink.sink_write(clear.as_str());
+        }
+        h.host_progress_active = false;
+        h.progress = ProgressState.Hidden;
+        h.meta_dirty = h.meta_dirty & ((255 as u8) ^ META_PROGRESS);
+        h.host.host_meta_dirty = h.host.host_meta_dirty & ((255 as u8) ^ META_PROGRESS);
+        h.out_meta_mask = h.out_meta_mask & ((255 as u8) ^ META_PROGRESS);
+    }
+}
+
+// ---- poll deadline helpers (the upstream host) --------------------------------------------------------
+
+/// Nanoseconds left until `deadline` at monotonic `now` (-1 = none, 0 = due).
+pub fn left_ns(deadline: u64, now: u64) -> i64 {
+    if deadline == 0 {
+        return -1;
+    }
+    if deadline <= now {
+        return 0;
+    }
+    const diff: u64 = deadline - now;
+    const max_i: u64 = 9223372036854775807;
+    if diff > max_i {
+        return max_i as i64;
+    }
+    return diff as i64;
+}
+
+/// Adds `delta_ms` milliseconds to a nan timestamp, saturating at u64 max
+/// (0 delta maps to 0, matching Upstream).
+pub fn add_ns(now: u64, delta_ms: u64) -> u64 {
+    if delta_ms == 0 {
+        return 0;
+    }
+    if delta_ms > 18446744073709 {
+        return 0xffff_ffff_ffff_ffff;
+    }
+    const add: u64 = delta_ms * 1000000;
+    if now > 0xffff_ffff_ffff_ffff - add {
+        return 0xffff_ffff_ffff_ffff;
+    }
+    return now + add;
+}
+
+/// The earlier of two deadlines (0 means "none").
+pub fn min_deadline(a: u64, b: u64) -> u64 {
+    if a == 0 {
+        return b;
+    }
+    if b == 0 {
+        return a;
+    }
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+/// Whether a pending decoder deadline is due to flush after `poll` returned
+/// `ready` (either on timeout `ready == 0` or on a non-input wake).
+pub fn deadline_due(ready: i32, deadline: u64, now: u64) -> bool {
+    if deadline == 0 {
+        return false;
+    }
+    if ready == 0 {
+        return true;
+    }
+    return now >= deadline;
+}

@@ -1,0 +1,1198 @@
+// fuzzy.craft — port of the upstream fuzzy/fuzzy: a Smith-Waterman / Gotoh fuzzy scorer for
+// pickers, plus the anchored (exact / boundary / prefix / suffix / whole) matcher and the
+// multi-term `rank_lines` used by query UIs.
+//
+// Porting notes (see CONVENTIONS.md):
+//   * The Upstream source leans heavily on AVX2/NEON SIMD (u8x32 / u8x16 / i16x16), SWAR
+//     bitmasks, a needle-mask cache, and UCD 18 base-64 varint tables for full Unicode case
+//     folding. Craft has no SIMD module and no `std.text.fold_char` / `lower_char` /
+//     `upper_char`, so this port keeps the *semantics* (scoring weights, boundary bonuses,
+//     gap penalties, subsequence matching, query syntax, ranking) but implements them with
+//     plain scalar loops over the whole haystack. Scores and matched positions are the same
+//     optimal Gotoh result; only the micro-optimised fast paths are gone.
+//   * Case folding is faithful for ASCII (A-Z <-> a-z) plus the two documented non-ASCII
+//     simple folds that reach ASCII (U+017F 's' and U+212A 'k'). Other non-ASCII scalars are
+//     compared verbatim (no Unicode general-folding tables), which is the one behavioural
+//     reduction versus Upstream.
+//   * `Matcher` carries no scratch buffers here (the scalar DP allocates per call), so it is
+//     just the case mode. The public API names and semantics are preserved.
+
+use vec = include(std/vec.craft);
+use derive = include(std/derive.craft);
+use q = include(./fuzzy_query.craft);
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+// How a `Matcher` compares text.
+pub enum CaseMode {
+    Smart,
+    Sensitive,
+    Insensitive,
+}
+
+// Resolved per-needle case-folding choice.
+pub enum CaseFold {
+    Sensitive,
+    Fold,
+}
+
+// Whether a match pass needs only a witness or the optimum score.
+pub enum MatchGoal {
+    Exists,
+    Score,
+}
+
+// Where an anchored term sits in a line.
+pub enum Anchor {
+    Exact,
+    Boundary,
+    Prefix,
+    Suffix,
+    Whole,
+}
+
+// ---------------------------------------------------------------------------
+// Structs
+// ---------------------------------------------------------------------------
+
+// One accepted match: its score and the strictly increasing matched byte positions.
+pub struct Match {
+    pub score: i64,
+    pub positions: vec.Vec(u64),
+}
+derive.derive_eq(Match);
+
+// One line `rank_lines` kept: the line's index and its total score.
+pub struct Ranked {
+    pub index: u64,
+    pub score: i64,
+}
+derive.derive_eq(Ranked);
+
+// A half-open `[start, end)` byte span inside a line.
+pub struct ByteSpan {
+    pub start: u64,
+    pub end: u64,
+}
+derive.derive_eq(ByteSpan);
+
+// One matched record from `scan_ascii_records`; `len_cr = (match_len << 1) | has_cr`.
+pub struct ScanHit {
+    pub start: u64,
+    pub len_cr: u64,
+    pub score: i64,
+}
+derive.derive_eq(ScanHit);
+
+// A warm scorer. In this port it carries only the case mode (no scratch buffers).
+pub struct Matcher {
+    pub mode: CaseMode,
+}
+
+// A self-contained prepared anchor: owned needle bytes plus the resolved fold choice.
+pub struct AnchorSlot {
+    needle: vec.Vec(u8),
+    fold: bool,
+}
+
+// Internal ranking candidate.
+struct Cand {
+    index: u64,
+    score: i64,
+    len: u64,
+}
+
+// Internal anchored hit.
+struct Hit {
+    start: u64,
+    end: u64,
+    mismatches: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Scoring constants
+// ---------------------------------------------------------------------------
+
+const SCORE_MATCH: i64 = 16;
+const BONUS_FIRST: i64 = 16;
+const BONUS_PATH: i64 = 10;
+const BONUS_DELIM: i64 = 8;
+const BONUS_CAMEL: i64 = 9;
+const BONUS_CONSECUTIVE: i64 = 12;
+const PENALTY_GAP_START: i64 = 3;
+const PENALTY_GAP_EXT: i64 = 1;
+const PENALTY_CASE: i64 = 1;
+const ANCHOR_BONUS: i64 = 32;
+
+// Sentinel below any reachable score; DP cells equal to it are "unreachable".
+const NEG: i64 = -4000000000;
+
+// ---------------------------------------------------------------------------
+// Low-level byte / case helpers
+// ---------------------------------------------------------------------------
+
+// Copy a `str` into an owned byte vector.
+fn str_bytes(s: str) -> vec.Vec(u8) {
+    var out: vec.Vec(u8) = vec.Vec(u8).new();
+    var i: usize = 0;
+    const n: usize = s.len();
+    while i < n {
+        out.push(s[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn is_upper(b: u8) -> bool {
+    return b >= 65 && b <= 90;
+}
+
+fn is_lower(b: u8) -> bool {
+    return b >= 97 && b <= 122;
+}
+
+fn to_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32;
+    }
+    return b;
+}
+
+// `_`, `-`, `.`, `:`, space, tab (excludes newline / carriage return).
+fn is_delim(c: u8) -> bool {
+    return c == 95 || c == 45 || c == 46 || c == 58 || c == 32 || c == 9;
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+}
+
+// Whether an ASCII-lowercased byte is `s` or `k` (the only targets of non-ASCII folds).
+fn is_ascii_sk_lower(lo: u8) -> bool {
+    return lo == 115 || lo == 107;
+}
+
+// Byte equality under the chosen folding. ASCII folds case-insensitively; bytes >= 128 are
+// compared verbatim (no Unicode folding tables in this port).
+fn bytes_match(nb: u8, hb: u8, fold: bool) -> bool {
+    if fold {
+        return to_lower(nb) == to_lower(hb);
+    }
+    return nb == hb;
+}
+
+// Case-mismatch penalty for an already-matched pair under folding.
+fn case_pen(nb: u8, hb: u8, fold: bool) -> i64 {
+    if fold && nb != hb {
+        return PENALTY_CASE;
+    }
+    return 0;
+}
+
+// Boundary bonus for `cur` preceded by `prev` (mirrors Upstream `boundary_after_u8`).
+pub fn boundary_after_u8(prev: u8, cur: u8) -> u8 {
+    if prev == 47 || prev == 92 {
+        return 10;
+    }
+    if is_delim(prev) {
+        return 8;
+    }
+    if is_lower(prev) && is_upper(cur) {
+        return 9;
+    }
+    return 0;
+}
+
+fn boundary_after(prev: u8, cur: u8) -> i64 {
+    return boundary_after_u8(prev, cur) as i64;
+}
+
+// Boundary bonus earned by a match at byte offset `j`.
+fn boundary_bonus(hay: []u8, j: u64) -> i64 {
+    if j == 0 {
+        return BONUS_FIRST;
+    }
+    return boundary_after(hay[j - 1], hay[j]);
+}
+
+// ---------------------------------------------------------------------------
+// Needle classification helpers
+// ---------------------------------------------------------------------------
+
+// Whether `s` holds an upper-case ASCII scalar or any non-ASCII byte (the latter is treated
+// conservatively as "has upper", making Smart mode case-sensitive for non-ASCII needles).
+fn has_upper(s: []u8) -> bool {
+    var i: usize = 0;
+    const n: usize = s.len();
+    while i < n {
+        const b: u8 = s[i];
+        if b >= 65 && b <= 90 {
+            return true;
+        }
+        if b >= 128 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Resolve a `CaseMode` for `needle` into a concrete `CaseFold`.
+pub fn fold_of(mode: CaseMode, needle: []u8) -> CaseFold {
+    match mode {
+        CaseMode.Insensitive => { return CaseFold.Fold; }
+        CaseMode.Sensitive => { return CaseFold.Sensitive; }
+        CaseMode.Smart => {
+            if has_upper(needle) {
+                return CaseFold.Sensitive;
+            }
+            return CaseFold.Fold;
+        }
+    }
+}
+
+// Whether `s` contains an ASCII `s`/`S`/`k`/`K` byte.
+pub fn has_ascii_sk(s: []u8) -> bool {
+    var i: usize = 0;
+    const n: usize = s.len();
+    while i < n {
+        if is_ascii_sk_lower(s[i] | 32) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Simple case fold for a decoded scalar: ASCII lowercasing plus the two non-ASCII scalars that
+// fold into ASCII. Other non-ASCII scalars fold to themselves.
+fn fold_unit(u: u32) -> u32 {
+    if u < 128 {
+        if u >= 65 && u <= 90 {
+            return u + 32;
+        }
+        return u;
+    }
+    if u == 0x017f {
+        return 115;
+    }
+    if u == 0x212a {
+        return 107;
+    }
+    return u;
+}
+
+// Decode one UTF-8 scalar at `s[at..]`; returns `(code, len)`. Invalid bytes yield the
+// high-bit-tagged raw byte with length 1.
+fn decode_utf8(s: []u8, at: u64) -> (u32, u64) {
+    const b0: u8 = s[at as usize];
+    if b0 < 128 {
+        return (b0 as u32, 1);
+    }
+    var len: u64 = 0;
+    var code: u32 = 0;
+    if (b0 & 0xe0) == 0xc0 {
+        len = 2;
+        code = (b0 & 0x1f) as u32;
+    } else if (b0 & 0xf0) == 0xe0 {
+        len = 3;
+        code = (b0 & 0x0f) as u32;
+    } else if (b0 & 0xf8) == 0xf0 {
+        len = 4;
+        code = (b0 & 0x07) as u32;
+    } else {
+        return (0x8000_0000 | (b0 as u32), 1);
+    }
+    if at + len > s.len() as u64 {
+        return (0x8000_0000 | (b0 as u32), 1);
+    }
+    var k: u64 = 1;
+    while k < len {
+        const cb: u8 = s[(at + k) as usize];
+        if (cb & 0xc0) != 0x80 {
+            return (0x8000_0000 | (b0 as u32), 1);
+        }
+        code = (code << 6) | (cb & 0x3f) as u32;
+        k = k + 1;
+    }
+    return (code, len);
+}
+
+// Whether `s` contains any valid non-ASCII scalar whose simple case-fold stays non-ASCII, or
+// any malformed UTF-8 byte. Such a needle can never match a pure-ASCII haystack.
+pub fn requires_non_ascii(s: []u8, fold: CaseFold) -> bool {
+    var folding: bool = false;
+    match fold {
+        CaseFold.Fold => { folding = true; }
+        CaseFold.Sensitive => { folding = false; }
+    }
+    var i: u64 = 0;
+    const n: u64 = s.len() as u64;
+    while i < n {
+        const du: (u32, u64) = decode_utf8(s, i);
+        const code: u32 = du.0;
+        if code >= 128 {
+            if !folding {
+                return true;
+            }
+            if fold_unit(code) >= 128 {
+                return true;
+            }
+        }
+        i = i + du.1;
+    }
+    return false;
+}
+
+// Whether the valid scalar starting at `s[at]` has a distinct simple-case-folding partner.
+pub fn non_ascii_folds(s: []u8, at: u64) -> bool {
+    if at >= s.len() as u64 {
+        return false;
+    }
+    const du: (u32, u64) = decode_utf8(s, at);
+    const code: u32 = du.0;
+    if code < 128 || (code & 0x8000_0000) != 0 {
+        return false;
+    }
+    const fc: u32 = fold_unit(code);
+    if fc != code {
+        return true;
+    }
+    return false;
+}
+
+// Heuristic byte rarity rank (lower = rarer), used by callers for prefiltering.
+pub fn byte_skip_rank(b: u8, fold: CaseFold) -> u8 {
+    var folding: bool = false;
+    match fold {
+        CaseFold.Fold => { folding = true; }
+        CaseFold.Sensitive => { folding = false; }
+    }
+    const folded_alpha: bool = folding && is_lower(b | 32);
+    var key: u8 = b;
+    if folded_alpha {
+        key = b | 32;
+    }
+    var base: u8 = 8;
+    if key >= 128 {
+        base = 2;
+    } else if !folded_alpha && key >= 65 && key <= 90 {
+        base = 4;
+    } else if key == 113 || key == 122 || key == 120 || key == 106 {
+        base = 6;
+    } else if key == 107 || key == 118 || key == 119 || key == 121 {
+        base = 12;
+    } else if key == 102 || key == 98 || key == 103 || key == 104 {
+        base = 18;
+    } else if key == 109 || key == 112 || key == 100 || key == 117 {
+        base = 24;
+    } else if key == 99 || key == 108 {
+        base = 30;
+    } else if key == 110 || key == 114 || key == 115 || key == 116 || key == 111 || key == 105 || key == 97 || key == 101 {
+        base = 40;
+    } else if key == 47 || key == 95 || key == 46 || key == 45 || key == 32 {
+        base = 60;
+    } else if key >= 48 && key <= 57 {
+        base = 36;
+    } else {
+        base = 8;
+    }
+    if folded_alpha {
+        return base + 5;
+    }
+    return base;
+}
+
+// Last occurrence of `sep` in `text[floor..hit]`, returning the byte right after it (or floor).
+pub fn line_start_back(text: []u8, floor: u64, hit: u64, sep: u8) -> u64 {
+    var i: u64 = hit;
+    while i > floor {
+        i = i - 1;
+        if text[i as usize] == sep {
+            return i + 1;
+        }
+    }
+    return floor;
+}
+
+// ---------------------------------------------------------------------------
+// Subsequence helpers
+// ---------------------------------------------------------------------------
+
+// Greedy earliest subsequence check (used by the `Exists` goal and negated fuzzy terms).
+fn is_subseq_bytes(needle: []u8, hay: []u8, fold: bool) -> bool {
+    const n: u64 = needle.len() as u64;
+    const h: u64 = hay.len() as u64;
+    if n == 0 {
+        return true;
+    }
+    if n > h {
+        return false;
+    }
+    var ni: u64 = 0;
+    var hi: u64 = 0;
+    while hi < h {
+        if bytes_match(needle[ni as usize], hay[hi as usize], fold) {
+            ni = ni + 1;
+            if ni == n {
+                return true;
+            }
+        }
+        hi = hi + 1;
+    }
+    return false;
+}
+
+// Whether `needle` is a subsequence of `hay` under the resolved `CaseFold`.
+pub fn is_subseq(needle: []u8, hay: []u8, fold: CaseFold) -> bool {
+    var folding: bool = false;
+    match fold {
+        CaseFold.Fold => { folding = true; }
+        CaseFold.Sensitive => { folding = false; }
+    }
+    return is_subseq_bytes(needle, hay, folding);
+}
+
+// ---------------------------------------------------------------------------
+// Gotoh DP scoring
+// ---------------------------------------------------------------------------
+
+// Optimal Gotoh score of `needle` in `hay` under `fold`, or `None` when not a subsequence.
+fn dp_score(needle: []u8, hay: []u8, fold: bool) -> Option(i64) {
+    const n: u64 = needle.len() as u64;
+    const h: u64 = hay.len() as u64;
+    if n == 0 {
+        return Some(0);
+    }
+    if n > h {
+        return None;
+    }
+    var prev: vec.Vec(i64) = vec.Vec(i64).filled(h as usize, NEG);
+    var cur: vec.Vec(i64) = vec.Vec(i64).filled(h as usize, NEG);
+    const nb0: u8 = needle[0];
+    var c: u64 = 0;
+    while c < h {
+        if bytes_match(nb0, hay[c as usize], fold) {
+            prev[c as usize] = SCORE_MATCH + boundary_bonus(hay, c) - case_pen(nb0, hay[c as usize], fold);
+        }
+        c = c + 1;
+    }
+    var i: u64 = 1;
+    while i < n {
+        c = 0;
+        while c < h {
+            cur[c as usize] = NEG;
+            c = c + 1;
+        }
+        const nb: u8 = needle[i as usize];
+        var hv: i64 = NEG;
+        var harg: u64 = 0;
+        c = 0;
+        while c < h {
+            if c >= 2 {
+                const p: u64 = c - 2;
+                if prev[p as usize] != NEG {
+                    const val: i64 = prev[p as usize] + PENALTY_GAP_EXT * (p as i64);
+                    if val > hv {
+                        hv = val;
+                        harg = p;
+                    }
+                }
+            }
+            var best: i64 = NEG;
+            if bytes_match(nb, hay[c as usize], fold) {
+                const cpen: i64 = case_pen(nb, hay[c as usize], fold);
+                if c >= 1 && prev[(c - 1) as usize] != NEG {
+                    const v2: i64 = prev[(c - 1) as usize] + SCORE_MATCH + BONUS_CONSECUTIVE - cpen;
+                    if v2 > best {
+                        best = v2;
+                    }
+                }
+                if hv != NEG {
+                    const vg: i64 = hv - PENALTY_GAP_EXT * ((c - 2) as i64) + SCORE_MATCH + boundary_bonus(hay, c) - PENALTY_GAP_START - cpen;
+                    if vg > best {
+                        best = vg;
+                    }
+                }
+            }
+            cur[c as usize] = best;
+            c = c + 1;
+        }
+        c = 0;
+        while c < h {
+            prev[c as usize] = cur[c as usize];
+            c = c + 1;
+        }
+        i = i + 1;
+    }
+    var best: i64 = NEG;
+    c = 0;
+    while c < h {
+        if prev[c as usize] > best {
+            best = prev[c as usize];
+        }
+        c = c + 1;
+    }
+    if best == NEG {
+        return None;
+    }
+    return Some(best);
+}
+
+// Optimal Gotoh score plus the matched haystack byte offsets appended to `out`.
+fn dp_positions(needle: []u8, hay: []u8, fold: bool, out: ^vec.Vec(u64)) -> Option(i64) {
+    const n: u64 = needle.len() as u64;
+    const h: u64 = hay.len() as u64;
+    if n == 0 {
+        return Some(0);
+    }
+    if n > h {
+        return None;
+    }
+    var prev: vec.Vec(i64) = vec.Vec(i64).filled(h as usize, NEG);
+    var cur: vec.Vec(i64) = vec.Vec(i64).filled(h as usize, NEG);
+    var back: vec.Vec(i64) = vec.Vec(i64).filled((n * h) as usize, 0);
+    const nb0: u8 = needle[0];
+    var c: u64 = 0;
+    while c < h {
+        if bytes_match(nb0, hay[c as usize], fold) {
+            prev[c as usize] = SCORE_MATCH + boundary_bonus(hay, c) - case_pen(nb0, hay[c as usize], fold);
+            back[c as usize] = -1;
+        }
+        c = c + 1;
+    }
+    var i: u64 = 1;
+    while i < n {
+        c = 0;
+        while c < h {
+            cur[c as usize] = NEG;
+            c = c + 1;
+        }
+        const nb: u8 = needle[i as usize];
+        var hv: i64 = NEG;
+        var harg: u64 = 0;
+        c = 0;
+        while c < h {
+            if c >= 2 {
+                const p: u64 = c - 2;
+                if prev[p as usize] != NEG {
+                    const val: i64 = prev[p as usize] + PENALTY_GAP_EXT * (p as i64);
+                    if val > hv {
+                        hv = val;
+                        harg = p;
+                    }
+                }
+            }
+            var best: i64 = NEG;
+            var bpred: i64 = 0;
+            if bytes_match(nb, hay[c as usize], fold) {
+                const cpen: i64 = case_pen(nb, hay[c as usize], fold);
+                if c >= 1 && prev[(c - 1) as usize] != NEG {
+                    const v2: i64 = prev[(c - 1) as usize] + SCORE_MATCH + BONUS_CONSECUTIVE - cpen;
+                    if v2 > best {
+                        best = v2;
+                        bpred = (c - 1) as i64;
+                    }
+                }
+                if hv != NEG {
+                    const vg: i64 = hv - PENALTY_GAP_EXT * ((c - 2) as i64) + SCORE_MATCH + boundary_bonus(hay, c) - PENALTY_GAP_START - cpen;
+                    if vg > best {
+                        best = vg;
+                        bpred = harg as i64;
+                    }
+                }
+            }
+            cur[c as usize] = best;
+            if best != NEG {
+                back[(i * h + c) as usize] = bpred;
+            }
+            c = c + 1;
+        }
+        c = 0;
+        while c < h {
+            prev[c as usize] = cur[c as usize];
+            c = c + 1;
+        }
+        i = i + 1;
+    }
+    var best: i64 = NEG;
+    var best_c: u64 = 0;
+    c = 0;
+    while c < h {
+        if prev[c as usize] > best {
+            best = prev[c as usize];
+            best_c = c;
+        }
+        c = c + 1;
+    }
+    if best == NEG {
+        return None;
+    }
+    var positions: vec.Vec(u64) = vec.Vec(u64).filled(n as usize, 0);
+    var cc: u64 = best_c;
+    var ri: u64 = n - 1;
+    var guard: bool = true;
+    while guard {
+        positions[ri as usize] = cc;
+        if ri == 0 {
+            guard = false;
+        } else {
+            cc = back[((ri - 1) * h + cc) as usize] as u64;
+            ri = ri - 1;
+        }
+    }
+    var k: u64 = 0;
+    while k < n {
+        out.push(positions[k as usize]);
+        k = k + 1;
+    }
+    return Some(best);
+}
+
+fn score_folded(needle: []u8, hay: []u8, fold: bool) -> Option(i64) {
+    const n: u64 = needle.len() as u64;
+    if n == 0 {
+        return Some(0);
+    }
+    if n > hay.len() as u64 {
+        return None;
+    }
+    return dp_score(needle, hay, fold);
+}
+
+// ---------------------------------------------------------------------------
+// Anchored matching
+// ---------------------------------------------------------------------------
+
+fn region_eq(needle: []u8, line: []u8, at: u64, fold: bool) -> bool {
+    if at + needle.len() as u64 > line.len() as u64 {
+        return false;
+    }
+    var k: u64 = 0;
+    while k < needle.len() as u64 {
+        if !bytes_match(needle[k as usize], line[(at + k) as usize], fold) {
+            return false;
+        }
+        k = k + 1;
+    }
+    return true;
+}
+
+fn count_diff(needle: []u8, line: []u8, at: u64) -> u64 {
+    var diff: u64 = 0;
+    var k: u64 = 0;
+    while k < needle.len() as u64 {
+        if needle[k as usize] != line[(at + k) as usize] {
+            diff = diff + 1;
+        }
+        k = k + 1;
+    }
+    return diff;
+}
+
+// Whether `[start, end)` sits on word boundaries (ASCII-only alnum test; non-ASCII bytes are
+// treated as boundaries since the UCD alnum table is not ported).
+fn is_boundary_span(line: []u8, start: u64, end: u64) -> bool {
+    if start > 0 {
+        if is_ascii_alnum(line[(start - 1) as usize]) {
+            return false;
+        }
+    }
+    if end < line.len() as u64 {
+        if is_ascii_alnum(line[end as usize]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn anchor_hit_score(line: []u8, h: Hit, n: u64) -> i64 {
+    const consec: i64 = BONUS_CONSECUTIVE * ((n - 1) as i64);
+    const bon: i64 = boundary_bonus(line, h.start);
+    return ANCHOR_BONUS + SCORE_MATCH * (n as i64) + consec + bon - PENALTY_CASE * (h.mismatches as i64);
+}
+
+// Earliest anchored hit for `needle` in `line` under `anchor`, or `None`.
+fn anchored_hit(needle: []u8, line: []u8, fold: bool, anchor: Anchor) -> Option(Hit) {
+    const n: u64 = needle.len() as u64;
+    const l: u64 = line.len() as u64;
+    if n == 0 {
+        return None;
+    }
+    if anchor == Anchor.Whole {
+        if n == l && region_eq(needle, line, 0, fold) {
+            return Some(Hit { start: 0, end: n, mismatches: count_diff(needle, line, 0) });
+        }
+        return None;
+    }
+    if anchor == Anchor.Prefix {
+        if region_eq(needle, line, 0, fold) {
+            return Some(Hit { start: 0, end: n, mismatches: count_diff(needle, line, 0) });
+        }
+        return None;
+    }
+    if anchor == Anchor.Suffix {
+        if region_eq(needle, line, l - n, fold) {
+            return Some(Hit { start: l - n, end: n, mismatches: count_diff(needle, line, l - n) });
+        }
+        return None;
+    }
+    var at: u64 = 0;
+    while at + n <= l {
+        if region_eq(needle, line, at, fold) {
+            if anchor == Anchor.Boundary && !is_boundary_span(line, at, at + n) {
+                at = at + 1;
+                continue;
+            }
+            return Some(Hit { start: at, end: n, mismatches: count_diff(needle, line, at) });
+        }
+        at = at + 1;
+    }
+    return None;
+}
+
+fn anchored_score_inner(needle: []u8, line: []u8, fold: bool, anchor: Anchor) -> Option(i64) {
+    const h_opt: Option(Hit) = anchored_hit(needle, line, fold, anchor);
+    var h: Hit = match h_opt {
+        Some(x) => { x }
+        None => { return None; }
+    };
+    return Some(anchor_hit_score(line, h, needle.len() as u64));
+}
+
+fn anchored_span_inner(needle: []u8, line: []u8, fold: bool, anchor: Anchor) -> Option(ByteSpan) {
+    const h_opt: Option(Hit) = anchored_hit(needle, line, fold, anchor);
+    var h: Hit = match h_opt {
+        Some(x) => { x }
+        None => { return None; }
+    };
+    return Some(ByteSpan { start: h.start, end: h.start + h.end });
+}
+
+// Prepare a reusable anchor slot for `needle` (folded when `fold` is `CaseFold.Fold`).
+pub fn AnchorSlot.new(needle: []u8, fold: CaseFold) -> AnchorSlot {
+    var owned: vec.Vec(u8) = vec.Vec(u8).new();
+    var i: usize = 0;
+    while i < needle.len() {
+        owned.push(needle[i]);
+        i = i + 1;
+    }
+    var folding: bool = false;
+    match fold {
+        CaseFold.Fold => { folding = true; }
+        CaseFold.Sensitive => { folding = false; }
+    }
+    return AnchorSlot { needle: owned, fold: folding };
+}
+
+// One-shot: where `needle` first sits in `line` as a literal, folded as `mode` asks.
+pub fn exact_at(needle: str, line: str, mode: CaseMode) -> Option(u64) {
+    const nb: vec.Vec(u8) = str_bytes(needle);
+    const lb: vec.Vec(u8) = str_bytes(line);
+    const nbs: []u8 = nb.as_slice();
+    const lbs: []u8 = lb.as_slice();
+    const fc: CaseFold = fold_of(mode, nbs);
+    var folding: bool = false;
+    match fc {
+        CaseFold.Fold => { folding = true; }
+        CaseFold.Sensitive => { folding = false; }
+    }
+    const n: u64 = nbs.len() as u64;
+    var at: u64 = 0;
+    while at + n <= lbs.len() as u64 {
+        if region_eq(nbs, lbs, at, folding) {
+            return Some(at);
+        }
+        at = at + 1;
+    }
+    return None;
+}
+
+// One-shot anchored score for `needle` in `line`, or `None` when empty or absent in that shape.
+pub fn anchored(needle: str, line: str, mode: CaseMode, anchor: Anchor) -> Option(i64) {
+    if needle.len() == 0 {
+        return None;
+    }
+    const nb: vec.Vec(u8) = str_bytes(needle);
+    const lb: vec.Vec(u8) = str_bytes(line);
+    const nbs: []u8 = nb.as_slice();
+    const lbs: []u8 = lb.as_slice();
+    const fc: CaseFold = fold_of(mode, nbs);
+    var folding: bool = false;
+    match fc {
+        CaseFold.Fold => { folding = true; }
+        CaseFold.Sensitive => { folding = false; }
+    }
+    return anchored_score_inner(nbs, lbs, folding, anchor);
+}
+
+// ---------------------------------------------------------------------------
+// Matcher
+// ---------------------------------------------------------------------------
+
+pub fn Matcher.new(mode: CaseMode) -> Matcher {
+    return Matcher { mode: mode };
+}
+
+// Score of matching `needle` inside `hay`, or `None` when it is not a subsequence.
+pub fn Matcher.score_only(self: ref(Matcher), needle: []u8, hay: []u8) -> Option(i64) {
+    const n: u64 = needle.len() as u64;
+    if n == 0 {
+        return Some(0);
+    }
+    if hay.len() == 0 || ((n - 1) >> 2) >= hay.len() as u64 {
+        return None;
+    }
+    match self.mode {
+        CaseMode.Smart => {
+            const fold: bool = !has_upper(needle);
+            return score_folded(needle, hay, fold);
+        }
+        CaseMode.Insensitive => {
+            return score_folded(needle, hay, true);
+        }
+        CaseMode.Sensitive => {
+            if n > hay.len() as u64 {
+                return None;
+            }
+            return score_folded(needle, hay, false);
+        }
+    }
+}
+
+// Score using a precomputed `CaseFold` (skips repeated `has_upper` scans).
+pub fn Matcher.score_only_folded(self: ref(Matcher), needle: []u8, hay: []u8, fold: CaseFold) -> Option(i64) {
+    var folding: bool = false;
+    match fold {
+        CaseFold.Fold => { folding = true; }
+        CaseFold.Sensitive => { folding = false; }
+    }
+    return score_folded(needle, hay, folding);
+}
+
+// Score and matched byte offsets using a precomputed `CaseFold`, appending offsets to `out`.
+pub fn Matcher.match_indices_folded_into(self: ref(Matcher), needle: []u8, hay: []u8, fold: CaseFold, out: ^vec.Vec(u64)) -> Option(i64) {
+    var folding: bool = false;
+    match fold {
+        CaseFold.Fold => { folding = true; }
+        CaseFold.Sensitive => { folding = false; }
+    }
+    if needle.len() as u64 == 0 {
+        return Some(0);
+    }
+    return dp_positions(needle, hay, folding, out);
+}
+
+// Score and strictly increasing matched haystack byte offsets.
+pub fn Matcher.match_indices(self: ref(Matcher), needle: []u8, hay: []u8) -> Option(Match) {
+    if needle.len() as u64 == 0 {
+        return Some(Match { score: 0, positions: vec.Vec(u64).new() });
+    }
+    const fc: CaseFold = fold_of(self.mode, needle);
+    var folding: bool = false;
+    match fc {
+        CaseFold.Fold => { folding = true; }
+        CaseFold.Sensitive => { folding = false; }
+    }
+    var positions: vec.Vec(u64) = vec.Vec(u64).new();
+    const score_opt: Option(i64) = dp_positions(needle, hay, folding, ^positions);
+    var score: i64 = match score_opt {
+        Some(s) => { s }
+        None => { return None; }
+    };
+    return Some(Match { score: score, positions: positions });
+}
+
+// Score `needle` within `text[start..end]` (a short candidate window).
+pub fn Matcher.score_ascii_window(self: ref(Matcher), needle: []u8, text: []u8, start: u64, end: u64, fold: CaseFold, goal: MatchGoal) -> Option(i64) {
+    var folding: bool = false;
+    match fold {
+        CaseFold.Fold => { folding = true; }
+        CaseFold.Sensitive => { folding = false; }
+    }
+    const line: []u8 = text[start as usize..end as usize];
+    if needle.len() as u64 == 0 {
+        return Some(0);
+    }
+    if needle.len() as u64 > line.len() as u64 {
+        return None;
+    }
+    var need_score: bool = false;
+    match goal {
+        MatchGoal.Score => { need_score = true; }
+        MatchGoal.Exists => { need_score = false; }
+    }
+    if !need_score {
+        if is_subseq_bytes(needle, line, folding) {
+            return Some(0);
+        }
+        return None;
+    }
+    return dp_score(needle, line, folding);
+}
+
+// Fast path starting at `first` (a hint for where `needle[0]` was located). Returns `Some(0)`
+// for an empty needle; otherwise scores `needle` in `hay`.
+pub fn Matcher.score_ascii_from(self: ref(Matcher), needle: []u8, hay: []u8, fold: CaseFold, first: u64) -> Option(i64) {
+    var folding: bool = false;
+    match fold {
+        CaseFold.Fold => { folding = true; }
+        CaseFold.Sensitive => { folding = false; }
+    }
+    if needle.len() as u64 == 0 {
+        return Some(0);
+    }
+    if first >= hay.len() as u64 {
+        return None;
+    }
+    return dp_score(needle, hay, folding);
+}
+
+// Anchored matched byte span using `slot`'s owned needle.
+pub fn Matcher.anchored_span(self: ref(Matcher), slot: AnchorSlot, line: []u8, anchor: Anchor) -> Option(ByteSpan) {
+    const nb: []u8 = slot.needle.as_slice();
+    return anchored_span_inner(nb, line, slot.fold, anchor);
+}
+
+// Anchored score using `slot`'s owned needle.
+pub fn Matcher.anchored_score(self: ref(Matcher), slot: AnchorSlot, line: []u8, anchor: Anchor) -> Option(i64) {
+    const nb: []u8 = slot.needle.as_slice();
+    return anchored_score_inner(nb, line, slot.fold, anchor);
+}
+
+// Fused single-term record scanner over `text[pos0..stop]` separated by `sep`. Scores (or tests
+// existence of) `needle` in each record, appending hits to `out`. Prefilter hints
+// (`skip_byte` / `skip_flags`) are accepted for API parity; `max_hits` caps `out`.
+pub fn Matcher.scan_ascii_records(self: ref(Matcher), needle: []u8, text: []u8, pos0: u64, stop0: u64, sep: u8, fold: CaseFold, goal: MatchGoal, skip_byte: u8, skip_flags: u8, max_hits: u64, out: ^vec.Vec(ScanHit)) -> u64 {
+    var folding: bool = false;
+    match fold {
+        CaseFold.Fold => { folding = true; }
+        CaseFold.Sensitive => { folding = false; }
+    }
+    var need_score: bool = false;
+    match goal {
+        MatchGoal.Score => { need_score = true; }
+        MatchGoal.Exists => { need_score = false; }
+    }
+    const tlen: u64 = text.len() as u64;
+    var stop: u64 = stop0;
+    if stop > tlen {
+        stop = tlen;
+    }
+    if pos0 >= stop {
+        return pos0;
+    }
+    const n: u64 = needle.len() as u64;
+    if n == 0 {
+        return stop;
+    }
+    var start: u64 = pos0;
+    while start < stop {
+        var at: u64 = stop;
+        var k: u64 = start;
+        while k < stop {
+            if text[k as usize] == sep {
+                at = k;
+                break;
+            }
+            k = k + 1;
+        }
+        const has_cr: bool = sep == 10 && at > start && text[(at - 1) as usize] == 13;
+        var end: u64 = at;
+        if has_cr {
+            end = at - 1;
+        }
+        var pos: u64 = at + 1;
+        if at >= stop {
+            pos = stop;
+        }
+        if end - start >= n {
+            const line: []u8 = text[start as usize..end as usize];
+            var sc: Option(i64) = None;
+            if need_score {
+                sc = dp_score(needle, line, folding);
+            } else {
+                if is_subseq_bytes(needle, line, folding) {
+                    sc = Some(0);
+                }
+            }
+            const found: Option(i64) = sc;
+            match found {
+                Some(score) => {
+                    var lc: u64 = (end - start) << 1;
+                    if has_cr {
+                        lc = lc | 1;
+                    }
+                    out.push(ScanHit { start: start, len_cr: lc, score: score });
+                    if max_hits > 0 && out.len() as u64 >= max_hits {
+                        return pos;
+                    }
+                }
+                None => {}
+            }
+        }
+        start = pos;
+    }
+    return stop;
+}
+
+// ---------------------------------------------------------------------------
+// Query ranking
+// ---------------------------------------------------------------------------
+
+// Score one term against one line: `None` rejects the line, `Some(s)` adds `s` to its score.
+fn term_score(mode: CaseMode, kind: q.TermKind, negate: bool, needle: []u8, line: []u8) -> Option(i64) {
+    const fc: CaseFold = fold_of(mode, needle);
+    var folding: bool = false;
+    match fc {
+        CaseFold.Fold => { folding = true; }
+        CaseFold.Sensitive => { folding = false; }
+    }
+    if negate && kind == q.TermKind.Fuzzy {
+        if is_subseq_bytes(needle, line, folding) {
+            return None;
+        }
+        return Some(0);
+    }
+    var sc: Option(i64) = None;
+    if kind == q.TermKind.Fuzzy {
+        sc = dp_score(needle, line, folding);
+    } else if kind == q.TermKind.Exact {
+        sc = anchored_score_inner(needle, line, folding, Anchor.Exact);
+    } else if kind == q.TermKind.Boundary {
+        sc = anchored_score_inner(needle, line, folding, Anchor.Boundary);
+    } else if kind == q.TermKind.Prefix {
+        sc = anchored_score_inner(needle, line, folding, Anchor.Prefix);
+    } else if kind == q.TermKind.Suffix {
+        sc = anchored_score_inner(needle, line, folding, Anchor.Suffix);
+    } else {
+        sc = anchored_score_inner(needle, line, folding, Anchor.Whole);
+    }
+    if negate {
+        const hit: Option(i64) = sc;
+        match hit {
+            Some(_) => { return None; }
+            None => { return Some(0); }
+        }
+    }
+    return sc;
+}
+
+fn cand_better(a: Cand, b: Cand) -> bool {
+    if a.score != b.score {
+        return a.score > b.score;
+    }
+    if a.len != b.len {
+        return a.len < b.len;
+    }
+    return a.index < b.index;
+}
+
+// In-place bottom-up merge sort, best candidate first.
+fn sort_cands(v: ^vec.Vec(Cand)) {
+    const n: u64 = v.len() as u64;
+    if n <= 1 {
+        return;
+    }
+    var tmp: vec.Vec(Cand) = vec.Vec(Cand).filled(n as usize, Cand { index: 0, score: 0, len: 0 });
+    var width: u64 = 1;
+    while width < n {
+        var start: u64 = 0;
+        while start < n {
+            var mid: u64 = start + width;
+            if mid > n {
+                mid = n;
+            }
+            var end: u64 = start + 2 * width;
+            if end > n {
+                end = n;
+            }
+            var i: u64 = start;
+            var j: u64 = mid;
+            var k: u64 = start;
+            while i < mid && j < end {
+                if cand_better(v[i as usize], v[j as usize]) {
+                    tmp.set(k as usize, v[i as usize]);
+                    i = i + 1;
+                } else {
+                    tmp.set(k as usize, v[j as usize]);
+                    j = j + 1;
+                }
+                k = k + 1;
+            }
+            while i < mid {
+                tmp.set(k as usize, v[i as usize]);
+                i = i + 1;
+                k = k + 1;
+            }
+            while j < end {
+                tmp.set(k as usize, v[j as usize]);
+                j = j + 1;
+                k = k + 1;
+            }
+            start = end;
+        }
+        var k2: u64 = 0;
+        while k2 < n {
+            v.set(k2 as usize, tmp[k2 as usize]);
+            k2 = k2 + 1;
+        }
+        width = width * 2;
+    }
+}
+
+// The lines `query` keeps, best first: score descending, then shorter line, then input order,
+// cut to `limit` lines (`0` keeps every match). An empty query keeps every line, shorter first.
+pub fn Matcher.rank_lines(self: ref(Matcher), query: str, lines: []str, limit: u64, mode: q.QueryMode) -> vec.Vec(Ranked) {
+    var out: vec.Vec(Ranked) = vec.Vec(Ranked).new();
+    const nl: u64 = lines.len() as u64;
+    if nl == 0 {
+        return out;
+    }
+    const terms: vec.Vec(q.Term) = q.parse_terms(query, mode);
+    const nt: u64 = terms.len() as u64;
+    var cands: vec.Vec(Cand) = vec.Vec(Cand).new();
+    var i: u64 = 0;
+    while i < nl {
+        const line_str: str = lines[i as usize];
+        const lb: vec.Vec(u8) = str_bytes(line_str);
+        const lbs: []u8 = lb.as_slice();
+        var total: i64 = 0;
+        var rejected: bool = false;
+        if nt != 0 {
+            var t: u64 = 0;
+            while t < nt && !rejected {
+                const r: Option(ref(q.Term)) = terms.at(t as usize);
+                match r {
+                    Some(tref) => {
+                        const sc: Option(i64) = term_score(self.mode, tref.kind, tref.negate, tref.text.as_slice(), lbs);
+                        match sc {
+                            Some(v) => { total = total + v; }
+                            None => { rejected = true; }
+                        }
+                    }
+                    None => { rejected = true; }
+                }
+                t = t + 1;
+            }
+        }
+        if !rejected {
+            cands.push(Cand { index: i, score: total, len: lbs.len() as u64 });
+        }
+        i = i + 1;
+    }
+    sort_cands(^cands);
+    var kept: u64 = cands.len() as u64;
+    if limit > 0 && limit < kept {
+        kept = limit;
+    }
+    var k: u64 = 0;
+    while k < kept {
+        const c: Cand = cands[k as usize];
+        out.push(Ranked { index: c.index, score: c.score });
+        k = k + 1;
+    }
+    return out;
+}

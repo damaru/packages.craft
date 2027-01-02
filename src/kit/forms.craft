@@ -1,0 +1,651 @@
+// forms.craft — Phase-14 kit form widgets (task P14.1).
+//
+// Port of the Claw `tea` plugin form components
+// (../claw/plugins/tea/tea_checkbox.c, tea_radio.c, tea_radio_group.c,
+// tea_paginator.c) into the Craft kit idiom: retained state structs with
+// key-handling methods plus declaration builders that compose the P8
+// `View<Msg>` builder (src/view.craft) and the leaf emitters (src/leaves.craft),
+// the way src/kit/{chrome,dialog,feedback,table}.craft do for Upstream's
+// `tui/kit/*` (upstream).
+//
+// Semantics kept from tea:
+//   * checkbox — `checked` flips on Space/Enter and is ignored while
+//     `disabled`; renders `[ ]` / `[x]`.
+//   * radio — Space/Enter marks the option selected; re-selecting the selected
+//     option is a no-op, and a disabled option never selects.
+//   * radio_group — Up/`k` and Down/`j` move the cursor without wrapping,
+//     Space/Enter confirms the cursor's option, an empty option list falls back
+//     to tea's two placeholders (`"Option 1"`/`"1"`, `"Option 2"`/`"2"`), and
+//     `selected` is clamped into range at construction and after every jump.
+//   * paginator — `pages = ceil(total / per_page)` and never below 1, the page
+//     index clamped into `0..pages - 1`, Left/`h` and Right/`l` step pages, and
+//     `items_on_page` clamps the visible slice.
+//
+// Deviations from tea (recorded in examples/tui/PORT-PLAN.md under P14.1):
+//   * tea components are C structs driven by a `props` value map whose handlers
+//     return a `TeaCmd *` message; Craft has neither, so each widget is a
+//     `pub struct` with public fields, a constructor reproducing tea's prop
+//     defaults, and methods returning plain `bool` / `u64` / `Option(u64)`
+//     facts instead of commands. The tea message payload *is* the method's
+//     return value (`checkbox.handle` -> whether it flipped,
+//     `radio_group.handle_select` -> the selected index), which is what a
+//     Craft caller folds into its own `Msg` type.
+//   * tea emits raw SGR escapes per glyph (`38;5;39` / `;42` / `;240` / `;244`);
+//     the Craft builders emit theme pens through `leaves.text`, matching the
+//     kit precedent instead of hard-coding SGR bytes.
+//   * tea's paginator paints one styled dot per page (or `n/N` under
+//     `arabic`). A Craft declaration is a node tree, so `paginator_row` emits a
+//     single text leaf: `"page x of y"`, or tea's `"x/N"` when `arabic` is set.
+//     `Paginator.fraction` exposes the `"x/N"` form on its own.
+//   * tea's C ints can go negative, so it clamps `sel < 0` and `page < 0`;
+//     Craft's `u64` cannot, so only the upper clamp exists and `prev` guards
+//     the lower bound explicitly.
+//   * tea's `strdup`ed labels/values are borrowed `str` fields here (the
+//     src/kit precedent for `str` fields): the caller owns the text.
+//
+// The public API follows tea's names where Craft allows; see PORT-PLAN.md P14.1.
+
+use vec = include(std/vec.craft);
+use text = include(std/str.craft);
+use sty = include(../style.craft);
+use theme = include(../theme.craft);
+use view = include(../view.craft);
+use leaves = include(../leaves.craft);
+use commands = include(../commands.craft);
+use keys = include(../../tokens/src/keys.craft);
+use esc = include(../../terminal/src/escape.craft);
+
+// ---- constants ------------------------------------------------------------------------
+
+// Space plus the vim-style aliases the form widgets listen for, next to the
+// `KEY_*` codes in packages/tokens/src/keys.craft.
+const CODE_SPACE: u32 = 32; // ' '
+const CODE_H: u32 = 104; // 'h'
+const CODE_J: u32 = 106; // 'j'
+const CODE_K: u32 = 107; // 'k'
+const CODE_L: u32 = 108; // 'l'
+
+// ---- small helpers ------------------------------------------------------------------------
+
+/// Appends `v` in decimal to `buf`. The port has no integer formatter in scope
+/// (tea uses `snprintf("%d/%d")` for the paginator label), so the digits go
+/// through a fixed 20-slot buffer — the largest u64 has 20 digits.
+pub fn write_u64(buf: ^text.String, v: u64) {
+    var digits: [20]u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    if v == 0 {
+        buf.push_byte(48);
+        return;
+    }
+    var k: usize = 0;
+    var n: u64 = v;
+    while n > 0 {
+        digits[k] = ((n % 10) as u8) + 48;
+        n = n / 10;
+        k = k + 1;
+    }
+    while k > 0 {
+        k = k - 1;
+        buf.push_byte(digits[k]);
+    }
+}
+
+/// The ink a mark uses: accent when focused, ok when checked, quiet otherwise
+/// (tea's `38;5;39` / `;42` / `;244` triple). `pub` because Craft has no
+/// package-private tier and the generic builders must reach it (P3.4
+/// precedent); internal to the tui package by convention.
+pub fn mark_pen(on: bool, focused: bool, th: theme.Theme) -> sty.InkPen {
+    if focused {
+        return th.accent;
+    }
+    if on {
+        return th.ok;
+    }
+    return th.quiet;
+}
+
+/// The ink for a radio-group row. tea's `rg_view` picks the accent only for the
+/// row that is BOTH the cursor and focused — a focused group paints its other
+/// rows normally — so this differs from `mark_pen`, whose subject is the one
+/// widget that owns focus.
+pub fn cursor_pen(on: bool, focused: bool, th: theme.Theme) -> sty.InkPen {
+    if on && focused {
+        return th.accent;
+    }
+    if on {
+        return th.ok;
+    }
+    return th.quiet;
+}
+
+/// Copies an option list into a fresh vector: Craft's `vec.Vec` has no
+/// `clone`, and `RadioGroup.new` must not alias the caller's list (tea builds
+/// its own `labels`/`values` arrays in `add_option`).
+pub fn radio_options_copy(options: &vec.Vec(Radio)) -> vec.Vec(Radio) {
+    var out: vec.Vec(Radio) = vec.Vec(Radio).new();
+    var i: usize = 0;
+    while i < options.len() {
+        out.push(options.get(i));
+        i = i + 1;
+    }
+    return out;
+}
+
+/// The box glyph, on or off.
+pub fn checkbox_mark(checked: bool) -> str(static) {
+    if checked {
+        return "[x] ";
+    }
+    return "[ ] ";
+}
+
+/// The radio glyph, on or off.
+pub fn radio_mark(selected: bool) -> str(static) {
+    if selected {
+        return "(*) ";
+    }
+    return "( ) ";
+}
+
+// ---- checkbox ----------------------------------------------------------------------------
+
+/// Retained checkbox state (tea `Checkbox`: `checked`, `focused`, `disabled`,
+/// `label`).
+pub struct Checkbox {
+    pub label: str,
+    pub checked: bool,
+    pub focused: bool,
+    pub disabled: bool,
+}
+
+/// Builds an unchecked, unfocused, enabled checkbox: tea's `label` prop with
+/// the other props at their `false` defaults.
+pub fn checkbox(label: str) -> Checkbox {
+    return Checkbox {
+        label: label,
+        checked: false,
+        focused: false,
+        disabled: false,
+    };
+}
+
+/// Flips `checked` and returns the new state; a disabled box never flips (tea's
+/// early return in `cb_update`).
+pub fn Checkbox.toggle(self: ^Checkbox) -> bool {
+    if self.disabled {
+        return self.checked;
+    }
+    self.checked = !self.checked;
+    return self.checked;
+}
+
+/// Handles one event: Space or Enter flips the box (tea's `cb_update`), so the
+/// return value is whether the state changed.
+pub fn Checkbox.handle(self: ^Checkbox, ev: esc.Event) -> bool {
+    if self.disabled {
+        return false;
+    }
+    if commands.matches_chord(commands.chord(CODE_SPACE, 0), ev)
+        || commands.matches_chord(commands.chord(keys.KEY_ENTER, 0), ev) {
+        self.checked = !self.checked;
+        return true;
+    }
+    return false;
+}
+
+/// Emits the checkbox as one keyed one-row leaf: the box glyph `[x] `, the
+/// label, and the ink focus decides (accent when focused, ok when checked,
+/// quiet otherwise). Returns the row's close `ViewErr`.
+pub fn checkbox_row(
+    M: type,
+    v: ^view.View(M),
+    key: str,
+    c: ref(Checkbox),
+) -> view.ViewErr {
+    var b: sty.Box = sty.Box.hug();
+    b.height = sty.Sizing.Fixed(1);
+    b.focusable = c.focused;
+    b.clip = true;
+    const row: view.Group = v.open_row_keyed(key, b);
+    const pen: sty.InkPen = mark_pen(c.checked, c.focused, v.theme);
+    var to: sty.TextOptions = leaves.text_options();
+    to.foreground = pen.foreground;
+    to.attributes = pen.attributes;
+    var label: text.String = text.String.new();
+    label.push_str(checkbox_mark(c.checked));
+    label.push_str(c.label);
+    leaves.text(M, v, label.as_str(), to);
+    return v.end(row);
+}
+
+// ---- radio ----------------------------------------------------------------------------
+
+/// One radio option (tea `Radio`): display `label`, reported `value`.
+pub struct Radio {
+    pub label: str,
+    pub value: str,
+    pub selected: bool,
+    pub focused: bool,
+    pub disabled: bool,
+}
+
+/// Builds an unselected, unfocused, enabled option whose value is its label
+/// (tea's `add_option(g, label, label)` fallback).
+pub fn radio(label: str) -> Radio {
+    return Radio {
+        label: label,
+        value: label,
+        selected: false,
+        focused: false,
+        disabled: false,
+    };
+}
+
+/// Builds an option with an explicit value (tea's `{ label, value }` option
+/// map entry).
+pub fn radio_value(label: str, value: str) -> Radio {
+    return Radio {
+        label: label,
+        value: value,
+        selected: false,
+        focused: false,
+        disabled: false,
+    };
+}
+
+/// Marks the option selected and reports whether that is new; a no-op while
+/// `disabled` (tea's `radio_update`).
+pub fn Radio.select(self: ^Radio) -> bool {
+    if self.disabled {
+        return false;
+    }
+    const was: bool = self.selected;
+    self.selected = true;
+    return !was;
+}
+
+/// Handles one event: Space or Enter selects the option and returns whether
+/// that is new. `None` for any other event or a disabled option.
+pub fn Radio.handle(self: ^Radio, ev: esc.Event) -> Option(bool) {
+    if self.disabled {
+        return Option.None;
+    }
+    if !commands.matches_chord(commands.chord(CODE_SPACE, 0), ev)
+        && !commands.matches_chord(commands.chord(keys.KEY_ENTER, 0), ev) {
+        return Option.None;
+    }
+    const before: bool = self.selected;
+    self.selected = true;
+    return Option.Some(!before);
+}
+
+/// Emits one radio option as a keyed one-row leaf: the glyph, the label, and
+/// the ink focus decides.
+pub fn radio_row(
+    M: type,
+    v: ^view.View(M),
+    key: str,
+    r: ref(Radio),
+) -> view.ViewErr {
+    var b: sty.Box = sty.Box.hug();
+    b.height = sty.Sizing.Fixed(1);
+    b.focusable = r.focused;
+    b.clip = true;
+    const row: view.Group = v.open_row_keyed(key, b);
+    const pen: sty.InkPen = mark_pen(r.selected, r.focused, v.theme);
+    var to: sty.TextOptions = leaves.text_options();
+    to.foreground = pen.foreground;
+    to.attributes = pen.attributes;
+    to.bold = true;
+    var label: text.String = text.String.new();
+    label.push_str(radio_mark(r.selected));
+    label.push_str(r.label);
+    leaves.text(M, v, label.as_str(), to);
+    return v.end(row);
+}
+
+// ---- radio group --------------------------------------------------------------------------
+
+/// One-of selection over `options`. `selected` is the cursor index (tea's
+/// `RadioGroup.sel`): the row carrying the `(*)` mark, and the one Space/Enter
+/// confirms. Clamped into range by `RadioGroup.new`, `goto`, and `move_by`.
+pub struct RadioGroup {
+    pub options: vec.Vec(Radio),
+    pub selected: u64,
+    pub focused: bool,
+    pub disabled: bool,
+}
+
+/// Builds a group with tea's defaults: unfocused, enabled, cursor on
+/// `selected` clamped into `0..options.len() - 1`. An empty option list falls
+/// back to tea's two placeholders (`"Option 1"`/`"1"`, `"Option 2"`/`"2"`).
+pub fn RadioGroup.new(options: &vec.Vec(Radio), selected: u64) -> RadioGroup {
+    var g: RadioGroup = RadioGroup {
+        options: radio_options_copy(options),
+        selected: selected,
+        focused: false,
+        disabled: false,
+    };
+    // tea's `rg_init` fallback: an option-less group gets two placeholders.
+    if g.options.len() == 0 {
+        g.options.push(Radio {
+            label: "Option 1",
+            value: "1",
+            selected: false,
+            focused: false,
+            disabled: false,
+        });
+        g.options.push(Radio {
+            label: "Option 2",
+            value: "2",
+            selected: false,
+            focused: false,
+            disabled: false,
+        });
+    }
+    g.clamp();
+    return g;
+}
+
+/// Clamps the cursor into the option list (tea's `sel` fixups in `rg_init`).
+pub fn RadioGroup.clamp(self: ^RadioGroup) {
+    if self.options.len() == 0 {
+        self.selected = 0;
+        return;
+    }
+    const last: u64 = (self.options.len() - 1) as u64;
+    if self.selected > last {
+        self.selected = last;
+    }
+}
+
+/// Moves the cursor by `delta` options without wrapping (tea's `up`/`k` and
+/// `down`/`j` arms); returns whether the cursor moved.
+pub fn RadioGroup.move_by(self: ^RadioGroup, delta: i64) -> bool {
+    if self.options.len() == 0 {
+        return false;
+    }
+    const before: u64 = self.selected;
+    if delta < 0 {
+        if self.selected > 0 {
+            self.selected = self.selected - 1;
+        }
+    } else if delta > 0 {
+        const last: u64 = (self.options.len() - 1) as u64;
+        if self.selected < last {
+            self.selected = self.selected + 1;
+        }
+    }
+    return self.selected != before;
+}
+
+/// Jumps the cursor to `idx`, clamped into range; returns whether it moved.
+pub fn RadioGroup.goto(self: ^RadioGroup, idx: u64) -> bool {
+    const before: u64 = self.selected;
+    self.selected = idx;
+    self.clamp();
+    return self.selected != before;
+}
+
+/// The cursor's option value (tea's `radio_selected` `value` payload), or the
+/// empty string for an empty group.
+pub fn RadioGroup.value(a: lifetime, self: ref(a, RadioGroup)) -> str(a) {
+    if self.options.len() == 0 {
+        return "";
+    }
+    var idx: u64 = self.selected;
+    const n: u64 = self.options.len() as u64;
+    if idx >= n {
+        idx = n - 1;
+    }
+    const opt: ref(a, Radio) = self.options.get_ref(idx as usize);
+    return opt.value;
+}
+
+/// The cursor's option label.
+pub fn RadioGroup.label(a: lifetime, self: ref(a, RadioGroup)) -> str(a) {
+    if self.options.len() == 0 {
+        return "";
+    }
+    var idx: u64 = self.selected;
+    if idx >= self.options.len() as u64 {
+        idx = (self.options.len() - 1) as u64;
+    }
+    const opt: ref(a, Radio) = self.options.get_ref(idx as usize);
+    return opt.label;
+}
+
+/// Handles Up/`k` and Down/`j` (tea's `rg_update` move arms): moves the cursor
+/// without wrapping and returns whether it moved. A disabled group ignores
+/// every key.
+pub fn RadioGroup.handle_move(self: ^RadioGroup, ev: esc.Event) -> bool {
+    if self.disabled || self.options.len() == 0 {
+        return false;
+    }
+    if commands.matches_chord(commands.chord(keys.KEY_UP, 0), ev)
+        || commands.matches_chord(commands.chord(CODE_K, 0), ev) {
+        if self.selected == 0 {
+            return false;
+        }
+        self.selected = self.selected - 1;
+        return true;
+    }
+    if commands.matches_chord(commands.chord(keys.KEY_DOWN, 0), ev)
+        || commands.matches_chord(commands.chord(CODE_J, 0), ev) {
+        const last: u64 = (self.options.len() - 1) as u64;
+        if self.selected >= last {
+            return false;
+        }
+        self.selected = self.selected + 1;
+        return true;
+    }
+    return false;
+}
+
+/// Handles Space and Enter (tea's `rg_update` select arm): returns
+/// `Some(index)` — the tea `radio_selected` payload's `index` — for the
+/// cursor's option, or `None` when disabled, empty, or the event is something
+/// else. Read the value and label through `RadioGroup.value` /
+/// `RadioGroup.label`.
+pub fn RadioGroup.handle_select(self: ^RadioGroup, ev: esc.Event) -> Option(u64) {
+    if self.disabled || self.options.len() == 0 {
+        return Option.None;
+    }
+    if commands.matches_chord(commands.chord(keys.KEY_ENTER, 0), ev)
+        || commands.matches_chord(commands.chord(CODE_SPACE, 0), ev) {
+        return Option.Some(self.selected);
+    }
+    return Option.None;
+}
+
+/// Emits the whole radio group as a keyed column holding one keyed row per
+/// option, each a `(mark) label` text leaf; the cursor row carries `(*)` and
+/// the others `( )` (tea's `rg_view`). Returns the column's close `ViewErr`.
+pub fn radio_group_row(
+    M: type,
+    v: ^view.View(M),
+    key: str,
+    g: ref(RadioGroup),
+) -> view.ViewErr {
+    var cb: sty.Box = sty.Box.hug();
+    cb.focusable = g.focused;
+    const col: view.Group = v.open_col_keyed(key, cb);
+    var i: u64 = 0;
+    while i < g.options.len() as u64 {
+        const sc: view.IdScope = v.push_index(i);
+        var rb: sty.Box = sty.Box.hug();
+        rb.height = sty.Sizing.Fixed(1);
+        rb.focusable = i == g.selected && g.focused;
+        rb.clip = true;
+        const row: view.Group = v.open_row_keyed("opt", rb);
+        var to: sty.TextOptions = leaves.text_options();
+        const on: bool = i == g.selected;
+        const pen: sty.InkPen = cursor_pen(on, g.focused, v.theme);
+        to.foreground = pen.foreground;
+        to.attributes = pen.attributes;
+        var label: text.String = text.String.new();
+        label.push_str(radio_mark(on));
+        label.push_str(g.options.get(i as usize).label);
+        leaves.text(M, v, label.as_str(), to);
+        const re: view.ViewErr = v.end(row);
+        const _re: view.ViewErr = re;
+        const pe: view.ViewErr = v.pop_scope(sc);
+        const _pe: view.ViewErr = pe;
+        i = i + 1;
+    }
+    return v.end(col);
+}
+
+// ---- paginator --------------------------------------------------------------------------
+
+/// Retained paginator state (tea `Paginator`: `page`, `per_page`, `total`,
+/// `arabic`).
+pub struct Paginator {
+    pub page: u64,
+    pub per_page: u64,
+    pub total: u64,
+    pub arabic: bool,
+}
+
+/// Builds a paginator on page 0 with tea's `perPage` default of 1 (a `perPage`
+/// below 1 is raised to 1, as `pg_init` does) and page 0.
+pub fn paginator(per_page: u64, total: u64) -> Paginator {
+    var pp: u64 = per_page;
+    if pp < 1 {
+        pp = 1;
+    }
+    return Paginator {
+        page: 0,
+        per_page: pp,
+        total: total,
+        arabic: false,
+    };
+}
+
+/// Page count: `ceil(total / per_page)`, never below 1 (tea's `pages`).
+pub fn Paginator.pages(self: ref(Paginator)) -> u64 {
+    if self.per_page < 1 {
+        return 1;
+    }
+    const n: u64 = (self.total + self.per_page - 1) / self.per_page;
+    if n < 1 {
+        return 1;
+    }
+    return n;
+}
+
+/// Clamps `page` into `0..pages - 1` (tea's `clamp_page`).
+pub fn Paginator.clamp(self: ^Paginator) {
+    const n: u64 = self.pages();
+    if self.page >= n {
+        self.page = n - 1;
+    }
+}
+
+/// Sets `total` and re-clamps (tea's `setTotal` method); returns the new page
+/// count.
+pub fn Paginator.set_total(self: ^Paginator, total: u64) -> u64 {
+    self.total = total;
+    self.clamp();
+    return self.total;
+}
+
+/// Jumps to `page`, clamped (tea's `setPage`); returns the new page index.
+pub fn Paginator.goto(self: ^Paginator, page: u64) -> u64 {
+    self.page = page;
+    self.clamp();
+    return self.page;
+}
+
+/// Steps one page forward, clamped (tea's `next`); returns the new page.
+pub fn Paginator.next(self: ^Paginator) -> u64 {
+    self.page = self.page + 1;
+    self.clamp();
+    return self.page;
+}
+
+/// Steps one page back, clamped (tea's `prev`); returns the new page index.
+pub fn Paginator.prev(self: ^Paginator) -> u64 {
+    if self.page > 0 {
+        self.page = self.page - 1;
+    }
+    self.clamp();
+    return self.page;
+}
+
+/// How many items the current page shows (tea's `itemsOnPage`): the clamped
+/// remainder of `total` after the pages before it.
+pub fn Paginator.items_on_page(self: ref(Paginator)) -> u64 {
+    const taken: u64 = self.page * self.per_page;
+    if taken >= self.total {
+        return 0;
+    }
+    const left: u64 = self.total - taken;
+    if left > self.per_page {
+        return self.per_page;
+    }
+    return left;
+}
+
+/// tea's `"n/N"` page fraction.
+pub fn Paginator.fraction(self: ref(Paginator)) -> text.String {
+    var out: text.String = text.String.new();
+    write_u64(^out, self.page + 1);
+    out.push_byte(47); // '/'
+    write_u64(^out, self.pages());
+    return out;
+}
+
+/// The rendered page label: tea's `"x/N"` when `arabic` is set, otherwise the
+/// `"page x of y"` prose the P14.1 task asks for.
+pub fn Paginator.text(self: ref(Paginator)) -> text.String {
+    var out: text.String = text.String.new();
+    if self.arabic {
+        return self.fraction();
+    }
+    out.push_str("page ");
+    write_u64(^out, self.page + 1);
+    out.push_str(" of ");
+    write_u64(^out, self.pages());
+    return out;
+}
+
+/// Steps pages with Left/`h` and Right/`l` (tea's `pg_update`); returns whether
+/// the page changed.
+pub fn Paginator.handle(self: ^Paginator, ev: esc.Event) -> bool {
+    const before: u64 = self.page;
+    if commands.matches_chord(commands.chord(keys.KEY_LEFT, 0), ev)
+        || commands.matches_chord(commands.chord(CODE_H, 0), ev) {
+        self.prev();
+    } else if commands.matches_chord(commands.chord(keys.KEY_RIGHT, 0), ev)
+        || commands.matches_chord(commands.chord(CODE_L, 0), ev) {
+        const _n: u64 = self.next();
+    }
+    return self.page != before;
+}
+
+/// Emits the paginator as a keyed one-row leaf holding its label. tea paints
+/// nothing at all for a single-page paginator; the Craft builder keeps the row
+/// (so the tree shape is stable) and simply omits the label leaf.
+pub fn paginator_row(
+    M: type,
+    v: ^view.View(M),
+    key: str,
+    p: ref(Paginator),
+) -> view.ViewErr {
+    const th: theme.Theme = v.theme;
+    var b: sty.Box = sty.Box.hug();
+    b.height = sty.Sizing.Fixed(1);
+    b.clip = true;
+    const row: view.Group = v.open_row_keyed(key, b);
+    var label: text.String = p.text();
+    if label.len() > 0 {
+        var to: sty.TextOptions = leaves.text_options();
+        to.foreground = th.quiet.foreground;
+        to.attributes = th.quiet.attributes;
+        leaves.text(M, v, label.as_str(), to);
+    }
+    return v.end(row);
+}

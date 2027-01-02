@@ -1,0 +1,8 @@
+[package]
+name = "tui"
+version = "0.1.0"
+edition = "2026"
+
+[lib]
+name = "tui"
+root = "src/lib.craft"

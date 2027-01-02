@@ -1,0 +1,323 @@
+// p3_spec_measure.craft — P3.1 demo: design scales + WCAG helpers (spec.craft)
+// and cell-width measurement / trim specs (measure.craft).
+//
+// Mirrors the key cases from the upstream ui/tokens/spec_tests and
+// the trim/width cases of the upstream text_tests that fall inside P3.1's scope
+// (Prepend/SpacingMark/Hangul-jamo classes are outside the representative
+// tables — see measure.craft's header). Prints PASS and exits 0, or prints
+// FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use text = include(std/str.craft);
+use utf8 = include(std/utf8.craft);
+use spec = include(../tokens/src/spec.craft);
+use meas = include(../tokens/src/measure.craft);
+
+fn check_true(cond: bool, label: str, fails: ^[1]u32) -> void {
+    if !cond {
+        io.println("FAIL:", label);
+        fails[0] = fails[0] + 1;
+    }
+}
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    var d: f32 = a - b;
+    if d < 0.0 {
+        d = -d;
+    }
+    return d <= eps;
+}
+
+fn check_trim(tr: meas.Trim, head: u64, tail: u64, dots: bool, label: str, fails: ^[1]u32) -> void {
+    if tr.head != head || tr.tail != tail || tr.dots != dots {
+        io.println("FAIL:", label, "(got head/tail/dots:", tr.head, tr.tail, tr.dots, ")");
+        fails[0] = fails[0] + 1;
+    }
+}
+
+// Append the UTF-8 encoding of code point `c` to `out`.
+fn push_cp(out: ^text.String, c: char) -> void {
+    const enc: ([4]u8, usize) = utf8.encode(c);
+    var i: usize = 0;
+    while i < enc.1 {
+        out.push_byte(enc.0[i]);
+        i = i + 1;
+    }
+}
+
+fn main() -> i32 {
+    var fails: [1]u32 = [0];
+    const F: ^[1]u32 = ^fails;
+
+    // ---- spec.craft: design scales ----------------------------------------
+    check_true(spec.SPACE_XS == 4.0, "SPACE_XS", F);
+    check_true(spec.SPACE_SM == 8.0, "SPACE_SM", F);
+    check_true(spec.SPACE_MD == 12.0, "SPACE_MD", F);
+    check_true(spec.SPACE_LG == 16.0, "SPACE_LG", F);
+    check_true(spec.SPACE_XL == 24.0, "SPACE_XL", F);
+    check_true(spec.SPACE_2XL == 32.0, "SPACE_2XL", F);
+    check_true(spec.RADIUS_NONE == 0.0, "RADIUS_NONE", F);
+    check_true(spec.RADIUS_SM == 4.0, "RADIUS_SM", F);
+    check_true(spec.RADIUS_MD == 6.0, "RADIUS_MD", F);
+    check_true(spec.RADIUS_LG == 8.0, "RADIUS_LG", F);
+    check_true(spec.RADIUS_XL == 12.0, "RADIUS_XL", F);
+    check_true(spec.BORDER_HAIRLINE == 1.0, "BORDER_HAIRLINE", F);
+    check_true(spec.BORDER_FOCUS == 2.0, "BORDER_FOCUS", F);
+    check_true(
+        spec.SPACE_XS < spec.SPACE_SM
+            && spec.SPACE_SM < spec.SPACE_MD
+            && spec.SPACE_MD < spec.SPACE_LG
+            && spec.SPACE_LG < spec.SPACE_XL
+            && spec.SPACE_XL < spec.SPACE_2XL,
+        "spacing scale ascends",
+        F,
+    );
+    check_true(
+        spec.RADIUS_NONE < spec.RADIUS_SM
+            && spec.RADIUS_SM < spec.RADIUS_MD
+            && spec.RADIUS_MD < spec.RADIUS_LG
+            && spec.RADIUS_LG < spec.RADIUS_XL,
+        "radius scale ascends",
+        F,
+    );
+    check_true(spec.BORDER_HAIRLINE < spec.BORDER_FOCUS, "border scale ascends", F);
+
+    // ---- spec.craft: WCAG 2.1 luminance / contrast ------------------------
+    check_true(spec.relative_luminance(0x000000) == 0.0, "black luminance 0", F);
+    check_true(near(spec.relative_luminance(0xffffff), 1.0, 1.0e-6), "white luminance 1", F);
+    check_true(near(spec.relative_luminance(0xff0000), 0.2126, 1.0e-5), "red luminance", F);
+    check_true(near(spec.relative_luminance(0x00ff00), 0.7152, 1.0e-5), "green luminance", F);
+    check_true(near(spec.relative_luminance(0x0000ff), 0.0722, 1.0e-5), "blue luminance", F);
+    // Bits above 0xRRGGBB are ignored.
+    check_true(
+        spec.relative_luminance(0xab12_3456) == spec.relative_luminance(0x123456),
+        "luminance ignores bits above 23",
+        F,
+    );
+    // Linear segment (10/255 <= 0.04045) and gamma segment (11/255 > 0.04045).
+    check_true(near(spec.relative_luminance(0x0a0a0a), 0.00303527, 1.0e-6), "linear segment", F);
+    check_true(near(spec.relative_luminance(0x0b0b0b), 0.00334654, 1.0e-6), "gamma segment", F);
+
+    check_true(near(spec.contrast_ratio(0xffffff, 0x000000), 21.0, 1.0e-5), "white/black ratio 21", F);
+    const samples: [5]u32 = [0x000000, 0x0f1216, 0x767676, 0xe8605b, 0xffffff];
+    var si: usize = 0;
+    while si < 5 {
+        check_true(spec.contrast_ratio(samples[si], samples[si]) == 1.0, "self ratio 1", F);
+        var sj: usize = 0;
+        while sj < 5 {
+            check_true(
+                spec.contrast_ratio(samples[si], samples[sj]) == spec.contrast_ratio(samples[sj], samples[si]),
+                "ratio symmetric",
+                F,
+            );
+            sj = sj + 1;
+        }
+        si = si + 1;
+    }
+    check_true(near(spec.contrast_ratio(0x767676, 0xffffff), 4.542225, 1.0e-4), "0x767676 ratio", F);
+    check_true(spec.meets_aa(0x767676, 0xffffff), "0x767676 meets AA", F);
+    check_true(spec.meets_aa_large(0x767676, 0xffffff), "0x767676 meets AA-large", F);
+    check_true(!spec.meets_aaa(0x767676, 0xffffff), "0x767676 misses AAA", F);
+    check_true(near(spec.contrast_ratio(0x777777, 0xffffff), 4.478089, 1.0e-4), "0x777777 ratio", F);
+    check_true(!spec.meets_aa(0x777777, 0xffffff), "0x777777 misses AA", F);
+    check_true(spec.meets_aa_large(0x777777, 0xffffff), "0x777777 meets AA-large", F);
+    check_true(near(spec.contrast_ratio(0x595959, 0xffffff), 7.004729, 1.0e-4), "0x595959 ratio", F);
+    check_true(spec.meets_aaa(0x595959, 0xffffff), "0x595959 meets AAA", F);
+    check_true(near(spec.contrast_ratio(0x949494, 0xffffff), 3.033470, 1.0e-4), "0x949494 ratio", F);
+    check_true(spec.meets_aa_large(0x949494, 0xffffff), "0x949494 meets AA-large", F);
+    check_true(!spec.meets_aa(0x949494, 0xffffff), "0x949494 misses AA", F);
+    check_true(near(spec.contrast_ratio(0x959595, 0xffffff), 2.995346, 1.0e-4), "0x959595 ratio", F);
+    check_true(!spec.meets_aa_large(0x959595, 0xffffff), "0x959595 misses AA-large", F);
+    check_true(near(spec.contrast_ratio(0x808080, 0x000000), 5.317210, 1.0e-4), "0x808080/black ratio", F);
+    // WCAG predicates evaluate in f64: pairs strictly below the threshold
+    // whose f64 ratio must not round up (the upstream spec_tests).
+    check_true(!spec.meets_aa_large(0x4f6830, 0x0f1216), "0x4f6830 below AA-large (fwd)", F);
+    check_true(!spec.meets_aa_large(0x0f1216, 0x4f6830), "0x4f6830 below AA-large (rev)", F);
+    check_true(!spec.meets_aa_large(0xc40667, 0x15191e), "0xc40667 below AA-large (fwd)", F);
+    check_true(!spec.meets_aa_large(0x15191e, 0xc40667), "0xc40667 below AA-large (rev)", F);
+    check_true(!spec.meets_aa(0x458301, 0x000000), "0x458301 below AA (fwd)", F);
+    check_true(!spec.meets_aa(0x000000, 0x458301), "0x458301 below AA (rev)", F);
+    check_true(!spec.meets_aa(0x9a6c5a, 0xffffff), "0x9a6c5a below AA", F);
+
+    // ---- measure.craft: scalar widths --------------------------------------
+    check_true(meas.scalar_width(65) == 1, "scalar_width ASCII", F);
+    check_true(meas.scalar_width(0x4e16) == 2, "scalar_width CJK", F);
+    check_true(meas.scalar_width(0x301) == 0, "scalar_width combining acute", F);
+    check_true(meas.scalar_width(0x3164) == 0, "scalar_width Hangul filler", F);
+    check_true(meas.scalar_width(0x1f1e6) == 1, "scalar_width regional indicator", F);
+    check_true(meas.scalar_width(0x7f) == 0, "scalar_width DEL", F);
+    check_true(meas.scalar_width(0x1f44d) == 2, "scalar_width emoji", F);
+    check_true(meas.scalar_width(0xa9) == 1, "scalar_width copyright", F);
+
+    // ---- measure.craft: string / cluster widths ----------------------------
+    check_true(meas.str_width_with("hello", meas.WidthMethod.Unicode) == 5, "width hello", F);
+    check_true(meas.str_width_with("世界", meas.WidthMethod.Unicode) == 4, "width CJK pair", F);
+    check_true(meas.str_width_with("a世b", meas.WidthMethod.Unicode) == 4, "width mixed CJK", F);
+    check_true(meas.str_width_with("café", meas.WidthMethod.Unicode) == 4, "width latin-1 plain_w1", F);
+    check_true(meas.str_width_with("", meas.WidthMethod.Unicode) == 0, "width empty", F);
+
+    // "e" + U+0301: one cluster, one cell.
+    var s_eacute: text.String = text.String.new();
+    s_eacute.push_str("e");
+    push_cp(^s_eacute, '\u{0301}');
+    check_true(meas.str_width_with(s_eacute.as_str(), meas.WidthMethod.Unicode) == 1, "width e+acute", F);
+
+    // U+2764 text presentation (1) vs U+2764 + VS16 emoji presentation (2).
+    var s_heart: text.String = text.String.new();
+    push_cp(^s_heart, '\u{2764}');
+    check_true(meas.str_width_with(s_heart.as_str(), meas.WidthMethod.Unicode) == 1, "width heart text", F);
+    var s_heart_vs: text.String = text.String.new();
+    push_cp(^s_heart_vs, '\u{2764}');
+    push_cp(^s_heart_vs, '\u{fe0f}');
+    check_true(meas.str_width_with(s_heart_vs.as_str(), meas.WidthMethod.Unicode) == 2, "width heart VS16", F);
+
+    // Thumbs-up, and thumbs-up + skin-tone modifier (still 2 cells).
+    var s_thumb: text.String = text.String.new();
+    push_cp(^s_thumb, '\u{1f44d}');
+    check_true(meas.str_width_with(s_thumb.as_str(), meas.WidthMethod.Unicode) == 2, "width thumb", F);
+    var s_thumb_skin: text.String = text.String.new();
+    push_cp(^s_thumb_skin, '\u{1f44d}');
+    push_cp(^s_thumb_skin, '\u{1f3fd}');
+    check_true(meas.str_width_with(s_thumb_skin.as_str(), meas.WidthMethod.Unicode) == 2, "width thumb+skin", F);
+
+    // Flag: regional indicator pair (2 cells, one cluster).
+    var s_flag: text.String = text.String.new();
+    push_cp(^s_flag, '\u{1f1fa}');
+    push_cp(^s_flag, '\u{1f1f8}');
+    check_true(meas.str_width_with(s_flag.as_str(), meas.WidthMethod.Unicode) == 2, "width RI flag", F);
+
+    // ZWJ family: 2 cells under Unicode/UnicodeWide, 6 under NoZwj/Wcwidth.
+    var s_fam: text.String = text.String.new();
+    push_cp(^s_fam, '\u{1f468}');
+    push_cp(^s_fam, '\u{200d}');
+    push_cp(^s_fam, '\u{1f469}');
+    push_cp(^s_fam, '\u{200d}');
+    push_cp(^s_fam, '\u{1f467}');
+    const fam: str = s_fam.as_str();
+    check_true(meas.str_width_with(fam, meas.WidthMethod.Unicode) == 2, "family Unicode width", F);
+    check_true(meas.str_width_with(fam, meas.WidthMethod.UnicodeWide) == 2, "family UnicodeWide width", F);
+    check_true(meas.str_width_with(fam, meas.WidthMethod.NoZwj) == 6, "family NoZwj width", F);
+    check_true(meas.str_width_with(fam, meas.WidthMethod.Wcwidth) == 6, "family Wcwidth width", F);
+
+    // Tabs count as `tab_width` cells; totals saturate at u64::MAX.
+    check_true(meas.str_width_range_with("a\tb", 0, 3, meas.WidthMethod.Unicode, 4) == 6, "tab width 4", F);
+    check_true(meas.str_width_range_with("a\tb", 0, 3, meas.WidthMethod.Unicode, 0) == 2, "tab width 0", F);
+    const u64_max: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+    check_true(
+        meas.str_width_range_with("\t", 0, 1, meas.WidthMethod.Unicode, u64_max) == u64_max,
+        "tab saturates",
+        F,
+    );
+    // Out-of-range `end` clamps: cluster_width_with("a", 0, 99, ..) == 1.
+    check_true(meas.cluster_width_with("a", 0, 99, meas.WidthMethod.Unicode) == 1, "cluster width clamps", F);
+    check_true(meas.cluster_width_with("a", 5, 99, meas.WidthMethod.Unicode) == 0, "cluster width empty", F);
+
+    // ---- measure.craft: trim ------------------------------------------------
+    // "hello world" (11 cells) into 5 cells.
+    const hw: str = "hello world";
+    check_trim(
+        meas.trim(hw, 0, 11, 5, meas.Cut.Right),
+        4, 11, true,
+        "trim Right hello world",
+        F,
+    );
+    check_trim(
+        meas.trim(hw, 0, 11, 5, meas.Cut.Left),
+        0, 7, true,
+        "trim Left hello world",
+        F,
+    );
+    check_trim(
+        meas.trim(hw, 0, 11, 5, meas.Cut.Middle),
+        2, 9, true,
+        "trim Middle hello world",
+        F,
+    );
+    // Wide clusters: "ab东京" (6 cells) into 4 — a straddling wide cluster
+    // goes too, so the cut may end a cell short.
+    const abcd: str = "ab东京";
+    check_trim(
+        meas.trim(abcd, 0, 8, 4, meas.Cut.Right),
+        2, 8, true,
+        "trim Right wide straddle",
+        F,
+    );
+    check_trim(
+        meas.trim(abcd, 0, 8, 4, meas.Cut.Left),
+        0, 5, true,
+        "trim Left wide straddle",
+        F,
+    );
+    // A space carrying a combining mark is never split: tail lands after the
+    // "abc" cluster run (space+mark stays whole on the tail side).
+    var s_spmark: text.String = text.String.new();
+    s_spmark.push_str("abc ");
+    push_cp(^s_spmark, '\u{0301}');
+    s_spmark.push_str("x");
+    check_trim(
+        meas.trim(s_spmark.as_str(), 0, 7, 3, meas.Cut.Left),
+        0, 3, true,
+        "trim space+mark kept",
+        F,
+    );
+    // cols == 0 always yields an empty range, even for zero-cell marks.
+    check_trim(
+        meas.trim_with("abc", 0, 99, 0, meas.Cut.Right, meas.WidthMethod.Unicode),
+        0, 3, false,
+        "trim cols=0 clamps end",
+        F,
+    );
+    check_trim(
+        meas.trim_with("abc", 5, 2, 10, meas.Cut.Right, meas.WidthMethod.Unicode),
+        2, 2, false,
+        "trim reversed range collapses",
+        F,
+    );
+    var s_mark: text.String = text.String.new();
+    push_cp(^s_mark, '\u{0301}');
+    check_trim(
+        meas.trim(s_mark.as_str(), 0, 2, 0, meas.Cut.Right),
+        0, 2, false,
+        "trim cols=0 zero-cell mark",
+        F,
+    );
+    check_trim(
+        meas.trim(s_mark.as_str(), 0, 2, 0, meas.Cut.Left),
+        0, 2, false,
+        "trim cols=0 zero-cell mark Left",
+        F,
+    );
+    check_trim(
+        meas.trim(s_mark.as_str(), 0, 2, 0, meas.Cut.Middle),
+        0, 2, false,
+        "trim cols=0 zero-cell mark Middle",
+        F,
+    );
+    // Exact fits stay whole, no ellipsis.
+    check_trim(
+        meas.trim("hello", 0, 5, 5, meas.Cut.Right),
+        5, 5, false,
+        "trim exact fit ASCII",
+        F,
+    );
+    check_trim(
+        meas.trim("世界", 0, 6, 4, meas.Cut.Right),
+        6, 6, false,
+        "trim exact fit wide",
+        F,
+    );
+    // A trailing standalone ASCII space is dropped before the ellipsis.
+    check_trim(
+        meas.trim("ab ", 0, 3, 2, meas.Cut.Right),
+        1, 3, true,
+        "trim drops trailing space",
+        F,
+    );
+
+    if fails[0] != 0 {
+        io.println("FAIL count:", fails[0]);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

@@ -1,0 +1,12 @@
+// lib.craft — root of the `doc` package (port of Upstream's pkg/ui/doc).
+//
+// A committed UTF-8 document shared by independent editor sessions: half-open
+// selections and byte spans, committed splice deltas, bounded undo/redo, and
+// grapheme-aware caret snapping and offset remapping. Pure and zero-FFI;
+// marked text, fonts, hit testing and OS editing policies live outside.
+//
+// Consumers include the specific submodule they need, e.g.
+//   use doc = include(<...>/packages/doc/src/doc.craft);
+
+use _contract = include(./contract.craft);
+use _doc = include(./doc.craft);

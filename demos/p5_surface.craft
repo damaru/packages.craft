@@ -1,0 +1,408 @@
+// p5_surface.craft — P5.5 demo: the engine's surface layer
+// (src/engine/surface.craft, port of the upstream tui/engine/surface).
+//
+// Builds a declared frame (a viewport root holding a rounded-border 12x5 card
+// with two text runs and a divider, plus a centered 7x3 modal overlay) and
+// runs it through the real measure+place driver, then exercises the surface
+// entry points:
+//   * `paint` (base + overlays in one pass) with the overlay backdrop alpha
+//     at 0: asserts the card/modal glyphs, the colour lanes, the untouched
+//     surroundings, and the hidden hardware cursor.
+//   * `paint_base` + `paint_overlays` in two passes with backdrop alpha 128
+//     over hand-seeded cells: asserts the backdrop dim maths (RGB channels
+//     scaled by (255-alpha)/255, the DIM attr bit OR'd into non-RGB cells)
+//     and that the modal repaints on top of the dimmed backdrop.
+//   * `node_bounds` / `node_visible_inner_rect` for a plain nested node, a
+//     node under an overlay, and two nodes under a scrolled container with a
+//     nonzero scroll offset (one fully clipped above the viewport).
+//   * `canvas_owner_overlay`, `active_canvas_range`, and warm `PaintScratch`
+//     reuse via `paint_with_scratch`.
+//
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use strb = include(std/str.craft);
+use surface = include(../src/engine/surface.craft);
+use scratch = include(../src/engine/scratch.craft);
+use place = include(../src/engine/place.craft);
+use slab = include(../src/engine/slab.craft);
+use packed = include(../src/engine/packed.craft);
+use theme = include(../src/theme.craft);
+use sty = include(../src/style.craft);
+use nid = include(../src/id.craft);
+use cb = include(../tokens/src/cell_bits.craft);
+use area = include(../tokens/src/area.craft);
+use grid = include(../terminal/src/grid.craft);
+
+// Labelled check: prints FAIL with the description when `ok` is false.
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+use io = include(std/io.craft);
+use strb = include(std/str.craft);
+
+// ---- Decl helpers ----------------------------------------------------------------
+
+// Pushes one node with every per-node `Decl` column filled. Returns its index.
+fn push_node(
+    d: ^slab.Decl,
+    kind: slab.NodeKind,
+    w: sty.Sizing,
+    h: sty.Sizing,
+) -> u32 {
+    d.id.push(nid.Id.none());
+    d.kind.push(kind);
+    d.parent.push(slab.NO_NODE);
+    d.first_child.push(slab.NO_NODE);
+    d.last_child.push(slab.NO_NODE);
+    d.next_sibling.push(slab.NO_NODE);
+    d.style.push(packed.TuiStyle.zero());
+    d.w.push(w);
+    d.h.push(h);
+    d.min_w.push(0);
+    d.max_w.push(65535);
+    d.min_h.push(0);
+    d.max_h.push(65535);
+    d.text_off.push(0);
+    d.text_len.push(0);
+    d.span_off.push(0);
+    d.span_len.push(0);
+    d.aux_color.push(0);
+    d.slot.push(0);
+    d.msg_idx.push(slab.NO_MSG);
+    d.hover_msg_idx.push(slab.NO_MSG);
+    d.pad_sides.push(0);
+    d.focus_flags.push(0);
+    return d.kind.len() as u32 - 1;
+}
+
+// Appends a child after `root`, wiring parent/first/last/next.
+fn add_child(
+    d: ^slab.Decl,
+    root: u32,
+    kind: slab.NodeKind,
+    w: sty.Sizing,
+    h: sty.Sizing,
+) -> u32 {
+    const idx: u32 = push_node(d, kind, w, h);
+    d.parent.set(idx as usize, root);
+    if d.first_child.get(root as usize) == slab.NO_NODE {
+        d.first_child.set(root as usize, idx);
+    } else {
+        d.next_sibling.set(d.last_child.get(root as usize) as usize, idx);
+    }
+    d.last_child.set(root as usize, idx);
+    return idx;
+}
+
+// Appends `s` to the shared text buffer and points node `i` at it.
+fn set_text(d: ^slab.Decl, i: u32, s: str) {
+    const off: u32 = d.text.len() as u32;
+    d.text.push_str(s);
+    d.text_off.set(i as usize, off);
+    d.text_len.set(i as usize, s.len as u32);
+}
+
+// ---- assertions ----------------------------------------------------------------------
+
+// The codepoint at `(x, row)` (32 for a blank cell).
+fn ch_at(g: ^grid.Grid, x: u32, row: u32) -> u32 {
+    return g.get(x, row).ch;
+}
+
+// The packed fg lane word at `(x, row)` (0 for an untouched cell).
+fn fg_at(g: ^grid.Grid, x: u32, row: u32) -> u32 {
+    return g.get(x, row).fg;
+}
+
+// The packed bg lane word at `(x, row)` (0 for an untouched cell).
+fn bg_at(g: ^grid.Grid, x: u32, row: u32) -> u32 {
+    return g.get(x, row).bg;
+}
+
+// Whether the `len` cells of row `row` starting at column `x0` all show `cp`.
+fn row_span_ch(g: ^grid.Grid, row: u32, x0: u32, len: u32, cp: u32) -> bool {
+    var i: u32 = 0;
+    while i < len {
+        if g.get(x0 + i, row).ch != cp {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Whether the `len` cells of row `row` starting at column `x0` are all blank.
+fn row_blank(g: ^grid.Grid, row: u32, x0: u32, len: u32) -> bool {
+    var i: u32 = 0;
+    while i < len {
+        if g.get(x0 + i, row).ch != 32 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Appends the UTF-8 encoding of code point `cp` to `out`.
+fn push_cp(out: ^strb.String, cp: u32) -> void {
+    if cp < 0x80 {
+        out.push_byte(cp as u8);
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)) as u8);
+        out.push_byte((0x80 | (cp & 0x3F)) as u8);
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)) as u8);
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push_byte((0x80 | (cp & 0x3F)) as u8);
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)) as u8);
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)) as u8);
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push_byte((0x80 | (cp & 0x3F)) as u8);
+    }
+}
+
+// Dumps `g` as UTF-8 lines (wide-glyph continuation cells print as the head).
+fn dump_grid(g: ^grid.Grid) -> void {
+    var row: u32 = 0;
+    while row < g.h {
+        var line: strb.String = strb.String.new();
+        var col: u32 = 0;
+        while col < g.w {
+            const cp: u32 = g.get(col, row).ch;
+            if cp == 0 {
+                line.push_byte(32);
+            } else {
+                push_cp(^line, cp);
+            }
+            col = col + 1;
+        }
+        io.println(line.as_str());
+        row = row + 1;
+    }
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+    // C16 keeps `theme.base` at the default color, so `paint_base` takes the
+    // `grid.clear()` branch and the backdrop-dim assertions stay exact.
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.C16);
+
+    // ---- the frame: viewport root + rounded card + centered modal ------------------
+    var d: slab.Decl = slab.Decl.new(16);
+    const root: u32 = push_node(^d, slab.NodeKind.Col, sty.Sizing.Fill, sty.Sizing.Fill);
+    const card: u32 = add_child(^d, root, slab.NodeKind.Col, sty.Sizing.Fixed(12), sty.Sizing.Fixed(5));
+    var st_card: packed.TuiStyle = packed.TuiStyle.zero();
+    st_card.border = packed.BORDER_ROUNDED;
+    st_card.bg = cb.PackedColor.ansi(4).raw;
+    d.style.set(card as usize, st_card);
+    const n_hello: u32 = add_child(^d, card, slab.NodeKind.Text, sty.Sizing.Fixed(10), sty.Sizing.Fixed(1));
+    set_text(^d, n_hello, "hello");
+    const n_div: u32 = add_child(^d, card, slab.NodeKind.Divider, sty.Sizing.Fill, sty.Sizing.Fixed(1));
+    const n_ok: u32 = add_child(^d, card, slab.NodeKind.Text, sty.Sizing.Fixed(10), sty.Sizing.Fixed(1));
+    set_text(^d, n_ok, "ok");
+    // The modal overlay: a root-level 7x3 rounded box with a 5x1 "MODAL" run.
+    const modal: u32 = push_node(^d, slab.NodeKind.Overlay, sty.Sizing.Fixed(7), sty.Sizing.Fixed(3));
+    var st_modal: packed.TuiStyle = packed.TuiStyle.zero();
+    st_modal.border = packed.BORDER_ROUNDED;
+    st_modal.bg = cb.PackedColor.ansi(6).raw;
+    st_modal.flags = packed.SFLAG_BACKDROP;
+    d.style.set(modal as usize, st_modal);
+    const n_modal_text: u32 = add_child(^d, modal, slab.NodeKind.Text, sty.Sizing.Fixed(5), sty.Sizing.Fixed(1));
+    set_text(^d, n_modal_text, "MODAL");
+    d.overlays.push(slab.OverlaySlot {
+        node: modal,
+        anchor: packed.OVERLAY_CENTER,
+        backdrop_alpha: 0,
+        offset_x: 0,
+        offset_y: 0,
+        backdrop_msg_idx: slab.NO_MSG,
+    });
+    d.slot.set(modal as usize, 0);
+    var l: slab.Laid = slab.Laid.new(8);
+    place.layout(&d, 24, 8, ^l);
+    // Hand-computed placement: the root fills the 24x8 viewport; the fixed
+    // 12x5 card sits at its origin with a rounded border -> 10x3 inner at
+    // (1,1). The 7x3 modal anchors centered: ox = (24-7)/2 = 8,
+    // oy = (8-3)/2 = 2 -> inner 5x1 at (9,3).
+    fails = fails + check(l.rect.get(card as usize).w == 12 && l.rect.get(card as usize).h == 5, "tree: card 12x5");
+    fails = fails + check(l.pos_x.get(modal as usize) == 8 && l.pos_y.get(modal as usize) == 2, "tree: modal centered at (8,2)");
+    fails = fails + check(l.rect.get(modal as usize).w == 7 && l.rect.get(modal as usize).h == 3, "tree: modal 7x3");
+    fails = fails + check(l.pos_x.get(n_hello as usize) == 1 && l.pos_y.get(n_hello as usize) == 1, "tree: hello at (1,1)");
+    fails = fails + check(l.pos_x.get(n_modal_text as usize) == 9 && l.pos_y.get(n_modal_text as usize) == 3, "tree: MODAL text at (9,3)");
+
+    // ---- one-pass paint (base + overlays), backdrop alpha 0 --------------------------
+    var g1: grid.Grid = grid.Grid.new(24, 8);
+    surface.paint(&d, &l, th, ^g1);
+    // Card frame: rounded corners, edges, side rails.
+    fails = fails + check(ch_at(^g1, 0, 0) == 0x256D, "card: top-left rounded corner");
+    fails = fails + check(ch_at(^g1, 11, 0) == 0x256E, "card: top-right rounded corner");
+    fails = fails + check(ch_at(^g1, 0, 4) == 0x2570, "card: bottom-left rounded corner");
+    // The modal (cols 8..14, rows 2..4) covers the card's bottom-right
+    // corner and its right rail on rows 2..3, so those cells show the
+    // modal's edge instead; the card's bottom-right corner assertion
+    // becomes "covered by the modal bottom edge".
+    fails = fails + check(ch_at(^g1, 11, 4) == 0x2500, "card: bottom-right covered by modal edge");
+
+    fails = fails + check(ch_at(^g1, 5, 0) == 0x2500 && ch_at(^g1, 10, 0) == 0x2500, "card: top edge");
+    fails = fails + check(ch_at(^g1, 0, 2) == 0x2502 && ch_at(^g1, 11, 1) == 0x2502, "card: side rails");
+
+    // Card contents: hello / divider / ok.
+    fails = fails + check(ch_at(^g1, 1, 1) == 104 && ch_at(^g1, 5, 1) == 111, "card: hello glyphs");
+    fails = fails + check(row_span_ch(^g1, 2, 1, 7, 0x2500), "card: divider visible left of the modal");
+    fails = fails + check(ch_at(^g1, 1, 3) == 111 && ch_at(^g1, 2, 3) == 107 && ch_at(^g1, 3, 3) == 32, "card: ok glyphs");
+    // Colour lanes: the card bg is ansi 4 through the inner area.
+    const bg_ansi4: u32 = (1 << 24) | 4;
+    fails = fails + check(bg_at(^g1, 7, 1) == bg_ansi4, "card: inner bg lane is ansi 4");
+    fails = fails + check(fg_at(^g1, 1, 1) == 0, "card: hello fg is default");
+    // The modal repaints on top of the card's right edge.
+    fails = fails + check(ch_at(^g1, 8, 2) == 0x256D && ch_at(^g1, 14, 2) == 0x256E, "modal: top corners over the card");
+    fails = fails + check(ch_at(^g1, 8, 4) == 0x2570 && ch_at(^g1, 14, 4) == 0x256F, "modal: bottom corners");
+    fails = fails + check(ch_at(^g1, 11, 2) == 0x2500 && ch_at(^g1, 12, 2) == 0x2500, "modal: top edge");
+    fails = fails + check(ch_at(^g1, 8, 3) == 0x2502 && ch_at(^g1, 14, 3) == 0x2502, "modal: side rails");
+    fails = fails + check(ch_at(^g1, 9, 3) == 77 && ch_at(^g1, 11, 3) == 68 && ch_at(^g1, 13, 3) == 76, "modal: MODAL glyphs");
+    fails = fails + check(bg_at(^g1, 10, 3) == ((1 << 24) | 6), "modal: inner bg ansi(6)");
+    fails = fails + check(row_span_ch(^g1, 4, 9, 5, 0x2500), "modal: bottom edge");
+    // Untouched surroundings and the hidden cursor.
+    fails = fails + check(row_blank(^g1, 7, 12, 12), "surroundings: row 7 right of the card is blank");
+    fails = fails + check(ch_at(^g1, 20, 7) == 32 && fg_at(^g1, 20, 7) == 0 && bg_at(^g1, 20, 7) == 0, "surroundings: cell (20,7) untouched");
+    fails = fails + check(!g1.cursor().2, "paint hides the hardware cursor");
+
+    // ---- two-pass paint: paint_base then paint_overlays ------------------------------
+    var g2: grid.Grid = grid.Grid.new(24, 8);
+    surface.paint_base(&d, &l, th, ^g2);
+    fails = fails + check(ch_at(^g2, 1, 1) == 104, "two-pass: base paints hello");
+    fails = fails + check(ch_at(^g2, 13, 2) == 32, "two-pass: base leaves the modal area blank");
+    surface.paint_overlays(&d, &l, th, ^g2);
+    fails = fails + check(ch_at(^g2, 8, 2) == 0x256D && ch_at(^g2, 9, 3) == 77, "two-pass: overlays paint the modal");
+
+    // ---- backdrop dim ------------------------------------------------------------------
+    // Same frame, but the overlay slot now carries backdrop alpha 128: every
+    // RGB-tagged channel scales by (255-128)/255 = 127/255 and every cell
+    // whose fg is not RGB-tagged picks up the DIM attr bit.
+    d.overlays.set(0, slab.OverlaySlot {
+        node: modal,
+        anchor: packed.OVERLAY_CENTER,
+        backdrop_alpha: 128,
+        offset_x: 0,
+        offset_y: 0,
+        backdrop_msg_idx: slab.NO_MSG,
+    });
+    var g3: grid.Grid = grid.Grid.new(24, 8);
+    surface.paint_base(&d, &l, th, ^g3);
+    // Seed cells the dim pass must touch (after the base clear, so they
+    // survive to the overlay pass).
+    g3.set(0, 7, 88, cb.PackedColor.rgb(255, 0, 0).raw, 0, 0);
+    g3.set(23, 0, 90, cb.PackedColor.rgb(128, 64, 32).raw, 0, 0);
+    g3.set(20, 7, 89, cb.PackedColor.ansi(2).raw, 0, 0);
+    surface.paint_overlays(&d, &l, th, ^g3);
+    // (255*127+127)/255 = 127 -> rgb(127,0,0); 0 stays 0.
+    fails = fails + check(ch_at(^g3, 0, 7) == 88, "dim: glyph survives");
+    fails = fails + check(fg_at(^g3, 0, 7) == cb.PackedColor.rgb(127, 0, 0).raw, "dim: red channel 255 -> 127");
+    fails = fails + check(fg_at(^g3, 0, 7) == ((3 << 24) | (127 << 16)), "dim: lane word is tag+127<<16");
+    // (128,64,32) -> ((128*127+127)/255, (64*127+127)/255, (32*127+127)/255)
+    //               = (64, 32, 16).
+    fails = fails + check(fg_at(^g3, 23, 0) == cb.PackedColor.rgb(64, 32, 16).raw, "dim: (128,64,32) -> (64,32,16)");
+    // Non-RGB fg keeps its colour but picks up the DIM bit in lane a.
+    fails = fails + check(fg_at(^g3, 20, 7) == cb.PackedColor.ansi(2).raw, "dim: ansi fg unchanged");
+    fails = fails + check(g3.get(20, 7).attr == 2, "dim: DIM bit OR'd into lane a");
+    fails = fails + check(g3.get(1, 1).attr == 2, "dim: text cell picks up DIM too");
+    fails = fails + check(g3.get(1, 1).ch == 104, "dim: glyph survives the dim pass");
+    // The modal repaints AFTER the dim, so its cells stay clean.
+    fails = fails + check(ch_at(^g3, 9, 3) == 77 && g3.get(9, 3).attr == 0, "dim: modal repaints undimmed");
+    fails = fails + check(g3.get(0, 7).attr == 0, "dim: RGB-fg cell keeps attr 0 (no DIM OR)");
+
+    // ---- node_bounds -------------------------------------------------------------------
+    // hello: no clipping ancestors, so the visible rects are its own rect.
+    const hb: (i64, i64, area.Area, area.Area) = surface.node_bounds(&d, &l, n_hello as u64);
+    fails = fails + check(hb.0 == 1 && hb.1 == 1, "node_bounds: hello inner origin (1,1)");
+    fails = fails + check(hb.2.x == 1 && hb.2.y == 1 && hb.2.w == 10 && hb.2.h == 1, "node_bounds: hello vis_rect");
+    fails = fails + check(hb.3.x == 1 && hb.3.y == 1 && hb.3.w == 10 && hb.3.h == 1, "node_bounds: hello vis_inner");
+    fails = fails + check(surface.node_visible_inner_rect(&d, &l, n_hello as u64).w == 10, "node_visible_inner_rect: hello");
+    // The modal text walks up to the Overlay, which clips: its visible rects
+    // are the overlay inner box.
+    const mb: (i64, i64, area.Area, area.Area) = surface.node_bounds(&d, &l, n_modal_text as u64);
+    fails = fails + check(mb.0 == 9 && mb.1 == 3, "node_bounds: modal origin (9,3)");
+    fails = fails + check(mb.2.x == 9 && mb.2.y == 3 && mb.2.w == 5 && mb.2.h == 1, "node_bounds: modal vis_rect = overlay inner");
+    // Root: full viewport, origin 0.
+    const rb: (i64, i64, area.Area, area.Area) = surface.node_bounds(&d, &l, root as u64);
+    fails = fails + check(rb.0 == 0 && rb.1 == 0 && rb.2.w == 24 && rb.2.h == 8, "node_bounds: root fills the viewport");
+    // Out-of-range node: zero chain, zero rects.
+    const zb: (i64, i64, area.Area, area.Area) = surface.node_bounds(&d, &l, 999);
+    fails = fails + check(zb.0 == 0 && zb.1 == 0 && zb.2.w == 0 && zb.2.h == 0 && zb.3.w == 0, "node_bounds: out-of-range node is zeroed");
+
+    // ---- canvas_owner_overlay -----------------------------------------------------------
+    fails = fails + check(surface.canvas_owner_overlay(&d, n_modal_text) == modal, "canvas_owner: modal text owned by the overlay");
+    fails = fails + check(surface.canvas_owner_overlay(&d, n_hello) == slab.NO_NODE, "canvas_owner: hello is base layer");
+    fails = fails + check(surface.canvas_owner_overlay(&d, modal) == modal, "canvas_owner: the overlay owns itself");
+
+    // ---- active_canvas_range --------------------------------------------------------------
+    const ar0: (u64, u64) = surface.active_canvas_range(&d);
+    fails = fails + check(ar0.0 == 0 && ar0.1 == 0, "canvas range: no canvases, unfiltered");
+    d.canvases.push(slab.CanvasSlot { id: nid.Id.none(), node: root, tag: 0 });
+    d.canvases.push(slab.CanvasSlot { id: nid.Id.none(), node: root, tag: 1 });
+    const ar1: (u64, u64) = surface.active_canvas_range(&d);
+    fails = fails + check(ar1.0 == 0 && ar1.1 == 2, "canvas range: unfiltered shows both");
+    d.active_canvas_slot = 1;
+    const ar2: (u64, u64) = surface.active_canvas_range(&d);
+    fails = fails + check(ar2.0 == 1 && ar2.1 == 2, "canvas range: selected slot");
+    d.active_canvas_slot = 7;
+    const ar3: (u64, u64) = surface.active_canvas_range(&d);
+    fails = fails + check(ar3.0 == 2 && ar3.1 == 2, "canvas range: out of bounds is empty");
+    d.active_canvas_slot = slab.NO_NODE;
+
+    // ---- scroll-shifted node_bounds (hand-laid second tree) ------------------------------
+    var d2: slab.Decl = slab.Decl.new(4);
+    const r2: u32 = push_node(^d2, slab.NodeKind.Col, sty.Sizing.Fill, sty.Sizing.Fill);
+    const sc2: u32 = add_child(^d2, r2, slab.NodeKind.Scroll, sty.Sizing.Fixed(10), sty.Sizing.Fixed(4));
+    const t0: u32 = add_child(^d2, sc2, slab.NodeKind.Text, sty.Sizing.Fixed(2), sty.Sizing.Fixed(1));
+    set_text(^d2, t0, "ab");
+    const t1: u32 = add_child(^d2, sc2, slab.NodeKind.Text, sty.Sizing.Fixed(2), sty.Sizing.Fixed(1));
+    set_text(^d2, t1, "cd");
+    var l2: slab.Laid = slab.Laid.new(4);
+    place.layout(&d2, 10, 6, ^l2);
+    // The scroll has no bar (content 2 < viewport 4), children stack at
+    // (0,0) and (0,1) inside the 10x4 scroll at the viewport origin.
+    fails = fails + check(l2.pos_x.get(sc2 as usize) == 0 && l2.pos_y.get(sc2 as usize) == 0, "scroll tree: scroll at origin");
+    fails = fails + check(l2.pos_y.get(t1 as usize) == 1, "scroll tree: second row at y=1");
+    // No scroll offset yet: bounds are the placement rects.
+    const nb0: (i64, i64, area.Area, area.Area) = surface.node_bounds(&d2, &l2, t0 as u64);
+    fails = fails + check(nb0.0 == 0 && nb0.1 == 0 && nb0.2.x == 0 && nb0.2.y == 0 && nb0.2.w == 2 && nb0.2.h == 1, "scroll tree: t0 unscrolled bounds");
+    // Record a scroll offset of 1 row: the paint origin shifts up by one, so
+    // t0 (y=0) clips away entirely and t1 (y=1) lands exactly at y=0.
+    d2.scrolls.push(slab.ScrollSlot {
+        id: nid.Id.none(),
+        node: sc2,
+        offset_y: 1,
+        offset_x: 0,
+        scrollbar: false,
+    });
+    d2.slot.set(sc2 as usize, 0);
+    const nb0s: (i64, i64, area.Area, area.Area) = surface.node_bounds(&d2, &l2, t0 as u64);
+    fails = fails + check(nb0s.0 == 0 && nb0s.1 == -1 && nb0s.2.w == 0 && nb0s.3.w == 0, "scroll tree: t0 scrolled out (origin y=-1, zero rects)");
+    const nb1s: (i64, i64, area.Area, area.Area) = surface.node_bounds(&d2, &l2, t1 as u64);
+    fails = fails + check(nb1s.0 == 0 && nb1s.1 == 0 && nb1s.2.x == 0 && nb1s.2.y == 0 && nb1s.2.w == 2 && nb1s.2.h == 1, "scroll tree: t1 scrolled to y=0");
+    fails = fails + check(nb1s.3.x == 0 && nb1s.3.y == 0 && nb1s.3.w == 2 && nb1s.3.h == 1, "scroll tree: t1 vis_inner");
+
+    // ---- warm-scratch reuse (paint_with_scratch twice) ----------------------------------
+    var g4: grid.Grid = grid.Grid.new(24, 8);
+    var g5: grid.Grid = grid.Grid.new(24, 8);
+    var sc: scratch.PaintScratch = scratch.PaintScratch.new();
+    surface.paint_with_scratch(&d, &l, th, ^g4, ^sc);
+    surface.paint_with_scratch(&d, &l, th, ^g5, ^sc);
+    fails = fails + check(ch_at(^g4, 1, 1) == 104 && ch_at(^g5, 1, 1) == 104 && ch_at(^g5, 9, 3) == 77, "warm scratch: second frame paints identically");
+
+    dump_grid(^g1);
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

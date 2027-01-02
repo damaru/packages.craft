@@ -1,0 +1,600 @@
+// focus_parity.craft — P13.3: key cases ported from
+// the upstream tui/focus_tests (850 lines) as Craft tests.
+//
+// These exercise the ported focus engine:
+//   - src/engine/focus.craft    FocusState traversal, traps, collapsed sync,
+//                               scope checks, decl fingerprints
+//   - src/engine/place.craft    layout driver (sync_with_layout cases)
+//   - src/engine/surface.craft  visible-inner-rect query (r11 case)
+//
+// Trees are built with the real View builders (open_col_keyed / open_overlay /
+// leaves.button / leaves.input_box), the same shape Upstream's tests use. Every
+// ported case asserts the same expectations Upstream asserts (hand-computed or
+// Upstream-derived); Upstream cases the port cannot express are listed under
+// "Skipped" below.
+//
+// ---- Ported cases -------------------------------------------------------------
+//  1. next/prev wrap + disabled skip        <- "tui_focus_next_prev_wraps_and_skips_disabled"
+//  2. trap cycle + focus restore            <- "tui_focus_trap_cycles_inside_and_restores_focus"
+//  3. stacked traps unwind + saved fallback <- "tui_focus_stacked_traps_unwind_and_fallback_when_saved_missing"
+//  4. sync_with_layout collapsedness        <- "r11 sync_with_layout evaluates collapsedness
+//     directly from layout without sync_collapsed_focus"
+//  5. next/prev/set skip cached collapsed  <- "r16 FocusState next/prev/set skip cached
+//     collapsed inputs and invalidate equal-length Decl traps" (incl. fingerprint parts)
+//  6. repeated container keys do not collide <- "r17 repeated container keys across 64
+//     nested levels do not collide"
+//  7. covered overlay close prunes history <- "r18 covered overlay close prunes trap history,
+//     stays bounded" (main + sliding-pair + reorder sequences)
+//  8. tab preserves scroll-clipped focus   <- "r22 tab preserves scroll-clipped focus when no
+//     visible focusable remains"
+// ---- Skipped Upstream cases and why -------------------------------------------------
+// - "tui_focus_matches_chord_modifiers_and_release", "tui_focus_fuzzy_score_...",
+//   "tui_focus_filter_commands_ranks_and_clears", "r2 fuzzy_score ...",
+//   "r11 matches_chord ...", "r11 filter_commands ...": chord/command fuzzy
+//   domain, not the focus engine; lib.craft's "commands: chord matching and
+//   palette ranking" covers chord matching, command ranking lands with P13.4.
+// - "r11 bordered input with empty visible inner bounds cannot receive focus":
+//   Input widget leaf geometry (P13.4); the focus-side collapsed-input
+//   behavior is covered by cases 4/5.
+// - "r17 non-trapping overlay at depth 127 resets focus layer depth ...":
+//   126-level nesting stress for the MAX_TREE_DEPTH traversal guard; the
+//   demos/p7_focus.craft trap cases exercise the same layering at normal
+//   depth. Deep-stress variant skipped.
+// - "r18 ... depth 128 is out of scope" (the in_focus_scope 128-hop checks):
+//   same 127-level nesting stress; in_focus_scope's overlay-boundary
+//   rejection is covered by case 2's hidden-node check.
+
+use a = include(std/assert.craft);
+use vec = include(std/vec.craft);
+use place = include(../src/engine/place.craft);
+use focus = include(../src/engine/focus.craft);
+use surface = include(../src/engine/surface.craft);
+use slab = include(../src/engine/slab.craft);
+use view = include(../src/view.craft);
+use leaves = include(../src/leaves.craft);
+use sty = include(../src/style.craft);
+use th = include(../src/theme.craft);
+use tok = include(../tokens/src/theme.craft);
+use nid = include(../src/id.craft);
+use area = include(../tokens/src/area.craft);
+use color = include(../tokens/src/cell_bits.craft);
+pub enum FMsg {
+    Act,
+}
+
+fn pal() -> th.Theme {
+    return th.Theme.from(tok.Theme.Dark, th.ColorDepth.Mono);
+}
+
+fn btn_dis() -> sty.ButtonOptions {
+    var b: sty.ButtonOptions = leaves.button_options();
+    b.disabled = true;
+    return b;
+}
+
+fn trap_ov(trap: bool) -> sty.Overlay {
+    var o: sty.Overlay = sty.Overlay.default();
+    o.trap_focus = trap;
+    o.padding = sty.Insets.x(1);
+    return o;
+}
+
+// root > a (enabled), b (disabled), c (enabled).
+fn build_cycle(v: ^view.View(FMsg)) -> void {
+    const g: view.Group = v.open_col_keyed("root", sty.Box.hug());
+    leaves.button(FMsg, v, "a", "A", FMsg.Act, leaves.button_options());
+    leaves.button(FMsg, v, "b", "B", FMsg.Act, btn_dis());
+    leaves.button(FMsg, v, "c", "C", FMsg.Act, leaves.button_options());
+    const _e: view.ViewErr = v.end(g);
+    const _f: view.ViewErr = v.finish_build();
+}// ---- 1. next/prev wrap + disabled skip ----------------------------------------------
+
+test "focus parity: tab cycle push on active button" {
+    var v: view.View(FMsg) = view.View(FMsg).new(32, 40, 12, pal());
+    build_cycle(^v);
+    const root_id: nid.Id = nid.Id.child(nid.Id.root(), "root");
+    const id_a: nid.Id = nid.Id.child(root_id, "a");
+    const id_b: nid.Id = nid.Id.child(root_id, "b");
+    const id_c: nid.Id = nid.Id.child(root_id, "c");
+    a.assert(focus.active_trap(&v.decl) == slab.NO_NODE);
+    a.assert(focus.is_focusable(&v.decl, v.decl.find(id_a)));
+    a.assert(!focus.is_focusable(&v.decl, v.decl.find(id_b)));
+    a.assert(focus.is_focusable(&v.decl, v.decl.find(id_c)));
+    var f: focus.FocusState = focus.FocusState.new();
+    f.sync(&v.decl);
+    a.assert(f.current == id_a);
+    a.assert(!f.in_trap);
+    a.assert(f.prev(&v.decl));
+    a.assert(f.current == id_c);
+    a.assert(f.next(&v.decl));
+    a.assert(f.current == id_a);
+    a.assert(f.next(&v.decl));
+    a.assert(f.current == id_c);
+    a.assert(f.next(&v.decl));
+    a.assert(f.current == id_a);
+    a.assert(!f.set(&v.decl, id_b));
+    a.assert(f.current == id_a);
+    a.assert(f.set(&v.decl, id_c));
+    a.assert(f.current == id_c);
+    a.assert(!f.set(&v.decl, id_c));
+    a.assert(f.current == id_c);
+    a.assert(!f.set(&v.decl, root_id));
+    a.assert(f.current == id_c);
+    f.clear_hover();
+    a.assert(nid.Id.is_none(f.hovered));
+}// Upstream's test_build_trap(with_overlay = false): root > a, b.
+fn build_trap_base(v: ^view.View(FMsg)) -> void {
+    const g: view.Group = v.open_col_keyed("root", sty.Box.hug());
+    leaves.button(FMsg, v, "a", "A", FMsg.Act, leaves.button_options());
+    leaves.button(FMsg, v, "b", "B", FMsg.Act, leaves.button_options());
+    const _e: view.ViewErr = v.end(g);
+    const _f: view.ViewErr = v.finish_build();
+}
+
+// Upstream's test_build_trap(with_overlay = true): root > a, b plus a trapping
+// overlay "modal" [m1, m2] with a nested non-trapping overlay "hidden".
+fn build_trap_open(v: ^view.View(FMsg)) -> void {
+    const g: view.Group = v.open_col_keyed("root", sty.Box.hug());
+    leaves.button(FMsg, v, "a", "A", FMsg.Act, leaves.button_options());
+    leaves.button(FMsg, v, "b", "B", FMsg.Act, leaves.button_options());
+    const mg: view.Group = v.open_overlay("modal", trap_ov(true));
+    leaves.button(FMsg, v, "m1", "One", FMsg.Act, leaves.button_options());
+    leaves.button(FMsg, v, "m2", "Two", FMsg.Act, leaves.button_options());
+    const ng: view.Group = v.open_overlay("nested", trap_ov(false));
+    leaves.button(FMsg, v, "hidden", "Hidden", FMsg.Act, leaves.button_options());
+    const _ne: view.ViewErr = v.end(ng);
+    const _me: view.ViewErr = v.end(mg);
+    const _e: view.ViewErr = v.end(g);
+    const _fin: view.ViewErr = v.finish_build();
+}// ---- 2. trap cycles inside and restores focus -----------------------------------------
+
+test "focus parity: trap cycles inside and restores focus" {
+    var base: view.View(FMsg) = view.View(FMsg).new(32, 60, 20, pal());
+    build_trap_base(^base);
+    var op: view.View(FMsg) = view.View(FMsg).new(32, 60, 20, pal());
+    build_trap_open(^op);
+    const root_id: nid.Id = nid.Id.child(nid.Id.root(), "root");
+    const id_a: nid.Id = nid.Id.child(root_id, "a");
+    const modal_id: nid.Id = nid.Id.child(root_id, "modal");
+    const id_m1: nid.Id = nid.Id.child(modal_id, "m1");
+    const id_m2: nid.Id = nid.Id.child(modal_id, "m2");
+    const hidden_id: nid.Id = nid.Id.child(nid.Id.child(modal_id, "nested"), "hidden");
+    a.assert(focus.active_trap(&base.decl) == slab.NO_NODE);
+    a.assert(focus.active_trap(&op.decl) == op.decl.find(modal_id));
+    var f: focus.FocusState = focus.FocusState.new();
+    f.sync(&base.decl);
+    a.assert(f.current == id_a);
+    a.assert(!f.in_trap);
+    f.sync(&op.decl);
+    a.assert(f.in_trap);
+    a.assert(f.current == id_m1);
+    a.assert(f.saved.len() == 1);
+    f.sync(&op.decl);
+    a.assert(f.in_trap);
+    a.assert(f.current == id_m1);
+    a.assert(f.saved.len() == 1);
+    a.assert(f.next(&op.decl));
+    a.assert(f.current == id_m2);
+    a.assert(f.next(&op.decl));
+    a.assert(f.current == id_m1);
+    a.assert(f.prev(&op.decl));
+    a.assert(f.current == id_m2);
+    const hidden_node: u32 = op.decl.find(hidden_id);
+    a.assert(hidden_node != slab.NO_NODE);
+    a.assert(f.current != hidden_id);
+    a.assert(!f.set(&op.decl, id_a));
+    a.assert(!f.set(&op.decl, hidden_id));
+    a.assert(f.current == id_m2);
+    a.assert(!focus.in_focus_scope(&op.decl, focus.active_trap(&op.decl), hidden_node));
+    f.sync(&base.decl);
+    a.assert(!f.in_trap);
+    a.assert(f.current == id_a);
+    a.assert(f.saved.len() == 0);
+}
+// ---- 3. stacked traps unwind + saved fallback ------------------------------------------
+
+fn build_st_v0(v: ^view.View(FMsg)) -> void {
+    const cg: view.Group = v.open_col_keyed("root", sty.Box.hug());
+    leaves.button(FMsg, v, "a", "A", FMsg.Act, leaves.button_options());
+    leaves.button(FMsg, v, "b", "B", FMsg.Act, leaves.button_options());
+    const _e: view.ViewErr = v.end(cg);
+    const _f: view.ViewErr = v.finish_build();
+}
+
+fn build_st_v1(v: ^view.View(FMsg)) -> void {
+    const cg: view.Group = v.open_col_keyed("root", sty.Box.hug());
+    leaves.button(FMsg, v, "a", "A", FMsg.Act, leaves.button_options());
+    leaves.button(FMsg, v, "b", "B", FMsg.Act, leaves.button_options());
+    const og: view.Group = v.open_overlay("t1", trap_ov(true));
+    leaves.button(FMsg, v, "x1", "X1", FMsg.Act, leaves.button_options());
+    const _oe: view.ViewErr = v.end(og);
+    const _e: view.ViewErr = v.end(cg);
+    const _f: view.ViewErr = v.finish_build();
+}
+fn build_st_v2(v: ^view.View(FMsg)) -> void {
+    const cg: view.Group = v.open_col_keyed("root", sty.Box.hug());
+    leaves.button(FMsg, v, "a", "A", FMsg.Act, leaves.button_options());
+    const g1: view.Group = v.open_overlay("t1", trap_ov(true));
+    leaves.button(FMsg, v, "x1", "X1", FMsg.Act, leaves.button_options());
+    const _e1: view.ViewErr = v.end(g1);
+    const g2: view.Group = v.open_overlay("t2", trap_ov(true));
+    leaves.button(FMsg, v, "y1", "Y1", FMsg.Act, leaves.button_options());
+    const _e2: view.ViewErr = v.end(g2);
+    const _e: view.ViewErr = v.end(cg);
+    const _f: view.ViewErr = v.finish_build();
+}
+
+fn build_st_dis(v: ^view.View(FMsg)) -> void {
+    const cg: view.Group = v.open_col_keyed("root", sty.Box.hug());
+    leaves.button(FMsg, v, "a", "A", FMsg.Act, leaves.button_options());
+    leaves.button(FMsg, v, "b", "B", FMsg.Act, btn_dis());
+    const _e: view.ViewErr = v.end(cg);
+    const _f: view.ViewErr = v.finish_build();
+}
+// ---- 3. stacked traps unwind + saved fallback ------------------------------------------
+
+test "focus parity: stacked traps unwind and saved fallback" {
+    var v0: view.View(FMsg) = view.View(FMsg).new(32, 40, 12, pal());
+    build_st_v0(^v0);
+    var v1: view.View(FMsg) = view.View(FMsg).new(32, 40, 12, pal());
+    build_st_v1(^v1);
+    var v2: view.View(FMsg) = view.View(FMsg).new(32, 40, 12, pal());
+    build_st_v2(^v2);
+    var vd: view.View(FMsg) = view.View(FMsg).new(32, 40, 12, pal());
+    build_st_dis(^vd);
+    const root_id: nid.Id = nid.Id.child(nid.Id.root(), "root");
+    const id_a: nid.Id = nid.Id.child(root_id, "a");
+    const id_b: nid.Id = nid.Id.child(root_id, "b");
+    const id_x1: nid.Id = nid.Id.child(nid.Id.child(root_id, "t1"), "x1");
+    const id_y1: nid.Id = nid.Id.child(nid.Id.child(root_id, "t2"), "y1");
+    var f: focus.FocusState = focus.FocusState.new();
+    f.sync(&v0.decl);
+    a.assert(f.set(&v0.decl, id_b));
+    f.sync(&v1.decl);
+    a.assert(f.current == id_x1);
+    a.assert(f.saved.len() == 1);
+    f.sync(&v2.decl);
+    a.assert(f.current == id_y1);
+    a.assert(f.saved.len() == 2);
+    f.sync(&v1.decl);
+    a.assert(f.current == id_x1);
+    a.assert(f.saved.len() == 1);
+    f.sync(&vd.decl);
+    a.assert(!f.in_trap);
+    a.assert(f.current == id_a);
+}// ---- 4. sync_with_layout evaluates collapsedness directly ------------------------------
+
+fn scroll_opts(w: sty.Sizing, h: sty.Sizing, offset_y: u32) -> sty.Scroll {
+    return sty.Scroll {
+        background: color.PackedColor.default(),
+        border_color: color.PackedColor.default(),
+        padding: sty.Insets.zero(),
+        offset_x: 0,
+        offset_y: offset_y,
+        width: w,
+        height: h,
+        min_width: 0,
+        max_width: 65535,
+        min_height: 0,
+        max_height: 65535,
+        gap: 0,
+        align: sty.Align.Stretch,
+        justify: sty.Justify.Start,
+        border: sty.Border.None,
+        focusable: false,
+        selected: false,
+        scrollbar: false,
+    };
+}
+
+fn input_opts(w: sty.Sizing, h: sty.Sizing) -> sty.InputOptions {
+    var o: sty.InputOptions = leaves.input_options();
+    o.width = w;
+    o.height = h;
+    return o;
+}
+
+test "focus parity: sync_with_layout evaluates collapsedness directly" {
+    var vz: view.View(FMsg) = view.View(FMsg).new(16, 20, 4, pal());
+    const zg: view.Group = vz.open_col_keyed("r", sty.Box.fill());
+    const _z: u32 = leaves.input_box(FMsg, ^vz, "zero", "hi", input_opts(sty.Sizing.fixed(0), sty.Sizing.fixed(1)));
+    leaves.button(FMsg, ^vz, "ok", "OK", FMsg.Act, leaves.button_options());
+    const _ze: view.ViewErr = vz.end(zg);
+    const _zf: view.ViewErr = vz.finish_build();
+    var lz: slab.Laid = slab.Laid.new(16);
+    place.layout(&vz.decl, 20, 4, ^lz);
+    const root_id: nid.Id = nid.Id.child(nid.Id.root(), "r");
+    const id_zero: nid.Id = nid.Id.child(root_id, "zero");
+    const id_ok: nid.Id = nid.Id.child(root_id, "ok");
+    const zn: u32 = vz.decl.find(id_zero);
+    a.assert(zn != slab.NO_NODE);
+    a.assert((vz.decl.focus_flags.get(zn as usize) & slab.FOCUS_COLLAPSED) == 0);
+    a.assert(area.Area.is_empty(lz.rect.get(zn as usize)));
+    a.assert(area.Area.is_empty(lz.inner.get(zn as usize)));
+    // (a) a focused zero-sized input is not retained.
+    var fa: focus.FocusState = focus.FocusState.new();
+    a.assert(fa.set(&vz.decl, id_zero));
+    a.assert(fa.current == id_zero);
+    fa.sync_with_layout(&vz.decl, &lz);
+    a.assert(fa.current == id_ok);
+    // (b) a zero-sized input is skipped as the no-focus fallback.
+    var fb: focus.FocusState = focus.FocusState.new();
+    fb.sync_with_layout(&vz.decl, &lz);
+    a.assert(fb.current == id_ok);
+    // A stale FOCUS_COLLAPSED on a visible button does not block focus.
+    const ok_n: u32 = vz.decl.find(id_ok);
+    a.assert(ok_n != slab.NO_NODE);
+    vz.decl.focus_flags.set(ok_n as usize, vz.decl.focus_flags.get(ok_n as usize) | slab.FOCUS_COLLAPSED);
+    var fs: focus.FocusState = focus.FocusState.new();
+    fs.sync_with_layout(&vz.decl, &lz);
+    a.assert(fs.current == id_ok);
+    // (c) An input clipped out of a non-empty Scroll viewport is retained.
+    var vs: view.View(FMsg) = view.View(FMsg).new(16, 20, 4, pal());
+    const zg2: view.Group = vs.open_col_keyed("r", sty.Box.fill());
+    const scg: view.Group = vs.open_scroll("sc", scroll_opts(sty.Sizing.fill(), sty.Sizing.fixed(2), 2));
+    const _inp: u32 = leaves.input_box(FMsg, ^vs, "inp", "hi", input_opts(sty.Sizing.fixed(10), sty.Sizing.fixed(1)));
+    leaves.text(FMsg, ^vs, "r1", leaves.text_options());
+    leaves.text(FMsg, ^vs, "r2", leaves.text_options());
+    leaves.text(FMsg, ^vs, "r3", leaves.text_options());
+    leaves.text(FMsg, ^vs, "r4", leaves.text_options());
+    const _se: view.ViewErr = vs.end(scg);
+    leaves.button(FMsg, ^vs, "ok", "OK", FMsg.Act, leaves.button_options());
+    const _e2: view.ViewErr = vs.end(zg2);
+    const _ff: view.ViewErr = vs.finish_build();
+    var ls: slab.Laid = slab.Laid.new(16);
+    place.layout(&vs.decl, 20, 4, ^ls);
+    const sid_inp: nid.Id = nid.Id.child(nid.Id.child(nid.Id.child(nid.Id.root(), "r"), "sc"), "inp");
+    const sid_ok: nid.Id = nid.Id.child(nid.Id.child(nid.Id.root(), "r"), "ok");
+    const sn: u32 = vs.decl.find(sid_inp);
+    a.assert(sn != slab.NO_NODE);
+    a.assert((vs.decl.focus_flags.get(sn as usize) & slab.FOCUS_COLLAPSED) == 0);
+    a.assert(!area.Area.is_empty(ls.inner.get(sn as usize)));
+    a.assert(area.Area.is_empty(surface.node_visible_inner_rect(&vs.decl, &ls, sn as u64)));
+    var fc: focus.FocusState = focus.FocusState.new();
+    a.assert(fc.set(&vs.decl, sid_inp));
+    fc.sync_with_layout(&vs.decl, &ls);
+    a.assert(fc.current == sid_inp);
+    var fd: focus.FocusState = focus.FocusState.new();
+    fd.sync_with_layout(&vs.decl, &ls);
+    a.assert(fd.current == sid_ok);
+}
+
+// ---- 5. next/prev/set skip cached collapsed inputs (r16) ---------------------------------
+
+test "focus parity: next prev set skip cached collapsed inputs" {
+    var vz: view.View(FMsg) = view.View(FMsg).new(16, 20, 4, pal());
+    const zg: view.Group = vz.open_col_keyed("r", sty.Box.fill());
+    const _z: u32 = leaves.input_box(FMsg, ^vz, "zero", "hi", input_opts(sty.Sizing.fixed(0), sty.Sizing.fixed(1)));
+    leaves.button(FMsg, ^vz, "ok", "OK", FMsg.Act, leaves.button_options());
+    const _ze: view.ViewErr = vz.end(zg);
+    const _zf: view.ViewErr = vz.finish_build();
+    var lz: slab.Laid = slab.Laid.new(16);
+    place.layout(&vz.decl, 20, 4, ^lz);
+    const root_id: nid.Id = nid.Id.child(nid.Id.root(), "r");
+    const id_zero: nid.Id = nid.Id.child(root_id, "zero");
+    const id_ok: nid.Id = nid.Id.child(root_id, "ok");
+    var f: focus.FocusState = focus.FocusState.new();
+    f.sync_with_layout(&vz.decl, &lz);
+    a.assert(f.current == id_ok);
+    // Standalone next/prev/set must not reselect the cached-collapsed input.
+    a.assert(!f.next(&vz.decl));
+    a.assert(f.current == id_ok);
+    a.assert(!f.prev(&vz.decl));
+    a.assert(f.current == id_ok);
+    a.assert(!f.set(&vz.decl, id_zero));
+    a.assert(f.current == id_ok);
+    // Transient focus/hover bits must not invalidate the cached fingerprint.
+    const ok_n2: u32 = vz.decl.find(id_ok);
+    a.assert(ok_n2 != slab.NO_NODE);
+    vz.decl.focus_flags.set(ok_n2 as usize, vz.decl.focus_flags.get(ok_n2 as usize) | slab.FOCUS_ACTIVE | slab.FOCUS_HOVERED);
+    a.assert(!f.set(&vz.decl, id_zero));
+    a.assert(f.current == id_ok);
+    // Two distinct equal-length Decls: d1 has no trap, d2 adds a trapping overlay.
+    var w1: view.View(FMsg) = view.View(FMsg).new(16, 20, 4, pal());
+    const g1: view.Group = w1.open_col_keyed("r", sty.Box.fill());
+    leaves.button(FMsg, ^w1, "a", "A", FMsg.Act, leaves.button_options());
+    leaves.button(FMsg, ^w1, "b", "B", FMsg.Act, leaves.button_options());
+    const sg: view.Group = w1.open_box_keyed("slot", sty.Box.hug());
+    const _se: view.ViewErr = w1.end(sg);
+    const _e1: view.ViewErr = w1.end(g1);
+    const _f1: view.ViewErr = w1.finish_build();
+    var w2: view.View(FMsg) = view.View(FMsg).new(16, 20, 4, pal());
+    const g2: view.Group = w2.open_col_keyed("r", sty.Box.fill());
+    leaves.button(FMsg, ^w2, "a", "A", FMsg.Act, leaves.button_options());
+    const og: view.Group = w2.open_overlay("trap", trap_ov(true));
+    leaves.button(FMsg, ^w2, "in", "IN", FMsg.Act, leaves.button_options());
+    const _oe: view.ViewErr = w2.end(og);
+    const _e2: view.ViewErr = w2.end(g2);
+    const _f2: view.ViewErr = w2.finish_build();
+    a.assert(w1.decl.len() == w2.decl.len());
+    var ft: focus.FocusState = focus.FocusState.new();
+    var lw1: slab.Laid = slab.Laid.new(16);
+    place.layout(&w1.decl, 20, 4, ^lw1);
+    ft.sync_with_layout(&w1.decl, &lw1);
+    const id_w1a: nid.Id = nid.Id.child(nid.Id.child(nid.Id.root(), "r"), "a");
+    a.assert(ft.current == id_w1a);
+    const id_w2in: nid.Id = nid.Id.child(nid.Id.child(nid.Id.child(nid.Id.root(), "r"), "trap"), "in");
+    a.assert(ft.next(&w2.decl));
+    a.assert(ft.current == id_w2in);
+    a.assert(!ft.set(&w2.decl, id_w1a));
+    a.assert(ft.current == id_w2in);
+}
+
+// ---- 6. repeated container keys do not collide (focus identity stability) ----------------
+
+test "focus parity: repeated container keys across nested levels do not collide" {
+    var cur: nid.Id = nid.Id.child(nid.Id.root(), "r");
+    const outer_btn: nid.Id = nid.Id.child(cur, "go");
+    var seen: vec.Vec(nid.Id) = vec.Vec(nid.Id).new();
+    seen.push(cur);
+    var i: u64 = 0;
+    while i < 128 {
+        cur = nid.Id.child(cur, "b");
+        var j: usize = 0;
+        while j < seen.len() {
+            a.assert(seen.get(j) != cur);
+            j = j + 1;
+        }
+        a.assert(nid.Id.child(cur, "go") != outer_btn);
+        seen.push(cur);
+        i = i + 1;
+    }
+    a.assert(seen.len() == 129);
+    a.assert(cur != outer_btn);
+}
+
+// ---- 7. covered overlay close prunes trap history ---------------------------------------
+
+// root > button "r" only.
+fn r18_base(v: ^view.View(FMsg)) -> void {
+    const cg: view.Group = v.open_col_keyed("root", sty.Box.hug());
+    leaves.button(FMsg, v, "r", "R", FMsg.Act, leaves.button_options());
+    const _e: view.ViewErr = v.end(cg);
+    const _f: view.ViewErr = v.finish_build();
+}
+
+// root > button "r" + one trapping overlay `name` with buttons "1", "2".
+fn r18_one(v: ^view.View(FMsg), name: str) -> void {
+    const cg: view.Group = v.open_col_keyed("root", sty.Box.hug());
+    leaves.button(FMsg, v, "r", "R", FMsg.Act, leaves.button_options());
+    const og: view.Group = v.open_overlay(name, trap_ov(true));
+    leaves.button(FMsg, v, "1", "1", FMsg.Act, leaves.button_options());
+    leaves.button(FMsg, v, "2", "2", FMsg.Act, leaves.button_options());
+    const _oe: view.ViewErr = v.end(og);
+    const _e: view.ViewErr = v.end(cg);
+    const _f: view.ViewErr = v.finish_build();
+}
+
+// root > button "r" + two trapping overlays `n1`, `n2`, each with buttons "1", "2".
+fn r18_two(v: ^view.View(FMsg), n1: str, n2: str) -> void {
+    const cg: view.Group = v.open_col_keyed("root", sty.Box.hug());
+    leaves.button(FMsg, v, "r", "R", FMsg.Act, leaves.button_options());
+    const g1: view.Group = v.open_overlay(n1, trap_ov(true));
+    leaves.button(FMsg, v, "1", "1", FMsg.Act, leaves.button_options());
+    leaves.button(FMsg, v, "2", "2", FMsg.Act, leaves.button_options());
+    const _oe1: view.ViewErr = v.end(g1);
+    const g2: view.Group = v.open_overlay(n2, trap_ov(true));
+    leaves.button(FMsg, v, "1", "1", FMsg.Act, leaves.button_options());
+    leaves.button(FMsg, v, "2", "2", FMsg.Act, leaves.button_options());
+    const _oe2: view.ViewErr = v.end(g2);
+    const _e: view.ViewErr = v.end(cg);
+    const _f: view.ViewErr = v.finish_build();
+}
+
+// Syncs `fs` against a fresh two-overlay view, asserting the bounded history.
+fn r18_pair_sync(fs: ^focus.FocusState, n1: str, n2: str) -> void {
+    var v: view.View(FMsg) = view.View(FMsg).new(32, 40, 12, pal());
+    r18_two(^v, n1, n2);
+    fs.sync(&v.decl);
+    a.assert(fs.trap_ids.len() <= 2);
+    a.assert(fs.saved.len() <= 2);
+}
+
+test "focus parity: covered overlay close prunes trap history" {
+    var d0: view.View(FMsg) = view.View(FMsg).new(32, 40, 12, pal());
+    r18_base(^d0);
+    var da: view.View(FMsg) = view.View(FMsg).new(32, 40, 12, pal());
+    r18_one(^da, "a");
+    var dab: view.View(FMsg) = view.View(FMsg).new(32, 40, 12, pal());
+    r18_two(^dab, "a", "b");
+    var db: view.View(FMsg) = view.View(FMsg).new(32, 40, 12, pal());
+    r18_one(^db, "b");
+    var dba: view.View(FMsg) = view.View(FMsg).new(32, 40, 12, pal());
+    r18_two(^dba, "b", "a");
+    const root_id: nid.Id = nid.Id.child(nid.Id.root(), "root");
+    const id_r: nid.Id = nid.Id.child(root_id, "r");
+    const id_a1: nid.Id = nid.Id.child(nid.Id.child(root_id, "a"), "1");
+    const id_a2: nid.Id = nid.Id.child(nid.Id.child(root_id, "a"), "2");
+    const id_b1: nid.Id = nid.Id.child(nid.Id.child(root_id, "b"), "1");
+    const id_b2: nid.Id = nid.Id.child(nid.Id.child(root_id, "b"), "2");
+    var f: focus.FocusState = focus.FocusState.new();
+    f.sync(&d0.decl);
+    a.assert(f.current == id_r);
+    f.sync(&da.decl);
+    a.assert(f.current == id_a1);
+    a.assert(f.set(&da.decl, id_a2));
+    f.sync(&dab.decl);
+    a.assert(f.current == id_b1);
+    a.assert(f.set(&dab.decl, id_b2));
+    f.sync(&db.decl);
+    a.assert(f.current == id_b2);
+    a.assert(f.trap_ids.len() == 1);
+    a.assert(f.saved.len() == 1);
+    f.sync(&dba.decl);
+    a.assert(f.current == id_a1);
+    a.assert(f.trap_ids.len() == 2);
+    a.assert(f.saved.len() == 2);
+    f.sync(&db.decl);
+    a.assert(f.current == id_b2);
+    a.assert(f.trap_ids.len() == 1);
+    f.sync(&d0.decl);
+    a.assert(!f.in_trap);
+    a.assert(f.current == id_r);
+    a.assert(f.trap_ids.len() == 0);
+    a.assert(f.saved.len() == 0);
+
+    // A sliding pair of overlays keeps the history bounded by two live traps.
+    var fs: focus.FocusState = focus.FocusState.new();
+    r18_pair_sync(^fs, "k0", "k1");
+    r18_pair_sync(^fs, "k1", "k2");
+    r18_pair_sync(^fs, "k2", "k3");
+    r18_pair_sync(^fs, "k3", "k4");
+    r18_pair_sync(^fs, "k4", "k5");
+    a.assert(fs.trap_ids.len() == 2);
+
+    // Reordering two live traps [a, b] -> [b, a] preserves the saved focus
+    // when the upper trap closes underneath.
+    var fr: focus.FocusState = focus.FocusState.new();
+    fr.sync(&d0.decl);
+    fr.sync(&da.decl);
+    a.assert(fr.set(&da.decl, id_a2));
+    fr.sync(&dab.decl);
+    a.assert(fr.set(&dab.decl, id_b2));
+    fr.sync(&dba.decl);
+    a.assert(fr.current == id_a2);
+    a.assert(fr.trap_ids.len() == 2);
+    fr.sync(&db.decl);
+    a.assert(fr.current == id_b2);
+    a.assert(fr.trap_ids.len() == 1);
+    fr.sync(&d0.decl);
+    a.assert(fr.current == id_r);
+    a.assert(fr.trap_ids.len() == 0);
+}
+
+// ---- 8. tab preserves scroll-clipped focus (r22) -----------------------------------------
+
+fn r22_view(v: ^view.View(FMsg), offset_y: u32) -> void {
+    const sg: view.Group = v.open_scroll("sc", scroll_opts(sty.Sizing.fill(), sty.Sizing.fixed(1), offset_y));
+    leaves.button(FMsg, v, "b0", "Zero", FMsg.Act, leaves.button_options());
+    leaves.button(FMsg, v, "b1", "One", FMsg.Act, leaves.button_options());
+    leaves.spacer(FMsg, v, sty.Sizing.fixed(1), sty.Sizing.fixed(4));
+    const _e: view.ViewErr = v.end(sg);
+    const _f: view.ViewErr = v.finish_build();
+}
+
+test "focus parity: tab preserves scroll-clipped focus when none visible" {
+    var v0: view.View(FMsg) = view.View(FMsg).new(16, 16, 1, pal());
+    r22_view(^v0, 0);
+    var l0: slab.Laid = slab.Laid.new(16);
+    place.layout(&v0.decl, 16, 1, ^l0);
+    var f: focus.FocusState = focus.FocusState.new();
+    f.sync_with_layout(&v0.decl, &l0);
+    var v1: view.View(FMsg) = view.View(FMsg).new(16, 16, 1, pal());
+    r22_view(^v1, 1);
+    var l1: slab.Laid = slab.Laid.new(16);
+    place.layout(&v1.decl, 16, 1, ^l1);
+    f.sync_with_layout(&v1.decl, &l1);
+    const id_b1: nid.Id = nid.Id.child(nid.Id.child(nid.Id.root(), "sc"), "b1");
+    a.assert(f.set(&v1.decl, id_b1));
+    a.assert(f.current == id_b1);
+    var v2: view.View(FMsg) = view.View(FMsg).new(16, 16, 1, pal());
+    r22_view(^v2, 3);
+    var l2: slab.Laid = slab.Laid.new(16);
+    place.layout(&v2.decl, 16, 1, ^l2);
+    f.sync_with_layout(&v2.decl, &l2);
+    a.assert(f.current == id_b1);
+    const _n: bool = f.next(&v2.decl);
+    a.assert(f.current == id_b1);
+    const _p: bool = f.prev(&v2.decl);
+    a.assert(f.current == id_b1);
+}

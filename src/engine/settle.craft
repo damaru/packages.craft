@@ -1,0 +1,1227 @@
+// settle.craft — focus/hover settling, the render pass loop, layered canvas
+// iteration, event routing, and the headless `run` loop for `Runtime<Msg>`.
+//
+// Port of the upstream tui/engine/settle (909 lines), task P9.3.
+//
+// The layer sits on the P9.2 `runtime.craft` `Runtime(M)` (which embeds the
+// P9.1 `hostloop.craft` `Host`), the P7 interaction layers (`focus.craft`,
+// `hit.craft`), the P4/P5 layout + paint stack (`place.craft`, `surface.craft`),
+// and the P6 decoded-event model (`escape.craft`).
+//
+// Port notes (Upstream -> Craft), deviations:
+//   * Upstream's by-value `mut rt: Runtime<Msg>` in-out params are
+//     `rt: ^runtime.Runtime(M)` params (Craft has no mut value params;
+//     P9.2 precedent).
+//   * Upstream's `rt.view.width_method = rt.caps.width_method` and
+//     `rt.laid.width_method = rt.caps.width_method` are dropped: the ported
+//     `hl.Caps` carries no `width_method` (P2.2/P5.2/P9.1/P9.2 note 5), so
+//     view/laid keep their default `.Unicode` method.
+//   * `take_resumed`: Upstream latches `rt.keys.cursor.resumed` (set by the
+//     input stream on SIGCONT) into `rt.pending_resumed` before routing. The
+//     port's stream produces no resume markers (P6.2/P9.1), so there is no
+//     latch source; the `Event.Resize` consumption path is kept verbatim so
+//     a host-set `pending_resumed` (SIGCONT / `apply_wait_resize`) still
+//     reaches `apply_resize_event`.
+//   * `Event.Mode` / `Truecolor` / `TermVersion` / `KittyFlags` /
+//     `DeviceAttrs`: Upstream feeds these to `caps.apply_event` + `apply_caps`.
+//     The port's `Caps` has no reply-driven `apply_event` (the capability
+//     mapping is P12.4), so these events are decoded but produce no capability
+//     change. `KittyFlags` still reaches `Modes.hear` through the ground-follow
+//     gate like every other event.
+//   * `run` / `run_with_host`: the live terminal loop (open_host, poll with
+//     wake channel, `WAIT_*` deadlines, tick pacing, SETTLE_RETRY_MS re-arm,
+//     host flush, `Host.close`) needs the P12.5 wake channel and the P12.6
+//     TTY host. The port provides `run` as a headless single pass over a
+//     scripted, pre-decoded event vector plus the queued messages: it keeps
+//     Upstream's ordering (drain rx batch -> render-if-dirty -> dispatch events
+//     with per-event settling -> render the post-event frame) and returns the
+//     loop status. `drain_rx_batch` drops Upstream's `more_rx` flag (it only
+//     paces the non-blocking re-poll, which has no headless meaning); the
+//     queue is the P9.2 `Vec(M)` stand-in for `std.sync.Channel<Msg>`.
+//   * `CanvasScratch` is caller-owned: Upstream keeps it as a `Runtime.canvas`
+//     field, but P9.2 deferred that field (runtime.craft note 7), so the
+//     canvas entry points take `^CanvasScratch` instead of restructuring the
+//     public `Runtime`. Consequently plain `render`'s `paint_and_encode` does
+//     not clear `link_retry` (Upstream does); the flag only gates canvas-rollover
+//     retries and lives on the scratch passed to `paint_with_canvas` /
+//     `render_with_canvas`.
+//   * Upstream's `defer { canvas_iter_leave(...) }` inside the canvas loop becomes
+//     an explicit `canvas_iter_leave` call after `after_paint`: nothing between
+//     the clip push and the pop returns, so the clip stack stays balanced.
+//   * The `draw` / `on` / `on_event` callbacks are plain function pointers
+//     taking the app/state value as a leading `^A` param (P9.2 precedent: a
+//     two-type-param protocol with a member call inside a generic function
+//     fails to lower). The canvas `after_paint` callback is instead the
+//     `CanvasAfter` protocol (the P5.6 `CanvasWalker` seam shape): a
+//     function-pointer argument ties its borrow region to the pointer's
+//     liveness, which conflicts with the runtime re-borrows the canvas walk
+//     needs each iteration, while protocol-call borrows stay bounded by the
+//     call. For the same reason `dispatch_events` borrows the app state
+//     through two distinct bindings (`app_msg` / `app_evt`) for the two
+//     callback channels, and `settle_view` splits each pass into a
+//     straight-line `settle_pass` helper.
+//   * `on_event` does not receive Upstream's uncompacted `rx` view (Upstream passes
+//     `rt.rx.view_of()` so `Event.Paste` spans stay valid): the port's `rx` is
+//     a shadow log (P9.1 deviation 4), and passing it would tie a `Host.rx`
+//     borrow to the callback's live region inside the dispatch loop. Paste
+//     span validity is a P12 concern (zero-alloc warm paths).
+//   * Upstream's `u16_from_u32(col)` saturation is inlined as `u16_clamp`.
+//   * `mouse_col`/`mouse_row` live on the embedded `Host` as `i32` (P9.2
+//     note 10); Upstream's 32767 clamp is kept.
+//   * Small helper predicates are `pub` (engine-internal by convention, like
+//     the rest of `src/engine`): non-generic helpers called only from
+//     monomorphized generic bodies are not emitted by the current build's
+//     reachability pass, so `pub` keeps the monomorphized instances linkable.
+//   * Upstream's `@inline` has no Craft counterpart.
+//   * NOT wired into lib.craft — engine-internal, consumed by path like the
+//     other `src/engine` modules.
+
+use vec = include(std/vec.craft);
+use esc = include(../../terminal/src/escape.craft);
+use keys = include(../../tokens/src/keys.craft);
+use area = include(../../tokens/src/area.craft);
+use grid = include(../../terminal/src/grid.craft);
+use runtime = include(../runtime.craft);
+use vw = include(../view.craft);
+use nid = include(../id.craft);
+use slab = include(./slab.craft);
+use packed = include(./packed.craft);
+use place = include(./place.craft);
+use surface = include(./surface.craft);
+use foc = include(./focus.craft);
+use hit = include(./hit.craft);
+
+// ---- constants ---------------------------------------------------------------------------
+
+/// Bounded settling pass cap for chained focus/hover layout updates (e.g.
+/// focus moves a widget under a stationary pointer, requiring a third pass to
+/// rebuild its hovered label and messages). Upstream: `RENDER_PASSES`.
+pub const RENDER_PASSES: u8 = 4;
+
+/// Paced retry interval (ms) when `render` exits dirty after exhausting
+/// `RENDER_PASSES`, so finite multi-pass chains still settle without
+/// busy-looping oscillating layouts. Unused by the headless `run` (no pacing
+/// loop until the P12.6 TTY host); kept for parity. Upstream: `SETTLE_RETRY_MS`.
+pub const SETTLE_RETRY_MS: u64 = 16;
+
+/// Maximum queued incoming messages drained per loop iteration before
+/// rendering and polling. Upstream: `MAX_RX_BATCH`.
+pub const MAX_RX_BATCH: u64 = 256;
+
+// ---- canvas scratch ------------------------------------------------------------------------
+
+/// Reusable O(overlays + canvases) bucket-sort scratch buffers for layered
+/// canvas rendering. Upstream: `CanvasScratch` (a private `Runtime` field); the
+/// port keeps it caller-owned because P9.2 deferred the `Runtime` field.
+pub struct CanvasScratch {
+    pub order: vec.Vec(u64),
+    pub offsets: vec.Vec(u64),
+    pub ov_layer: vec.Vec(u64),
+    pub slot_layer: vec.Vec(u64),
+    /// True when the immediately preceding canvas frame requested a one-shot
+    /// OSC 8 rollover retry.
+    pub link_retry: bool,
+}
+
+/// Creates an empty scratch. Upstream: `canvas_scratch_new`.
+pub fn canvas_scratch_new() -> CanvasScratch {
+    return CanvasScratch {
+        order: vec.Vec(u64).with_capacity(0),
+        offsets: vec.Vec(u64).with_capacity(0),
+        ov_layer: vec.Vec(u64).with_capacity(0),
+        slot_layer: vec.Vec(u64).with_capacity(0),
+        link_retry: false,
+    };
+}
+
+// ---- small node predicates ----------------------------------------------------------------
+
+/// Clears the retained `FOCUS_ACTIVE` flag on `old_id`'s node and sets it on
+/// `new_id`'s node. Upstream: `patch_focus_flags` (settle-private; runtime.craft
+/// keeps its own copy for `clear_focus`).
+pub fn patch_focus_flags(d: ^slab.Decl, old_id: nid.Id, new_id: nid.Id) -> void {
+    const old_node: u32 = d.find(old_id);
+    if old_node != slab.NO_NODE {
+        const i: usize = old_node as usize;
+        d.focus_flags.set(i, d.focus_flags.get(i) & ((0xff as u8) ^ slab.FOCUS_ACTIVE));
+    }
+    const new_node: u32 = d.find(new_id);
+    if new_node != slab.NO_NODE {
+        const j: usize = new_node as usize;
+        d.focus_flags.set(j, d.focus_flags.get(j) | slab.FOCUS_ACTIVE);
+    }
+}
+
+pub fn chains_equal(a: &vec.Vec(nid.Id), b: &vec.Vec(nid.Id)) -> bool {
+    const n: usize = a.len();
+    if n != b.len() {
+        return false;
+    }
+    var i: usize = 0;
+    while i < n {
+        if a.get(i) != b.get(i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn is_disabled(d: &slab.Decl, i: u64) -> bool {
+    return (d.focus_flags.get(i as usize) & slab.FOCUS_DISABLED) != 0;
+}
+
+pub fn can_activate(d: &slab.Decl, i: u64) -> bool {
+    return !is_disabled(d, i) && d.msg_idx.get(i as usize) >= 0;
+}
+
+pub fn node_collapsed(d: &slab.Decl, l: &slab.Laid, i: u64) -> bool {
+    if (d.focus_flags.get(i as usize) & slab.FOCUS_COLLAPSED) != 0 {
+        return true;
+    }
+    return l.rect.len() as u64 == d.len() && foc.tui_node_is_collapsed(d, l, i);
+}
+
+/// Walks up from `start` to the nearest node that can take a click: stops at
+/// disabled controls (so explicit `on_click` callbacks neither fire nor bubble
+/// through), accepts focusable or message-bearing nodes, and stops at overlays.
+/// Upstream: `walk_clickable`.
+pub fn walk_clickable(d: &slab.Decl, start: u32) -> u32 {
+    var cur: u32 = start;
+    while cur != slab.NO_NODE {
+        // Stop at disabled controls so explicit on_click callbacks neither fire nor bubble through.
+        if is_disabled(d, cur as u64) {
+            return slab.NO_NODE;
+        }
+        const ff: u8 = d.focus_flags.get(cur as usize);
+        const can_focus: bool = (ff & slab.FOCUS_CAN) != 0;
+        if can_focus || can_activate(d, cur as u64) {
+            return cur;
+        }
+        if d.kind.get(cur as usize) == slab.NodeKind.Overlay {
+            return slab.NO_NODE;
+        }
+        cur = d.parent.get(cur as usize);
+    }
+    return slab.NO_NODE;
+}
+
+/// Message index of the topmost laid-out backdrop overlay, or `None` when the
+/// topmost backdrop overlay carries no backdrop message. Upstream: `backdrop_msg`.
+pub fn backdrop_msg(d: &slab.Decl, l: &slab.Laid) -> Option(u32) {
+    const n_ov: u64 = d.overlays.len() as u64;
+    const n_nodes: u64 = d.len();
+    const check_laid: bool = l.rect.len() as u64 >= n_nodes;
+    var k: u64 = n_ov;
+    while k > 0 {
+        k = k - 1;
+        const sl: slab.OverlaySlot = d.overlays.get(k as usize);
+        const nu: u64 = sl.node as u64;
+        if nu < n_nodes
+            && (d.style.get(nu as usize).flags & packed.SFLAG_BACKDROP) != 0
+            && (!check_laid || foc.is_laid_overlay(l, sl.node))
+        {
+            if sl.backdrop_msg_idx >= 0 {
+                return Option.Some(sl.backdrop_msg_idx as u32);
+            }
+            return Option.None;
+        }
+    }
+    return Option.None;
+}
+
+// ---- hover bookkeeping ---------------------------------------------------------------------
+
+/// Synthetic hover id for an anonymous hover-handler node: the node index with
+/// the top bit set, so it cannot collide with keyed ids. Upstream: `hover_msg_id`.
+pub fn hover_msg_id(d: &slab.Decl, msg_node: u32) -> nid.Id {
+    const raw_hid: nid.Id = d.id.get(msg_node as usize);
+    if nid.Id.is_none(raw_hid) {
+        return nid.Id { bits: (msg_node as u64) | 0x8000_0000_0000_0000 };
+    }
+    return raw_hid;
+}
+
+/// Nearest keyed ancestor `Id.bits` for an anonymous hover handler node, or
+/// `0` for keyed nodes (whose own `Id` already encodes their ancestor chain)
+/// or unowned anonymous nodes. Upstream: `hover_owner_id`.
+pub fn hover_owner_id(d: &slab.Decl, msg_node: u32) -> u64 {
+    const n: u64 = d.len();
+    const mu: u64 = msg_node as u64;
+    if mu >= n || !nid.Id.is_none(d.id.get(mu as usize)) {
+        return 0;
+    }
+    var cur: u32 = d.parent.get(mu as usize);
+    var guard: u64 = 0;
+    while cur != slab.NO_NODE && (cur as u64) < n && guard < slab.MAX_TREE_DEPTH {
+        const ci: usize = cur as usize;
+        const cid: nid.Id = d.id.get(ci);
+        if !nid.Id.is_none(cid) {
+            return cid.bits;
+        }
+        if d.kind.get(ci) == slab.NodeKind.Overlay {
+            break;
+        }
+        cur = d.parent.get(ci);
+        guard = guard + 1;
+    }
+    return 0;
+}
+
+/// Re-hits `(c, r)` against the laid-out tree, refreshes `hover_chain` and
+/// `focus.hovered`, and returns `(chain_changed, hover_msg_node)`.
+/// `FOCUS_HOVERED` is stamped during rebuild in `view_push_node`.
+/// Upstream: `rehit_hover`.
+fn rehit_hover(M: type, rt: ^runtime.Runtime(M), c: u16, r: u16) -> (bool, u32) {
+    const hopt: Option(slab.Hit) = hit.hit_test(&rt.view.decl, &rt.laid, c, r);
+    rt.hover_chain.clear();
+    var msg_node: u32 = slab.NO_NODE;
+    match hopt {
+        Option.Some(h) => {
+            const n_nodes: u64 = rt.view.decl.len();
+            var cur: u32 = h.node;
+            var guard: u64 = 0;
+            while cur != slab.NO_NODE && (cur as u64) < n_nodes && guard < slab.MAX_TREE_DEPTH {
+                const ci: usize = cur as usize;
+                const cid: nid.Id = rt.view.decl.id.get(ci);
+                if !nid.Id.is_none(cid) {
+                    rt.hover_chain.push(cid);
+                }
+                if msg_node == slab.NO_NODE && rt.view.decl.hover_msg_idx.get(ci) >= 0 {
+                    msg_node = cur;
+                }
+                if rt.view.decl.kind.get(ci) == slab.NodeKind.Overlay {
+                    break;
+                }
+                cur = rt.view.decl.parent.get(ci);
+                guard = guard + 1;
+            }
+        }
+        Option.None => {}
+    }
+    if rt.hover_chain.len() > 0 {
+        rt.focus.hovered = rt.hover_chain.get(0);
+    } else {
+        rt.focus.hovered = nid.Id.none();
+    }
+    const changed: bool = !chains_equal(&rt.hover_chain, &rt.prev_hover_chain);
+    if changed {
+        rt.prev_hover_chain.clear();
+        const cn: usize = rt.hover_chain.len();
+        var k: usize = 0;
+        while k < cn {
+            rt.prev_hover_chain.push(rt.hover_chain.get(k));
+            k = k + 1;
+        }
+        rt.host.dirty = true;
+        rt.host.layout_dirty = true;
+    }
+    return (changed, msg_node);
+}
+
+// ---- render pass loop ---------------------------------------------------------------------
+
+/// Resets the view for a fresh pass and applies the retained hover state.
+/// Upstream: `begin_render`.
+fn begin_render(M: type, rt: ^runtime.Runtime(M), now_ns: u64) -> void {
+    rt.view.reset(
+        rt.host.cols,
+        rt.host.rows,
+        now_ns,
+        rt.focus.current,
+        rt.focus.hovered,
+        rt.host.theme,
+    );
+    // Upstream: rt.view.width_method = rt.caps.width_method — the ported Caps
+    // carries no width_method (P9.2 note 5), so the view keeps its default.
+    rt.view.set_hover_chain(
+        &rt.hover_chain,
+        rt.host.mouse_col as i16,
+        rt.host.mouse_row as i16,
+    );
+}
+
+/// Lays out `rt.view.decl`, syncs automatic focus and stored hover against the
+/// new geometry, and returns `true` when focus or the hover chain changed so
+/// callers can run one bounded redraw pass. Upstream: `sync_layout_focus`.
+fn sync_layout_focus(M: type, rt: ^runtime.Runtime(M)) -> bool {
+    // Upstream: rt.laid.width_method = rt.caps.width_method — the ported Caps
+    // carries no width_method (P9.2 note 5), so laid keeps its default.
+    place.layout(&rt.view.decl, rt.host.cols, rt.host.rows, ^rt.laid);
+    foc.sync_collapsed_focus(^rt.view.decl, &rt.laid);
+    const old_focus: nid.Id = rt.focus.current;
+    rt.focus.sync_with_layout(&rt.view.decl, &rt.laid);
+    const focus_changed: bool = rt.focus.current != old_focus;
+    if focus_changed {
+        patch_focus_flags(^rt.view.decl, old_focus, rt.focus.current);
+    }
+    rt.view.focused = rt.focus.current;
+    var hover_changed: bool = false;
+    if rt.host.mouse_col >= 0 && rt.host.mouse_row >= 0 {
+        const hh: (bool, u32) = rehit_hover(M, rt, rt.host.mouse_col as u16, rt.host.mouse_row as u16);
+        const msg_node: u32 = hh.1;
+        if msg_node == slab.NO_NODE
+            || hover_msg_id(&rt.view.decl, msg_node) != rt.last_hover_msg_id
+            || hover_owner_id(&rt.view.decl, msg_node) != rt.last_hover_owner_id
+        {
+            rt.last_hover_msg_id = nid.Id.none();
+            rt.last_hover_owner_id = 0;
+        }
+        rt.view.hovered = rt.focus.hovered;
+        rt.view.set_hover_chain(
+            &rt.hover_chain,
+            rt.host.mouse_col as i16,
+            rt.host.mouse_row as i16,
+        );
+        hover_changed = hh.0;
+    } else if !nid.Id.is_none(rt.focus.hovered)
+        || rt.hover_chain.len() > 0
+        || rt.prev_hover_chain.len() > 0
+    {
+        rt.clear_hover();
+        rt.view.hovered = nid.Id.none();
+        rt.view.set_hover_chain(&rt.hover_chain, rt.host.mouse_col as i16, rt.host.mouse_row as i16);
+        hover_changed = true;
+    }
+    return focus_changed || hover_changed;
+}
+
+/// Closes the build and re-syncs layout/focus/hover; `true` means the frame
+/// changed and another pass is needed. Upstream: `end_pass_needs_redraw`.
+fn end_pass_needs_redraw(M: type, rt: ^runtime.Runtime(M)) -> bool {
+    const _ferr: vw.ViewErr = rt.view.finish_build();
+    return sync_layout_focus(M, rt);
+}
+
+/// Runs up to `RENDER_PASSES` render passes directly into `rt.view` until
+/// focus/hover settles, returning `true` when no further pass is needed.
+/// Upstream: `settle_view` (private there; `pub` here so headless drivers and
+/// demos can settle without painting).
+pub fn settle_view(
+    M: type,
+    A: type,
+    rt: ^runtime.Runtime(M),
+    app: ^A,
+    now_ns: u64,
+    draw: (^A, ^vw.View(M)) -> void,
+) -> bool {
+    var pass: u8 = 0;
+    while pass < RENDER_PASSES {
+        if settle_pass(M, A, rt, app, now_ns, draw) {
+            return true;
+        }
+        pass = pass + 1;
+    }
+    return false;
+}
+
+/// One settle pass: rebuild the frame, let `draw` declare into the view, and
+/// report whether the frame settled (`true`) or focus/hover changed and another
+/// pass is needed. Straight-line (no loop) so the `draw` callback's view
+/// borrow stays bounded by the call.
+fn settle_pass(
+    M: type,
+    A: type,
+    rt: ^runtime.Runtime(M),
+    app: ^A,
+    now_ns: u64,
+    draw: (^A, ^vw.View(M)) -> void,
+) -> bool {
+    begin_render(M, rt, now_ns);
+    draw(app, ^rt.view);
+    return !end_pass_needs_redraw(M, rt);
+}
+
+/// Paints and encodes one frame, clearing the dirty flags according to
+/// `settled`. Upstream: `paint_and_encode` (minus the `rt.canvas.link_retry`
+/// reset — the port's scratch is caller-owned; see the header note).
+fn paint_and_encode(M: type, rt: ^runtime.Runtime(M), settled: bool) -> u64 {
+    surface.paint(&rt.view.decl, &rt.laid, rt.host.theme, ^rt.host.grid);
+    rt.host.dirty = !settled;
+    rt.host.layout_dirty = !settled;
+    return rt.host.encode_frame();
+}
+
+/// Builds, lays out, paints and encodes one incremental frame into the host's
+/// output (clearing the previous frame), returning the encoded byte count.
+/// Runs the `RENDER_PASSES` settle loop first. Upstream: `Runtime.render`.
+pub fn render(
+    M: type,
+    A: type,
+    rt: ^runtime.Runtime(M),
+    app: ^A,
+    draw: (^A, ^vw.View(M)) -> void,
+    now_ns: u64,
+) -> u64 {
+    const settled: bool = settle_view(M, A, rt, app, now_ns, draw);
+    return paint_and_encode(M, rt, settled);
+}
+
+/// Encodes the latest painted frame into the host output without altering the
+/// current dirty flags, returning the encoded byte count. Upstream:
+/// `Runtime.commit`.
+pub fn commit(M: type, rt: ^runtime.Runtime(M)) -> u64 {
+    return rt.host.encode_frame();
+}
+
+// ---- layered canvas iteration --------------------------------------------------------------
+
+/// The single-canvas shortcut clip: the visible inner rect of the only
+/// declared canvas. Upstream: `single_canvas_clip`.
+pub fn single_canvas_clip(d: &slab.Decl, l: &slab.Laid) -> Option(area.Area) {
+    if d.canvases.len() != 1 {
+        return Option.None;
+    }
+    const slot: slab.CanvasSlot = d.canvases.get(0);
+    return Option.Some(surface.node_visible_inner_rect(d, l, slot.node as u64));
+}
+
+pub fn has_overlay_canvas(d: &slab.Decl) -> bool {
+    const n: u64 = d.canvases.len() as u64;
+    var i: u64 = 0;
+    while i < n {
+        if surface.canvas_owner_overlay(d, d.canvases.get(i as usize).node) != slab.NO_NODE {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn zero_u64s(v: ^vec.Vec(u64), len: u64) -> void {
+    v.clear();
+    if len == 0 {
+        return;
+    }
+    v.reserve(len as usize);
+    var i: u64 = 0;
+    while i < len {
+        v.push(0);
+        i = i + 1;
+    }
+}
+
+/// Bucket-sorts canvas slot indices by `(layer, decl_order)` in
+/// O(overlays + canvases) into `scratch` so `canvas_iter_next` visits each
+/// canvas once. After the fill pass, layer `li`'s slots occupy
+/// `order[offsets[li]..offsets[li + 1]]` (with `offsets` re-used as end
+/// markers, exactly as Upstream does). Upstream: `bucket_canvases`.
+pub fn bucket_canvases(d: &slab.Decl, l: &slab.Laid, steps: u64, scratch: ^CanvasScratch) -> void {
+    const n_nodes: u64 = d.len();
+    const n_dov: u64 = d.overlays.len() as u64;
+    const n_ov: u64 = l.overlays.len() as u64;
+    const cn: u64 = d.canvases.len() as u64;
+    zero_u64s(^scratch.ov_layer, n_dov);
+    var k: u64 = 0;
+    while k < n_ov {
+        const ov_id: u32 = l.overlays.get(k as usize);
+        const ov: u64 = ov_id as u64;
+        if ov < n_nodes {
+            const si: u64 = d.slot.get(ov as usize) as u64;
+            if si < n_dov && d.overlays.get(si as usize).node == ov_id {
+                scratch.ov_layer.set(si as usize, k + 1);
+            }
+        }
+        k = k + 1;
+    }
+    const end_k: u64 = steps + 1;
+    zero_u64s(^scratch.offsets, end_k);
+    zero_u64s(^scratch.slot_layer, cn);
+    var ci: u64 = 0;
+    while ci < cn {
+        const owner: u32 = surface.canvas_owner_overlay(d, d.canvases.get(ci as usize).node);
+        var li: u64 = 0;
+        if owner != slab.NO_NODE {
+            const ou: u64 = owner as u64;
+            var mapped: u64 = 0;
+            if ou < n_nodes {
+                const si: u64 = d.slot.get(ou as usize) as u64;
+                if si < n_dov && d.overlays.get(si as usize).node == owner {
+                    const mapped_v: u64 = scratch.ov_layer.get(si as usize);
+                    mapped = mapped_v;
+                }
+            }
+            if mapped == 0 {
+                li = steps;
+            } else {
+                li = mapped;
+            }
+        }
+        scratch.slot_layer.set(ci as usize, li);
+        if li < steps {
+            scratch.offsets.set((li + 1) as usize, scratch.offsets.get((li + 1) as usize) + 1);
+        }
+        ci = ci + 1;
+    }
+    var p: u64 = 1;
+    while p < end_k {
+        scratch.offsets.set(p as usize, scratch.offsets.get(p as usize) + scratch.offsets.get((p - 1) as usize));
+        p = p + 1;
+    }
+    const total: u64 = scratch.offsets.get(steps as usize);
+    zero_u64s(^scratch.order, total);
+    var ci2: u64 = 0;
+    while ci2 < cn {
+        const li: u64 = scratch.slot_layer.get(ci2 as usize);
+        if li < steps {
+            const p2: u64 = scratch.offsets.get(li as usize);
+            scratch.order.set(p2 as usize, ci2);
+            scratch.offsets.set(li as usize, p2 + 1);
+        }
+        ci2 = ci2 + 1;
+    }
+}
+
+/// Prepares one canvas callback invocation for slot `ci`, keeping
+/// `view.decl.canvases` intact and filtering active helpers via
+/// `active_canvas_slot`. Resolves `ci`'s visible inner bounds directly from
+/// its node, pushes any clip onto the grid, and returns
+/// `(should_invoke, pushed_clip)`. Upstream: `enter_canvas_step`.
+fn enter_canvas_step(M: type, rt: ^runtime.Runtime(M), ci: u64, layered: bool) -> (bool, bool) {
+    if !layered {
+        match single_canvas_clip(&rt.view.decl, &rt.laid) {
+            Option.Some(ca) => {
+                rt.host.grid.push_clip(ca);
+                return (true, true);
+            }
+            Option.None => {
+                return (true, false);
+            }
+        }
+    }
+    const slot: slab.CanvasSlot = rt.view.decl.canvases.get(ci as usize);
+    const vis: area.Area = surface.node_visible_inner_rect(&rt.view.decl, &rt.laid, slot.node as u64);
+    if area.Area.is_empty(vis) {
+        return (false, false);
+    }
+    rt.view.decl.active_canvas_slot = ci as u32;
+    rt.host.grid.push_clip(vis);
+    return (true, true);
+}
+
+/// Advances to canvas layer `li` (0 = base, `k + 1` = overlay `k`), painting
+/// overlay `k` when entering it. Upstream: `enter_canvas_layer`.
+fn enter_canvas_layer(M: type, rt: ^runtime.Runtime(M), li: u64) -> void {
+    if li == 0 {
+        return;
+    }
+    const ov: u32 = rt.laid.overlays.get((li - 1) as usize);
+    surface.paint_overlay_node(&rt.view.decl, &rt.laid, rt.host.theme, ^rt.host.grid, ov);
+}
+
+/// Canvas iteration cursor. Upstream: `CanvasIter` (private, `@derive(Copy)`).
+struct CanvasIter {
+    layered: bool,
+    steps: u64,
+    li: u64,
+    pos: u64,
+    end: u64,
+    layer_entered: bool,
+}
+
+/// Paints the base layer and prepares the layered (or single-canvas) walk.
+/// Upstream: `canvas_iter_begin`.
+fn canvas_iter_begin(M: type, rt: ^runtime.Runtime(M), scratch: ^CanvasScratch) -> CanvasIter {
+    surface.paint_base(&rt.view.decl, &rt.laid, rt.host.theme, ^rt.host.grid);
+    const layered: bool = has_overlay_canvas(&rt.view.decl);
+    var steps: u64 = 1;
+    if layered {
+        steps = 1 + rt.laid.overlays.len() as u64;
+        bucket_canvases(&rt.view.decl, &rt.laid, steps, scratch);
+    }
+    return CanvasIter {
+        layered: layered,
+        steps: steps,
+        li: 0,
+        pos: 0,
+        end: 0,
+        layer_entered: false,
+    };
+}
+
+/// Advances the walk. `Option.Some(clipped)` means one canvas step is ready
+/// for `after_paint` (the caller must `canvas_iter_leave` afterwards);
+/// `Option.None` means the walk is exhausted. Upstream: `canvas_iter_next`.
+fn canvas_iter_next(
+    M: type,
+    rt: ^runtime.Runtime(M),
+    it: ^CanvasIter,
+    scratch: ^CanvasScratch,
+) -> Option(bool) {
+    while it.li < it.steps {
+        if !it.layer_entered {
+            if it.layered {
+                enter_canvas_layer(M, rt, it.li);
+                if it.li == 0 {
+                    it.pos = 0;
+                } else {
+                    it.pos = scratch.offsets.get((it.li - 1) as usize);
+                }
+                it.end = scratch.offsets.get(it.li as usize);
+            } else {
+                it.pos = 0;
+                it.end = 1;
+            }
+            it.layer_entered = true;
+        }
+        while it.pos < it.end {
+            const p: u64 = it.pos;
+            it.pos = p + 1;
+            var ci: u64 = 0;
+            if it.layered {
+                ci = scratch.order.get(p as usize);
+            }
+            const rc: (bool, bool) = enter_canvas_step(M, rt, ci, it.layered);
+            if rc.0 {
+                return Option.Some(rc.1);
+            }
+        }
+        it.li = it.li + 1;
+        it.layer_entered = false;
+    }
+    if !it.layered {
+        // finish_render_overlays: no overlay-owned canvas took the overlays.
+        surface.paint_overlays(&rt.view.decl, &rt.laid, rt.host.theme, ^rt.host.grid);
+    }
+    return Option.None;
+}
+
+/// Pops the step's clip (when pushed) and clears the active canvas slot.
+/// Upstream: `canvas_iter_leave`.
+fn canvas_iter_leave(M: type, rt: ^runtime.Runtime(M), clipped: bool) -> void {
+    if clipped {
+        rt.host.grid.pop_clip();
+    }
+    rt.view.decl.active_canvas_slot = slab.NO_NODE;
+}
+
+/// Updates dirty flags after a canvas paint pass. `paint_base` already retried
+/// a base-only rollover; if a canvas or overlay rolled over `Grid.links`,
+/// schedule at most one follow-up frame (instead of invoking `after_paint`
+/// twice) so an over-capacity static frame still settles. Upstream:
+/// `finish_canvas_dirty`.
+fn finish_canvas_dirty(
+    M: type,
+    rt: ^runtime.Runtime(M),
+    scratch: ^CanvasScratch,
+    settled: bool,
+    link_gen: u64,
+) -> void {
+    const rolled: bool = rt.host.grid.link_generation() != link_gen;
+    const retry_links: bool = rolled && (rt.host.layout_dirty || !scratch.link_retry);
+    scratch.link_retry = retry_links;
+    rt.host.dirty = !settled || retry_links;
+    rt.host.layout_dirty = !settled;
+}
+
+
+
+/// Visitor for the canvas walk (Upstream's `after_paint` callback): invoked once
+/// per canvas step, inside the step's clip, with the declared tree, the layout,
+/// and the grid. A protocol member rather than a plain function pointer: the
+/// P5.6 `CanvasWalker` precedent shows protocol-call argument borrows stay
+/// bounded by the call, while a function-pointer argument ties its borrow
+/// region to the pointer's liveness and conflicts with the runtime re-borrows
+/// the walk needs each iteration.
+pub protocol CanvasAfter(V: type) {
+    fn after_paint(self: ^V, d: &slab.Decl, l: &slab.Laid, g: ^grid.Grid);
+}
+
+/// Shared canvas-walk body of `paint_with_canvas` / `render_with_canvas`:
+/// begins the iterated walk, invokes `v.after_paint` per canvas, and returns
+/// the link generation captured after `canvas_iter_begin` (for
+/// `finish_canvas_dirty`).
+fn canvas_walk(
+    M: type,
+    V: type,
+    rt: ^runtime.Runtime(M),
+    scratch: ^CanvasScratch,
+    v: ^V,
+) -> u64 where CanvasAfter(V) {
+    var it: CanvasIter = canvas_iter_begin(M, rt, scratch);
+    const link_gen: u64 = rt.host.grid.link_generation();
+    var done: bool = false;
+    while !done {
+        match canvas_iter_next(M, rt, ^it, scratch) {
+            Option.None => {
+                return link_gen;
+            }
+            Option.Some(clipped) => {
+                v.after_paint(&rt.view.decl, &rt.laid, ^rt.host.grid);
+                canvas_iter_leave(M, rt, clipped);
+            }
+        }
+    }
+    return link_gen;
+}
+
+/// Builds, lays out, and paints one frame (including canvases in their owning
+/// layer and overlays) without encoding or advancing the terminal diff encoder
+/// (re-checking focus and stationary-mouse hover up to `RENDER_PASSES`). Pair
+/// with `commit` before flushing to emit the encoded delta. If a canvas or
+/// overlay rolls over `Grid.links`, `is_dirty()` stays `true` for at most one
+/// retry frame (re-armed on the next `layout_dirty` redraw) instead of calling
+/// `after_paint` twice. Upstream: `Runtime.paint_with_canvas`.
+pub fn paint_with_canvas(
+    M: type,
+    A: type,
+    V: type,
+    rt: ^runtime.Runtime(M),
+    app: ^A,
+    scratch: ^CanvasScratch,
+    now_ns: u64,
+    draw: (^A, ^vw.View(M)) -> void,
+    v: ^V,
+) -> void where CanvasAfter(V) {
+    const settled: bool = settle_view(M, A, rt, app, now_ns, draw);
+    const link_gen: u64 = canvas_walk(M, V, rt, scratch, v);
+    finish_canvas_dirty(M, rt, scratch, settled, link_gen);
+}
+
+/// Like `render`, then invokes `after_paint` for each canvas's owning layer
+/// (after that layer's background and before higher overlays) so direct canvas
+/// painting lands before encoding. If a canvas or overlay rolls over
+/// `Grid.links`, the current frame is still encoded (with earlier links
+/// cleared) and `is_dirty()` stays `true` for at most one retry frame.
+/// Upstream: `Runtime.render_with_canvas`.
+pub fn render_with_canvas(
+    M: type,
+    A: type,
+    V: type,
+    rt: ^runtime.Runtime(M),
+    app: ^A,
+    scratch: ^CanvasScratch,
+    now_ns: u64,
+    draw: (^A, ^vw.View(M)) -> void,
+    v: ^V,
+) -> u64 where CanvasAfter(V) {
+    const settled: bool = settle_view(M, A, rt, app, now_ns, draw);
+    const link_gen: u64 = canvas_walk(M, V, rt, scratch, v);
+    finish_canvas_dirty(M, rt, scratch, settled, link_gen);
+    return rt.host.encode_frame();
+}
+
+// ---- event routing --------------------------------------------------------------------------
+
+/// Saturating `u32 -> u16` clamp (Upstream's `u16_from_u32`).
+pub fn u16_clamp(v: u32) -> u16 {
+    if v > 65535 {
+        return 65535;
+    }
+    return v as u16;
+}
+
+/// Upstream clamps stored mouse coordinates to `i16::MAX`; the port stores them
+/// as `i32` (P9.2 note 10) but keeps the same clamp.
+pub fn i16_clamp(v: u16) -> i32 {
+    if v > 32767 {
+        return 32767;
+    }
+    return v as i32;
+}
+
+/// Routes a key event: Tab/Shift-Tab move focus, Enter/Space activate the
+/// focused node's message. Returns the activated message index or `None`.
+/// Upstream: `route_key`.
+fn route_key(M: type, rt: ^runtime.Runtime(M), code: u32, mods: u8, kind: u8) -> Option(u32) {
+    if kind == esc.KEY_RELEASE {
+        return Option.None;
+    }
+    if code == keys.KEY_TAB && (mods & (packed.KEY_MOD_MASK & ~keys.MOD_SHIFT)) == 0 {
+        const old: nid.Id = rt.focus.current;
+        var changed: bool = false;
+        if (mods & keys.MOD_SHIFT) != 0 {
+            changed = rt.focus.prev(&rt.view.decl);
+        } else {
+            changed = rt.focus.next(&rt.view.decl);
+        }
+        if changed {
+            patch_focus_flags(^rt.view.decl, old, rt.focus.current);
+            rt.view.focused = rt.focus.current;
+            rt.host.dirty = true;
+            rt.host.layout_dirty = true;
+        }
+        return Option.None;
+    }
+    if (code == keys.KEY_ENTER || code == 32) && (mods & packed.KEY_MOD_MASK) == 0 {
+        const f: nid.Id = rt.focus.current;
+        if nid.Id.is_none(f) {
+            return Option.None;
+        }
+        const node: u32 = rt.view.decl.find(f);
+        if node == slab.NO_NODE {
+            return Option.None;
+        }
+        const i: u64 = node as u64;
+        if !can_activate(&rt.view.decl, i) || node_collapsed(&rt.view.decl, &rt.laid, i) {
+            return Option.None;
+        }
+        if rt.view.decl.kind.get(i as usize) == slab.NodeKind.Input {
+            return Option.None;
+        }
+        return Option.Some(rt.view.decl.msg_idx.get(i as usize) as u32);
+    }
+    return Option.None;
+}
+
+/// Routes one mouse report: hover re-hits on move/press/drag/release, hover
+/// dedupe on move, and left-press click dispatch (focus + message, overlay
+/// trap scope, backdrop fallback). Upstream: `route_mouse`.
+fn route_mouse(M: type, rt: ^runtime.Runtime(M), kind: u8, button: u8, col: u32, row: u32) -> Option(u32) {
+    const c: u16 = u16_clamp(col);
+    const r: u16 = u16_clamp(row);
+    if kind == esc.MOUSE_LEAVE {
+        rt.clear_hover();
+        return Option.None;
+    }
+    if kind == esc.MOUSE_MOVE || kind == esc.MOUSE_PRESS || kind == esc.MOUSE_DRAG || kind == esc.MOUSE_RELEASE {
+        if c >= rt.host.cols || r >= rt.host.rows {
+            rt.clear_hover();
+            return Option.None;
+        }
+        rt.host.mouse_col = i16_clamp(c) as i32;
+        rt.host.mouse_row = i16_clamp(r) as i32;
+        const hh: (bool, u32) = rehit_hover(M, rt, c, r);
+        const msg_node: u32 = hh.1;
+        if kind == esc.MOUSE_MOVE {
+            if msg_node != slab.NO_NODE {
+                const hid: nid.Id = hover_msg_id(&rt.view.decl, msg_node);
+                const owner: u64 = hover_owner_id(&rt.view.decl, msg_node);
+                if hid != rt.last_hover_msg_id || owner != rt.last_hover_owner_id {
+                    rt.last_hover_msg_id = hid;
+                    rt.last_hover_owner_id = owner;
+                    return Option.Some(rt.view.decl.hover_msg_idx.get(msg_node as usize) as u32);
+                }
+            } else {
+                rt.last_hover_msg_id = nid.Id.none();
+                rt.last_hover_owner_id = 0;
+            }
+            return Option.None;
+        }
+        if msg_node == slab.NO_NODE
+            || hover_msg_id(&rt.view.decl, msg_node) != rt.last_hover_msg_id
+            || hover_owner_id(&rt.view.decl, msg_node) != rt.last_hover_owner_id
+        {
+            rt.last_hover_msg_id = nid.Id.none();
+            rt.last_hover_owner_id = 0;
+        }
+    }
+    if kind == esc.MOUSE_PRESS && button == 0 {
+        match hit.hit_test(&rt.view.decl, &rt.laid, c, r) {
+            Option.None => {
+                return backdrop_msg(&rt.view.decl, &rt.laid);
+            }
+            Option.Some(h) => {
+                const node: u32 = walk_clickable(&rt.view.decl, h.node);
+                if node == slab.NO_NODE {
+                    return Option.None;
+                }
+                const trap: u32 = foc.active_trap_in_layout(&rt.view.decl, &rt.laid);
+                if trap != slab.NO_NODE && !foc.in_focus_scope(&rt.view.decl, trap, node) {
+                    return Option.None;
+                }
+                if node_collapsed(&rt.view.decl, &rt.laid, node as u64) {
+                    return Option.None;
+                }
+                const ff: u8 = rt.view.decl.focus_flags.get(node as usize);
+                const can_focus: bool = (ff & slab.FOCUS_CAN) != 0 && (ff & slab.FOCUS_DISABLED) == 0;
+                const node_id: nid.Id = rt.view.decl.id.get(node as usize);
+                if can_focus && !nid.Id.is_none(node_id) {
+                    const old: nid.Id = rt.focus.current;
+                    const moved: bool = rt.focus.set(&rt.view.decl, node_id);
+                    if moved || rt.focus.current != old {
+                        patch_focus_flags(^rt.view.decl, old, rt.focus.current);
+                        rt.view.focused = rt.focus.current;
+                        rt.host.dirty = true;
+                        rt.host.layout_dirty = true;
+                    }
+                }
+                const mi: i32 = rt.view.decl.msg_idx.get(node as usize);
+                if mi >= 0 {
+                    return Option.Some(mi as u32);
+                }
+                return Option.None;
+            }
+        }
+    }
+    return Option.None;
+}
+
+/// Latches the stream's resume flag into `pending_resumed` and consumes it on
+/// the next `Event.Resize`. The port's stream produces no resume markers
+/// (P6.2/P9.1), so there is nothing to latch; the Resize consumption path is
+/// kept for the host-side `pending_resumed` (SIGCONT / `apply_wait_resize`).
+/// Upstream: `take_resumed`.
+fn take_resumed(M: type, rt: ^runtime.Runtime(M), ev: esc.Event) -> bool {
+    var is_resize: bool = false;
+    match ev {
+        esc.Event.Resize(_, _, _, _, _) => {
+            is_resize = true;
+        }
+        _ => {}
+    }
+    if is_resize {
+        const res: bool = rt.host.pending_resumed;
+        rt.host.pending_resumed = false;
+        return res;
+    }
+    return false;
+}
+
+/// Routes one decoded terminal event with explicit `resumed` provenance into
+/// runtime state. Upstream: `route_terminal_event`.
+fn route_terminal_event(M: type, rt: ^runtime.Runtime(M), ev: esc.Event, resumed: bool) -> Option(u32) {
+    var is_background: bool = false;
+    match ev {
+        esc.Event.Background(_, _) => {
+            is_background = true;
+        }
+        _ => {}
+    }
+    if rt.host.ground.follow || !is_background {
+        rt.host.modes.hear(ev);
+    }
+    match ev {
+        esc.Event.Resize(cols, rows, _w, _h, inband) => {
+            rt.host.apply_resize_event(cols, rows, inband, resumed);
+            return Option.None;
+        }
+        esc.Event.Focus(gained) => {
+            rt.focused_win = gained;
+            if !gained {
+                rt.clear_hover();
+            }
+            rt.host.dirty = true;
+            rt.host.layout_dirty = true;
+            return Option.None;
+        }
+        // Upstream feeds these to `caps.apply_event` + `apply_caps`; the port's
+        // Caps has no reply-driven apply_event until P12.4, so they are no-ops.
+        esc.Event.Mode(_, _) => {
+            return Option.None;
+        }
+        esc.Event.Truecolor => {
+            return Option.None;
+        }
+        esc.Event.TermVersion(_, _, _, _) => {
+            return Option.None;
+        }
+        esc.Event.KittyFlags(_) => {
+            return Option.None;
+        }
+        esc.Event.DeviceAttrs => {
+            return Option.None;
+        }
+        esc.Event.Background(light, rgb) => {
+            rt.host.note_background(light, rgb);
+            return Option.None;
+        }
+        esc.Event.Key(code, mods, kind, _key, _us_key) => {
+            return route_key(M, rt, code, mods, kind);
+        }
+        esc.Event.Mouse(kind, button, col, row, _mods, _sub_x, _sub_y) => {
+            return route_mouse(M, rt, kind, button, col, row);
+        }
+        _ => {
+            return Option.None;
+        }
+    }
+}
+
+/// Routes one decoded terminal event into runtime state, returning a message
+/// index when the focused or clicked node dispatches one. Upstream:
+/// `Runtime.route_event`.
+pub fn route_event(M: type, rt: ^runtime.Runtime(M), ev: esc.Event) -> Option(u32) {
+    return route_terminal_event(M, rt, ev, take_resumed(M, rt, ev));
+}
+
+/// Whether `ev` is an unhandled Ctrl-C (bare ETX, or Ctrl+C under any of the
+/// code/key spellings the decoders produce). Upstream: `is_ctrl_c`.
+pub fn is_ctrl_c(ev: esc.Event) -> bool {
+    match ev {
+        esc.Event.Key(code, mods, kind, key, us_key) => {
+            if kind == esc.KEY_RELEASE {
+                return false;
+            }
+            const m: u8 = mods & packed.KEY_MOD_MASK;
+            if m == keys.MOD_CTRL {
+                if code == 99 || code == 67 || code == 3 {
+                    return true;
+                }
+                if key != 0 && (key == 99 || key == 67) {
+                    return true;
+                }
+                const non_ascii: bool = key > 127 || (key == 0 && code > 127);
+                var us_is_c: bool = false;
+                match us_key {
+                    Option.Some(u) => {
+                        us_is_c = (u == 99 || u == 67);
+                    }
+                    Option.None => {}
+                }
+                if non_ascii && us_is_c {
+                    return true;
+                }
+            }
+            return code == 3 && m == 0;
+        }
+        _ => {
+            return false;
+        }
+    }
+}
+
+// ---- dispatch / run loop ---------------------------------------------------------------------
+
+/// Applies the `Action` returned for one event, marking the runtime dirty on
+/// `Redraw` and returning `true` when the loop should quit (including
+/// unhandled Ctrl-C). Upstream: `apply_event_action`.
+fn apply_event_action(
+    M: type,
+    rt: ^runtime.Runtime(M),
+    routed: Option(u32),
+    ev: esc.Event,
+    act: runtime.Action,
+) -> bool {
+    if act == runtime.Action.Quit {
+        return true;
+    }
+    if act == runtime.Action.Redraw {
+        rt.mark_dirty();
+        return false;
+    }
+    var routed_none: bool = false;
+    match routed {
+        Option.None => {
+            routed_none = true;
+        }
+        Option.Some(_) => {}
+    }
+    return routed_none && is_ctrl_c(ev);
+}
+
+/// Dispatches decoded `events` against the app state without compacting the
+/// runtime's rx log: before each event, if the runtime is layout-dirty it
+/// settles (up to `RENDER_PASSES` passes) so routing sees current geometry.
+/// Returns `true` when a callback requested quit or left Ctrl-C unhandled.
+/// Upstream: `dispatch_events`.
+pub fn dispatch_events(
+    M: type,
+    A: type,
+    rt: ^runtime.Runtime(M),
+    app: ^A,
+    events: &vec.Vec(esc.Event),
+    now_ns: u64,
+    draw: (^A, ^vw.View(M)) -> void,
+    on: (^A, M) -> runtime.Action,
+    on_event: (^A, esc.Event) -> runtime.Action,
+) -> bool where Copy(M) {
+    // The two callback channels borrow the app state through distinct
+    // bindings: the borrow checker ties a function-pointer argument's region
+    // to the pointer's liveness, so one binding per callback keeps the loans
+    // disjoint (both channels carry the same app state).
+    const app_msg: ^A = app;
+    const app_evt: ^A = app;
+    var i: usize = 0;
+    const n: usize = events.len();
+    while i < n {
+        const ev: esc.Event = events.get(i);
+        if rt.host.layout_dirty {
+            rt.host.layout_dirty = !settle_view(M, A, rt, app, now_ns, draw);
+        }
+        const routed: Option(u32) = route_event(M, rt, ev);
+        var act: runtime.Action = runtime.Action.None;
+        match routed {
+            Option.Some(ix) => {
+                match rt.msg_at(ix) {
+                    Option.Some(m) => {
+                        act = on(app_msg, m);
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {
+                act = on_event(app_evt, ev);
+            }
+        }
+        if apply_event_action(M, rt, routed, ev, act) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Drains up to `max_batch` queued messages through `on`, returning
+/// `(quit, dirty)`. Headless stand-in for Upstream's `drain_rx_batch` over
+/// `std.sync.Channel<Msg>` (the P9.2 `Vec(M)` queue); Upstream's third `more_rx`
+/// return only paces the live poll and has no headless meaning.
+pub fn drain_rx_batch(
+    M: type,
+    A: type,
+    rt: ^runtime.Runtime(M),
+    app: ^A,
+    on: (^A, M) -> runtime.Action,
+    max_batch: u64,
+) -> (bool, bool) {
+    var dirty: bool = false;
+    var drained: u64 = 0;
+    while drained < max_batch {
+        if rt.queue.is_empty() {
+            break;
+        }
+        const m: M = rt.queue.remove(0);
+        const act: runtime.Action = on(app, m);
+        if act == runtime.Action.Quit {
+            return (true, dirty);
+        }
+        if act == runtime.Action.Redraw {
+            dirty = true;
+        }
+        drained = drained + 1;
+    }
+    return (false, dirty);
+}
+
+/// Headless stand-in for Upstream's `run` / `run_with_host`: one pass over a
+/// scripted, pre-decoded event vector plus the queued messages, keeping
+/// Upstream's ordering — drain the queued-message batch, render if dirty,
+/// dispatch events (settling focus/hover before each event whose layout went
+/// dirty), then render the post-event frame. The live terminal loop (host
+/// open/poll/close, wake channel, `WAIT_*` deadlines, tick pacing,
+/// `SETTLE_RETRY_MS` re-arm, host flush) arrives with the P12.5/P12.6 host.
+/// Returns the loop status (0 = clean; the headless pass never fails).
+pub fn run(
+    M: type,
+    A: type,
+    rt: ^runtime.Runtime(M),
+    app: ^A,
+    events: &vec.Vec(esc.Event),
+    now_ns: u64,
+    draw: (^A, ^vw.View(M)) -> void,
+    on: (^A, M) -> runtime.Action,
+    on_event: (^A, esc.Event) -> runtime.Action,
+) -> i32 where Copy(M) {
+    // Drain prequeued messages before rendering (Upstream: drain_rx_batch).
+    const q: (bool, bool) = drain_rx_batch(M, A, rt, app, on, MAX_RX_BATCH);
+    if q.0 {
+        return 0;
+    }
+    if q.1 {
+        rt.mark_dirty();
+    }
+    if rt.host.dirty {
+        const settled: bool = settle_view(M, A, rt, app, now_ns, draw);
+        paint_and_encode(M, rt, settled);
+    }
+    if dispatch_events(M, A, rt, app, events, now_ns, draw, on, on_event) {
+        return 0;
+    }
+    // Upstream loops back to the top and renders there; the headless pass renders
+    // the post-event frame before returning.
+    if rt.host.dirty {
+        const settled: bool = settle_view(M, A, rt, app, now_ns, draw);
+        paint_and_encode(M, rt, settled);
+    }
+    return 0;
+}

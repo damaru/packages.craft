@@ -1,0 +1,214 @@
+// p1_packed.craft — P1.3 demo: the 16-byte packed `TuiStyle` and its
+// enum bit-packing helpers.
+//
+// Exercises pack/unpack round-trips for every `Border`, every `Align` x
+// `Justify` combination, every `Anchor`, representative `Insets`, every
+// `SFLAG_*` bit, and the pen/style color lanes; asserts the packed style is
+// 16 bytes with alignment 4 (Upstream's cache-density contract); prints PASS and
+// exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use packed = include(../src/engine/packed.craft);
+use style = include(../src/style.craft);
+use color = include(../tokens/src/cell_bits.craft);
+use tborder = include(../terminal/src/border.craft);
+
+// Labelled check: prints FAIL with the description when `ok` is false.
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+// ---- case helpers (return the number of failed checks) -------------------------
+
+fn border_case(b: style.Border, code: u8) -> u32 {
+    return check(packed.pack_border(b) == code, "pack_border discriminant")
+        + check(packed.unpack_border(code) == b, "unpack_border round-trip");
+}
+
+fn align_case(cross: style.Align, justify: style.Justify, expected: u8) -> u32 {
+    const byte: u8 = packed.pack_align_enum(cross, justify);
+    return check(byte == expected, "pack_align_enum byte")
+        + check(packed.unpack_cross(byte) == cross, "unpack_cross round-trip")
+        + check(packed.unpack_justify(byte) == justify, "unpack_justify round-trip");
+}
+
+fn anchor_case(a: style.Anchor, code: u8) -> u32 {
+    return check(packed.pack_anchor(a) == code, "pack_anchor discriminant")
+        + check(packed.unpack_anchor(code) == a, "unpack_anchor round-trip");
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+
+    // ---- layout: 16 bytes, alignment 4 (cache density like Upstream) -------------
+    fails = fails + check(sizeof(packed.TuiStyle) == 16, "sizeof(TuiStyle) == 16");
+    fails = fails + check(alignof(packed.TuiStyle) == 4, "alignof(TuiStyle) == 4");
+
+    // ---- zero / equality ---------------------------------------------------------
+    const z: packed.TuiStyle = packed.TuiStyle.zero();
+    fails = fails + check(z.fg == 0 && z.bg == 0 && z.attr == 0 && z.border == 0 && z.gap == 0 && z.align == 0 && z.flags == 0, "TuiStyle.zero() is all-zero");
+    fails = fails + check(z == packed.TuiStyle.zero(), "derived Eq on TuiStyle");
+
+    // ---- border discriminants -----------------------------------------------------
+    fails = fails + check(packed.BORDER_NONE == 0, "BORDER_NONE == 0");
+    fails = fails + check(packed.BORDER_SINGLE == 1, "BORDER_SINGLE == 1");
+    fails = fails + check(packed.BORDER_ROUNDED == 2, "BORDER_ROUNDED == 2");
+    fails = fails + check(packed.BORDER_DOUBLE == 3, "BORDER_DOUBLE == 3");
+    fails = fails + check(packed.BORDER_THICK == 4, "BORDER_THICK == 4");
+    fails = fails + check(packed.BORDER_LEFT_THICK == 5, "BORDER_LEFT_THICK == 5");
+    fails = fails + check(packed.BORDER_LEFT_THIN == 6, "BORDER_LEFT_THIN == 6");
+    fails = fails + check(packed.BORDER_SPLIT_THICK == 7, "BORDER_SPLIT_THICK == 7");
+    fails = fails + check(packed.BORDER_TOP_THIN == 8, "BORDER_TOP_THIN == 8");
+
+    fails = fails + border_case(style.Border.None, packed.BORDER_NONE);
+    fails = fails + border_case(style.Border.Single, packed.BORDER_SINGLE);
+    fails = fails + border_case(style.Border.Rounded, packed.BORDER_ROUNDED);
+    fails = fails + border_case(style.Border.Double, packed.BORDER_DOUBLE);
+    fails = fails + border_case(style.Border.Thick, packed.BORDER_THICK);
+    fails = fails + border_case(style.Border.LeftThick, packed.BORDER_LEFT_THICK);
+    fails = fails + border_case(style.Border.LeftThin, packed.BORDER_LEFT_THIN);
+    fails = fails + border_case(style.Border.SplitThick, packed.BORDER_SPLIT_THICK);
+    fails = fails + border_case(style.Border.TopThin, packed.BORDER_TOP_THIN);
+    // unknown codes decode to None, and None re-packs to 0
+    fails = fails + check(packed.unpack_border(99) == style.Border.None, "unpack_border(99) == None");
+    fails = fails + check(packed.pack_border(packed.unpack_border(99)) == 0, "unknown border code re-packs to BORDER_NONE");
+
+    // ---- align x justify: all 4 x 5 combinations ---------------------------------
+    fails = fails + align_case(style.Align.Stretch, style.Justify.Start, 0x00);
+    fails = fails + align_case(style.Align.Stretch, style.Justify.Center, 0x10);
+    fails = fails + align_case(style.Align.Stretch, style.Justify.End, 0x20);
+    fails = fails + align_case(style.Align.Stretch, style.Justify.SpaceBetween, 0x30);
+    fails = fails + align_case(style.Align.Stretch, style.Justify.SpaceAround, 0x40);
+    fails = fails + align_case(style.Align.Start, style.Justify.Start, 0x01);
+    fails = fails + align_case(style.Align.Start, style.Justify.Center, 0x11);
+    fails = fails + align_case(style.Align.Start, style.Justify.End, 0x21);
+    fails = fails + align_case(style.Align.Start, style.Justify.SpaceBetween, 0x31);
+    fails = fails + align_case(style.Align.Start, style.Justify.SpaceAround, 0x41);
+    fails = fails + align_case(style.Align.Center, style.Justify.Start, 0x02);
+    fails = fails + align_case(style.Align.Center, style.Justify.Center, 0x12);
+    fails = fails + align_case(style.Align.Center, style.Justify.End, 0x22);
+    fails = fails + align_case(style.Align.Center, style.Justify.SpaceBetween, 0x32);
+    fails = fails + align_case(style.Align.Center, style.Justify.SpaceAround, 0x42);
+    fails = fails + align_case(style.Align.End, style.Justify.Start, 0x03);
+    fails = fails + align_case(style.Align.End, style.Justify.Center, 0x13);
+    fails = fails + align_case(style.Align.End, style.Justify.End, 0x23);
+    fails = fails + align_case(style.Align.End, style.Justify.SpaceBetween, 0x33);
+    fails = fails + align_case(style.Align.End, style.Justify.SpaceAround, 0x43);
+
+    // nibble accessors on a live TuiStyle
+    var ts: packed.TuiStyle = packed.TuiStyle.zero();
+    ts.align = packed.pack_align_enum(style.Align.Center, style.Justify.SpaceBetween);
+    fails = fails + check(packed.TuiStyle.cross_align(ts) == 0x02, "cross_align extracts low nibble");
+    fails = fails + check(packed.TuiStyle.justify(ts) == 0x30, "justify extracts high nibble");
+
+    // ---- anchors -------------------------------------------------------------------
+    fails = fails + check(packed.OVERLAY_CENTER == 0, "OVERLAY_CENTER == 0");
+    fails = fails + check(packed.OVERLAY_TOP_CENTER == 1, "OVERLAY_TOP_CENTER == 1");
+    fails = fails + check(packed.OVERLAY_TOP_RIGHT == 2, "OVERLAY_TOP_RIGHT == 2");
+    fails = fails + check(packed.OVERLAY_RIGHT == 3, "OVERLAY_RIGHT == 3");
+    fails = fails + check(packed.OVERLAY_ABS == 4, "OVERLAY_ABS == 4");
+    fails = fails + anchor_case(style.Anchor.Center, packed.OVERLAY_CENTER);
+    fails = fails + anchor_case(style.Anchor.TopCenter, packed.OVERLAY_TOP_CENTER);
+    fails = fails + anchor_case(style.Anchor.TopRight, packed.OVERLAY_TOP_RIGHT);
+    fails = fails + anchor_case(style.Anchor.Right, packed.OVERLAY_RIGHT);
+    fails = fails + anchor_case(style.Anchor.Absolute, packed.OVERLAY_ABS);
+    fails = fails + check(packed.unpack_anchor(77) == style.Anchor.Center, "unpack_anchor(77) == Center");
+
+    // ---- insets --------------------------------------------------------------------
+    const ins0: style.Insets = style.Insets.zero();
+    fails = fails + check(packed.pack_insets(ins0) == 0, "pack_insets(zero) == 0");
+    const ins_mixed: style.Insets = style.Insets { top: 2, right: 1, bottom: 3, left: 0 };
+    fails = fails + check(packed.pack_insets(ins_mixed) == 0x02010300, "pack_insets(2,1,3,0) == 0x02010300");
+    const ins_max: style.Insets = style.Insets { top: 255, right: 255, bottom: 255, left: 255 };
+    fails = fails + check(packed.pack_insets(ins_max) == 0xffff_ffff, "pack_insets(255,255,255,255) == 0xffffffff");
+    const ins_extreme: style.Insets = style.Insets { top: 255, right: 0, bottom: 128, left: 1 };
+    fails = fails + check(packed.unpack_insets(packed.pack_insets(ins_extreme)) == ins_extreme, "insets round-trip (255,0,128,1)");
+    fails = fails + check(packed.unpack_insets(0x0a0b0c0d).top == 10, "unpack_insets top lane");
+    fails = fails + check(packed.unpack_insets(0x0a0b0c0d).right == 11, "unpack_insets right lane");
+    fails = fails + check(packed.unpack_insets(0x0a0b0c0d).bottom == 12, "unpack_insets bottom lane");
+    fails = fails + check(packed.unpack_insets(0x0a0b0c0d).left == 13, "unpack_insets left lane");
+
+    // ---- flags + cut ------------------------------------------------------------------
+    fails = fails + check(packed.SFLAG_WRAP == 1, "SFLAG_WRAP == 1");
+    fails = fails + check(packed.SFLAG_CLIP == 2, "SFLAG_CLIP == 2");
+    fails = fails + check(packed.SFLAG_OVERLAY == 4, "SFLAG_OVERLAY == 4");
+    fails = fails + check(packed.SFLAG_BACKDROP == 8, "SFLAG_BACKDROP == 8");
+    fails = fails + check(packed.SFLAG_CUT_LEFT == 16, "SFLAG_CUT_LEFT == 16");
+    fails = fails + check(packed.SFLAG_CUT_MIDDLE == 32, "SFLAG_CUT_MIDDLE == 32");
+    fails = fails + check(packed.SFLAG_TEXT_CENTER == 64, "SFLAG_TEXT_CENTER == 64");
+    fails = fails + check(packed.SFLAG_TEXT_RIGHT == 128, "SFLAG_TEXT_RIGHT == 128");
+
+    var fs: packed.TuiStyle = packed.TuiStyle.zero();
+    fails = fails + check(packed.TuiStyle.cut(fs) == style.Cut.Right, "cut defaults to Right");
+    fs.flags = packed.SFLAG_CUT_LEFT;
+    fails = fails + check(packed.TuiStyle.cut(fs) == style.Cut.Left, "CUT_LEFT flag -> Cut.Left");
+    fs.flags = packed.SFLAG_CUT_MIDDLE;
+    fails = fails + check(packed.TuiStyle.cut(fs) == style.Cut.Middle, "CUT_MIDDLE flag -> Cut.Middle");
+    fs.flags = packed.SFLAG_CUT_LEFT | packed.SFLAG_CUT_MIDDLE;
+    fails = fails + check(packed.TuiStyle.cut(fs) == style.Cut.Left, "CUT_LEFT wins over CUT_MIDDLE");
+    fs.flags = packed.SFLAG_WRAP | packed.SFLAG_CLIP | packed.SFLAG_OVERLAY | packed.SFLAG_BACKDROP | packed.SFLAG_TEXT_CENTER | packed.SFLAG_TEXT_RIGHT;
+    fails = fails + check(packed.TuiStyle.cut(fs) == style.Cut.Right, "non-cut flags leave Cut.Right");
+
+    // ---- border code helpers ----------------------------------------------------------
+    fails = fails + check(packed.border_kind(0) == tborder.Border.Single, "border_kind(0) -> Single");
+    fails = fails + check(packed.border_kind(2) == tborder.Border.Rounded, "border_kind(2) -> Rounded");
+    fails = fails + check(packed.border_kind(3) == tborder.Border.Double, "border_kind(3) -> Double");
+    fails = fails + check(packed.border_kind(4) == tborder.Border.Thick, "border_kind(4) -> Thick");
+    fails = fails + check(packed.border_kind(5) == tborder.Border.Thick, "border_kind(5) LeftThick -> Thick");
+    fails = fails + check(!packed.border_is_partial(1), "border_is_partial(Single) == false");
+    fails = fails + check(packed.border_is_partial(6), "border_is_partial(LeftThin) == true");
+    fails = fails + check(packed.border_is_partial(7), "border_is_partial(SplitThick) == true");
+    fails = fails + check(packed.border_is_partial(8), "border_is_partial(TopThin) == true");
+    const bi0: (u8, u8, u8, u8) = packed.border_insets(0);
+    fails = fails + check(bi0.0 == 0 && bi0.1 == 0 && bi0.2 == 0 && bi0.3 == 0, "border_insets(None) all zero");
+    const bi6: (u8, u8, u8, u8) = packed.border_insets(6);
+    fails = fails + check(bi6.0 == 0 && bi6.1 == 0 && bi6.2 == 0 && bi6.3 == 1, "border_insets(LeftThin) = (0,0,0,1)");
+    const bi8: (u8, u8, u8, u8) = packed.border_insets(8);
+    fails = fails + check(bi8.0 == 1 && bi8.1 == 0 && bi8.2 == 0 && bi8.3 == 0, "border_insets(TopThin) = (1,0,0,0)");
+    const bi1: (u8, u8, u8, u8) = packed.border_insets(1);
+    fails = fails + check(bi1.0 == 1 && bi1.1 == 1 && bi1.2 == 1 && bi1.3 == 1, "border_insets(Single) = (1,1,1,1)");
+
+    // ---- pen / style lanes ---------------------------------------------------------------
+    const fg: color.PackedColor = color.PackedColor.hex(0x112233);
+    const bg: color.PackedColor = color.PackedColor.ansi(9);
+    const pen: style.InkPen = style.InkPen { foreground: fg, attributes: color.ATTR_BOLD | color.ATTR_ITALIC };
+    const tp: packed.TuiStyle = packed.TuiStyle.from_pen(pen);
+    fails = fails + check(tp.fg == fg.raw, "from_pen carries fg lane");
+    fails = fails + check(tp.bg == 0, "from_pen leaves bg default");
+    fails = fails + check(tp.attr == (color.ATTR_BOLD | color.ATTR_ITALIC), "from_pen carries attribute mask");
+    const pen_rt: style.InkPen = packed.TuiStyle.to_pen(tp);
+    fails = fails + check(pen_rt.foreground.raw == pen.foreground.raw && pen_rt.attributes == pen.attributes, "pen round-trip through TuiStyle");
+
+    var st: style.Style = style.Style.plain();
+    st.foreground = fg;
+    st.background = bg;
+    st.bold = true;
+    st.underline = true;
+    const ts2: packed.TuiStyle = packed.TuiStyle.from_style(st);
+    fails = fails + check(ts2.fg == fg.raw && ts2.bg == bg.raw, "from_style carries both lanes");
+    fails = fails + check(ts2.attr == (color.ATTR_BOLD | color.ATTR_UNDERLINE), "from_style resolves emphasis flags into attr");
+    const st_rt: style.Style = packed.TuiStyle.to_style(ts2);
+    fails = fails + check(st_rt.foreground.raw == fg.raw && st_rt.background.raw == bg.raw && st_rt.attributes == ts2.attr, "style round-trip through TuiStyle");
+
+    // raw lane assembly (Upstream's raw_to_term_style)
+    const raw: style.Style = packed.raw_to_term_style(0x03112233, 0x01000004, 0x0005);
+    fails = fails + check(raw.foreground.raw == 0x03112233, "raw_to_term_style fg lane");
+    fails = fails + check(raw.background.raw == 0x01000004, "raw_to_term_style bg lane");
+    fails = fails + check(raw.attributes == 5, "raw_to_term_style attr bits");
+
+    // ---- modifier masks -------------------------------------------------------------------
+    fails = fails + check(packed.KEY_MOD_MASK == 0x3f, "KEY_MOD_MASK == 0x3f");
+    fails = fails + check(packed.KEY_EXTRA_MODS == 0x3a, "KEY_EXTRA_MODS == 0x3a (mask without SHIFT|CTRL)");
+
+    if fails != 0 {
+        io.println(fails, "check(s) FAILED");
+        return 1;
+    }
+    io.println("sizeof(TuiStyle) =", sizeof(packed.TuiStyle), "alignof(TuiStyle) =", alignof(packed.TuiStyle));
+    io.println("PASS");
+    return 0;
+}

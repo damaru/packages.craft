@@ -1,0 +1,454 @@
+// text.craft — text wrapping and truncation utilities (task P3.2).
+//
+// Port of the upstream ui/tokens/text: grapheme- and East-Asian-width-
+// aware line breaks (`wrap_break`, `next_wrapped_line`), the `LineBreak`/
+// `TextLine` records a paragraph takes, and the `fit` cut a too-long string
+// gives way to. Builds on the width/cluster/trim infrastructure in measure.craft
+// (P3.1): `WidthMethod`, `Cut`, `cluster_width_with`, `str_width_range_with`,
+// `trim_with`, and the plain-w1 / standalone-space helpers.
+//
+// Deviations from upstream (see also PORT-PLAN.md):
+//   * `WidthMethod` and `Cut` live in measure.craft (P3.1), not redeclared here.
+//   * `is_hidden_or_control` calls `bidi_is_isolate_formatter` from the upstream bidi
+//     (task P3.5, not yet ported). The isolate-formatter check
+//     (`U+2066..=U+2069`) is inlined here; P3.5 can refactor it out.
+//   * Upstream's `std.text.with_capacity` / growable `str` return values map to
+//     `std/str.String` (owned, heap). `fit_with`/`fit` return `String`.
+//   * Upstream's `std.bytes.find_byte(text, from, to, b)` (range-limited) is a
+//     local `find_byte_range` helper (Craft's `str.find_byte` scans from 0).
+//   * Upstream's `loop (vars) { continue(newvars) / break val }` multi-variable
+//     loop in `wrap_break_inner` is a `while true` loop with `var` locals and
+//     early `return` (Craft has no multi-var loop form).
+//   * `@derive` / `@inline` / `@overflow(wrap)` attributes have no Craft
+//     counterpart; structs get `derive_eq` + `derive_format` where needed.
+//   * Upstream's `mut at: u64` out-parameter maps to `at: ^u64` (Craft has no
+//     `mut` value params; exclusive borrow is the idiomatic out-param).
+
+use text = include(std/str.craft);
+use derive = include(std/derive.craft);
+use meas = include(./measure.craft);
+
+// ---- hidden / control scalar filter (the upstream text) ----------------------------
+
+/// Whether `codepoint` is a control, line/paragraph separator, bidirectional
+/// formatter, or invisible format scalar that should be filtered from untrusted
+/// single-line labels and URL previews.
+///
+/// Returns `true` for `ZWNJ`/`ZWJ` (`U+200C`/`U+200D`) and `LS`/`PS`
+/// (`U+2028`/`U+2029`), so do not use it for general prose or emoji rendering.
+/// Does not reject UTF-16 surrogates (`0xD800..=0xDFFF`) or values above
+/// `0x10FFFF`; callers validating raw integers must check scalar-value bounds
+/// separately.
+pub fn is_hidden_or_control(codepoint: u32) -> bool {
+    return codepoint <= 0x1F
+        || codepoint == 0x7F
+        || (codepoint >= 0x80 && codepoint <= 0x9F)
+        || codepoint == 0x00AD
+        || codepoint == 0x061C
+        || codepoint == 0x180E
+        || (codepoint >= 0x200B && codepoint <= 0x200F)
+        || codepoint == 0x2028
+        || codepoint == 0x2029
+        || (codepoint >= 0x202A && codepoint <= 0x202E)
+        || (codepoint >= 0x2060 && codepoint <= 0x2064)
+        // bidi_is_isolate_formatter (the upstream bidi, P3.5): U+2066..=U+2069.
+        || (codepoint >= 0x2066 && codepoint <= 0x2069)
+        || (codepoint >= 0x206A && codepoint <= 0x206F)
+        || codepoint == 0xFEFF
+        || (codepoint >= 0xFFF9 && codepoint <= 0xFFFB)
+        || (codepoint >= 0xE0000 && codepoint <= 0xE007F);
+}
+
+// ---- plain non-space fast path (the upstream text) ---------------------------------
+
+/// Byte length (`1`, `2`, or `3`) of a standalone non-space printable ASCII or
+/// `plain_w1` cluster starting at `s[i]` (`b == s[i]`, `i < limit <= s.len()`),
+/// or `0` to fall back to `cluster_bounded`.
+fn ui_plain_nonspace_len(s: str, i: u64, limit: u64, b: u8) -> u64 {
+    if b > 32 && b < 127 {
+        if meas.ui_ends_plain_cluster(s, i + 1, limit) {
+            return 1;
+        }
+        return 0;
+    }
+    if b >= 128 {
+        const n: u64 = meas.ui_plain_w1_len(s, i, limit);
+        if n != 0 && meas.ui_ends_plain_cluster(s, i + n, limit) {
+            return n;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+// ---- line-break / text-line records (the upstream text) ----------------------------
+
+/// One wrapped line within `text`: byte slice `text[start..end]` and its
+/// terminal cell width `cols`.
+pub struct TextLine {
+    pub start: u64,
+    pub end: u64,
+    pub cols: u64,
+}
+derive.derive_eq(TextLine);
+derive.derive_format(TextLine);
+
+/// Where one wrapped line ends: the line is the bytes from its start to `end`
+/// and takes `cols` cells, and the next line starts at `next` (the text's end
+/// when this line is the last).
+pub struct LineBreak {
+    pub end: u64,
+    pub next: u64,
+    pub cols: u64,
+}
+derive.derive_eq(LineBreak);
+derive.derive_format(LineBreak);
+
+// ---- paragraph / space helpers (the upstream text) ---------------------------------
+
+/// Cursor past a paragraph ending at `para_end`: one past the newline when
+/// there is one, else one past the text end (sentinel for "all lines yielded").
+fn finish_paragraph_cursor(text_len: u64, para_end: u64) -> u64 {
+    if para_end < text_len {
+        return para_end + 1;
+    }
+    return text_len + 1;
+}
+
+/// One past the run of standalone ASCII space clusters from byte `from` of `s`,
+/// up to `limit`.
+fn spaces_end(s: str, from: u64, limit: u64) -> u64 {
+    var i: u64 = from;
+    while meas.is_standalone_space(s, i, limit) {
+        i = i + 1;
+    }
+    return i;
+}
+
+/// Like `spaces_end`, stopping once more than `cap` standalone spaces have been
+/// observed while still probing against the full `limit` so combining marks at
+/// the cutoff are never split.
+fn spaces_end_capped(s: str, from: u64, limit: u64, cap: u64) -> u64 {
+    var i: u64 = from;
+    while true {
+        if i - from > cap {
+            return i;
+        }
+        if !meas.is_standalone_space(s, i, limit) {
+            return i;
+        }
+        i = i + 1;
+    }
+}
+
+// ---- wrap_break core (the upstream text) -------------------------------------------
+
+/// Whether `i` reaches `limit` or, when `stop_at_nl` is set, starts an LF or
+/// CRLF line break.
+fn at_wrap_end(s: str, i: u64, limit: u64, stop_at_nl: bool) -> bool {
+    if i >= limit {
+        return true;
+    }
+    if !stop_at_nl {
+        return false;
+    }
+    const b: u8 = s[i as usize];
+    return b == 10 || (b == 13 && i + 1 < limit && s[(i + 1) as usize] == 10);
+}
+
+/// Whether the remainder of the non-space word at `from` (with `start_w <=
+/// max_cols` cells already counted) fits within `max_cols` cells, stopping at
+/// the first standalone ASCII space, wrap end, or width overflow.
+fn word_fits_alone(
+    s: str,
+    from: u64,
+    limit: u64,
+    start_w: u64,
+    max_cols: u64,
+    method: meas.WidthMethod,
+    stop_at_nl: bool,
+) -> bool {
+    var p: u64 = from;
+    var w: u64 = start_w;
+    while !at_wrap_end(s, p, limit, stop_at_nl) {
+        const b: u8 = s[p as usize];
+        if b == 32 && meas.is_standalone_space(s, p, limit) {
+            return true;
+        }
+        const fast: u64 = ui_plain_nonspace_len(s, p, limit, b);
+        if fast != 0 {
+            if 1 > max_cols - w {
+                return false;
+            }
+            w = w + 1;
+            p = p + fast;
+            continue;
+        }
+        const cl_end: u64 = meas.cluster_bounded(s, p, limit);
+        if cl_end <= p {
+            return true;
+        }
+        const cw: u64 = if cl_end - p == 1 && b >= 32 && b < 127 {
+            1
+        } else {
+            meas.cluster_width_with(s, p, cl_end, method)
+        };
+        if cw > max_cols - w {
+            return false;
+        }
+        w = w + cw;
+        p = cl_end;
+    }
+    return true;
+}
+
+/// The first wrapped line of `s[start..limit]` in at most `max_cols` cells.
+/// `stop_at_nl` makes an LF/CRLF end the line (paragraph mode). See
+/// `wrap_break_with` for the full breaking contract.
+fn wrap_break_inner(
+    s: str,
+    start: u64,
+    limit_raw: u64,
+    max_cols: u64,
+    method: meas.WidthMethod,
+    stop_at_nl: bool,
+) -> LineBreak {
+    const n: u64 = s.len as u64;
+    const limit: u64 = if limit_raw > n { n } else { limit_raw };
+    if start >= limit {
+        return LineBreak { end: limit, next: limit, cols: 0 };
+    }
+    if max_cols == 0 {
+        const next: u64 = meas.cluster_bounded(s, start, limit);
+        return LineBreak { end: start, next: next, cols: 0 };
+    }
+    var i: u64 = start;
+    var col: u64 = 0;
+    var has_break: bool = false;
+    var break_end: u64 = start;
+    var break_next: u64 = start;
+    var break_col: u64 = 0;
+    var indent_break: bool = false;
+    while true {
+        if at_wrap_end(s, i, limit, stop_at_nl) {
+            return LineBreak { end: i, next: i, cols: col };
+        }
+        if s[i as usize] == 32 && meas.is_standalone_space(s, i, limit) {
+            const sp_end: u64 = if col == 0 {
+                spaces_end_capped(s, i, limit, max_cols)
+            } else {
+                spaces_end(s, i, limit)
+            };
+            const fits: bool = (sp_end - i) <= max_cols - col;
+            if fits && at_wrap_end(s, sp_end, limit, stop_at_nl) {
+                col = col + (sp_end - i);
+                i = sp_end;
+            } else if fits && col == 0 {
+                const sp_w: u64 = sp_end - i;
+                col = sp_w;
+                has_break = true;
+                break_end = sp_end;
+                break_next = sp_end;
+                break_col = sp_w;
+                indent_break = true;
+                i = sp_end;
+            } else if fits {
+                const prev_col: u64 = col;
+                col = prev_col + (sp_end - i);
+                has_break = true;
+                break_end = i;
+                break_next = sp_end;
+                break_col = prev_col;
+                indent_break = false;
+                i = sp_end;
+            } else if col > 0 {
+                return LineBreak { end: i, next: sp_end, cols: col };
+            } else {
+                return LineBreak { end: i + max_cols, next: i + max_cols, cols: max_cols };
+            }
+        } else {
+            const b: u8 = s[i as usize];
+            const fast: u64 = ui_plain_nonspace_len(s, i, limit, b);
+            const cl_end: u64 = if fast != 0 {
+                i + fast
+            } else {
+                meas.cluster_bounded(s, i, limit)
+            };
+            const cw: u64 = if fast != 0 || (cl_end - i == 1 && b >= 32 && b < 127) {
+                1
+            } else {
+                meas.cluster_width_with(s, i, cl_end, method)
+            };
+            if cw <= max_cols - col {
+                col = col + cw;
+                i = cl_end;
+            } else if has_break && !indent_break {
+                return LineBreak { end: break_end, next: break_next, cols: break_col };
+            } else if has_break
+                && cw <= max_cols - (col - break_col)
+                && word_fits_alone(s, cl_end, limit, (col - break_col) + cw, max_cols, method, stop_at_nl)
+            {
+                return LineBreak { end: break_end, next: break_next, cols: break_col };
+            } else if col == 0 {
+                const next: u64 = spaces_end(s, cl_end, limit);
+                return LineBreak { end: cl_end, next: next, cols: cw };
+            } else {
+                return LineBreak { end: i, next: i, cols: col };
+            }
+        }
+    }
+}
+
+/// **Where a line of wrapped text breaks**: the first line of `s[start..limit]`
+/// in at most `max_cols` cells. When `max_cols == 0` on non-empty input, yields
+/// an empty line while advancing past one leading space or grapheme cluster so
+/// callers always make forward progress.
+///
+/// - It breaks at the last run of ASCII spaces that leaves it fitting: it ends
+///   before the run and the next line starts after it, so neither holds the
+///   spaces they broke at.
+/// - Spaces that end the text stay on its last line when they fit and are
+///   dropped when not. Spaces that start a line are kept, as many as fit; if
+///   the immediately following word alone fits within `max_cols`, it starts on
+///   the next line instead of being split mid-word.
+/// - A word wider than the line breaks after its last grapheme cluster that
+///   fits (UAX #29), and a cluster wider than the line takes a line to itself
+///   (dropping any immediately following run of standalone spaces so no
+///   spurious blank/space line is emitted).
+///
+/// `limit` is clamped to `s.len()` and reversed ranges (`start >= limit`) yield
+/// an empty break at the clamped endpoint. Measures grapheme clusters with
+/// `method`.
+pub fn wrap_break_with(
+    s: str,
+    start: u64,
+    limit: u64,
+    max_cols: u64,
+    method: meas.WidthMethod,
+) -> LineBreak {
+    return wrap_break_inner(s, start, limit, max_cols, method, false);
+}
+
+/// Where the first wrapped line of `s[start..limit]` breaks within `max_cols`
+/// cells under `WidthMethod.Unicode`; see `wrap_break_with` for the full
+/// breaking and clamping contract.
+pub fn wrap_break(s: str, start: u64, limit: u64, max_cols: u64) -> LineBreak {
+    return wrap_break_with(s, start, limit, max_cols, meas.WidthMethod.Unicode);
+}
+
+// ---- next_wrapped_line (the upstream text) -----------------------------------------
+
+/// Range-limited byte search: first index `>= from` where `s[i] == b`, within
+/// `s[from..min(to, s.len)]`, or `to` (clamped to `s.len`) when absent.
+/// Stands in for Upstream's `std.bytes.find_byte(text, from, to, b)`.
+fn find_byte_range(s: str, from: u64, to: u64, b: u8) -> u64 {
+    const n: u64 = s.len as u64;
+    const start: u64 = if from > n { n } else { from };
+    const end: u64 = if to > n { n } else { to };
+    var i: u64 = start;
+    while i < end {
+        if s[i as usize] == b {
+            return i;
+        }
+        i = i + 1;
+    }
+    return end;
+}
+
+/// Steps one wrapped line of `text` starting at byte `at` (`0` initially),
+/// advancing `*at` to the next line's start (or `text.len() + 1` once all lines
+/// have been yielded). A newline ends a paragraph (a CR before it is dropped),
+/// `max_cols == 0` yields each unwrapped paragraph, and when `max_cols > 0` a
+/// paragraph wider than it breaks as `wrap_break_with` says. Measures grapheme
+/// clusters with `method`.
+///
+/// Deviation: Upstream's `mut at: u64` out-parameter is `at: ^u64` here (Craft has
+/// no `mut` value params).
+pub fn next_wrapped_line_with(
+    text: str,
+    max_cols: u64,
+    at: ^u64,
+    method: meas.WidthMethod,
+) -> TextLine {
+    const text_len: u64 = text.len as u64;
+    if *at > text_len {
+        return TextLine { start: text_len, end: text_len, cols: 0 };
+    }
+    if max_cols == 0 {
+        const line_start: u64 = *at;
+        const para_end: u64 = find_byte_range(text, line_start, text_len, 10);
+        const content_end: u64 = if para_end < text_len
+            && para_end > line_start
+            && text[(para_end - 1) as usize] == 13
+        {
+            para_end - 1
+        } else {
+            para_end
+        };
+        const cols: u64 = meas.str_width_range_with(text, line_start, content_end, method, 0);
+        *at = finish_paragraph_cursor(text_len, para_end);
+        return TextLine { start: line_start, end: content_end, cols: cols };
+    }
+    const line_start: u64 = *at;
+    // Stop at the first line break or width overflow so callers avoid scanning
+    // to the end of long paragraphs on every wrapped line. Under UAX #29 no
+    // cluster crosses CR or LF.
+    const b: LineBreak = wrap_break_inner(text, line_start, text_len, max_cols, method, true);
+    if b.next >= text_len {
+        *at = text_len + 1;
+    } else if text[b.next as usize] == 10 {
+        *at = b.next + 1;
+    } else if text[b.next as usize] == 13
+        && b.next + 1 < text_len
+        && text[(b.next + 1) as usize] == 10
+    {
+        *at = b.next + 2;
+    } else {
+        *at = b.next;
+    }
+    return TextLine { start: line_start, end: b.end, cols: b.cols };
+}
+
+/// Steps one wrapped line of `text` from byte `at` under `WidthMethod.Unicode`;
+/// see `next_wrapped_line_with` for the full cursor, newline, and breaking
+/// contract.
+pub fn next_wrapped_line(text: str, max_cols: u64, at: ^u64) -> TextLine {
+    return next_wrapped_line_with(text, max_cols, at, meas.WidthMethod.Unicode);
+}
+
+// ---- fit (the upstream text) --------------------------------------------------------
+
+/// `s` in at most `w` cells: whole when it fits, else cut at grapheme cluster
+/// boundaries with one `…` where `trim_with` says, so a cut never reads as a
+/// whole word. `w == 0` gives `""`; a wide cluster that would straddle the edge
+/// goes too, so the result may be a cell short of `w`. Measures grapheme
+/// clusters with `method`.
+///
+/// Deviation: Upstream returns a growable `str`; this port returns an owned
+/// `std/str.String` (the built-with-ellipsis case cannot borrow).
+pub fn fit_with(s: str, w: u64, cut: meas.Cut, method: meas.WidthMethod) -> text.String {
+    const t: meas.Trim = meas.trim_with(s, 0, s.len as u64, w, cut, method);
+    if t.dots {
+        var out: text.String = text.String.new();
+        if t.head > 0 {
+            out.push_str(s[0..t.head as usize]);
+        }
+        out.push_str("…");
+        if t.tail < (s.len as u64) {
+            out.push_str(s[t.tail as usize..s.len]);
+        }
+        return out;
+    }
+    if t.head == (s.len as u64) {
+        var copy: text.String = text.String.new();
+        copy.push_str(s);
+        return copy;
+    }
+    return text.String.new();
+}
+
+/// `s` fitted into at most `w` cells under `WidthMethod.Unicode`; see
+/// `fit_with` for the full truncation contract.
+pub fn fit(s: str, w: u64, cut: meas.Cut) -> text.String {
+    return fit_with(s, w, cut, meas.WidthMethod.Unicode);
+}

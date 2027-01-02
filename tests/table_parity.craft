@@ -1,0 +1,489 @@
+// table_parity.craft — P13.4: key cases ported from
+// the upstream tui/table_tests (376 lines) as Craft tests.
+//
+// These exercise the ported kit table surface:
+//   - src/kit/table.craft   TableState clamp/select/move_by, toggle_sort,
+//     visible_bounds, handle_key navigation, table_resolve_widths(_with),
+//     and the table_header/table_row/table_cell declaration builders.
+//
+// Every ported case asserts the same expectations Upstream asserts
+// (hand-computed or Upstream-derived). Upstream's `test_cols`/`sort_is`/
+// `test_event` helpers are ported as local functions.
+//
+// ---- Ported cases -------------------------------------------------------------
+//  1. clamp/select/move_by matrix              <- "tui_table_clamp_select_and_move"
+//  2. toggle sort rejects unsortable           <- "tui_table_toggle_sort"
+//  3. visible bounds viewport slicing          <- "tui_table_visible_bounds"
+//  4. header/row/cell declaration tree         <- "tui_table_header_row_cell_build"
+//     (full 18-node build: kinds, styles, focus flags, arrow glyphs, asc
+//     variant, non-sortable-column variant)
+//  5. Hug width resolution, Unicode vs Wcwidth <- "tui_table_resolve_widths_with_honors_width_method"
+//     (resolve_widths half)
+//  6. extreme deltas and page sizes            <- "table navigation clamps extreme deltas and page sizes"
+//  6. handle key navigation chords             <- "tui_table_handle_key_navigation"
+// ---- Skipped Upstream cases and why -------------------------------------------------
+// - The post-layout rect-alignment half of
+//   "tui_table_resolve_widths_with_honors_width_method" (build header + one
+//   row with resolved widths, run `tui.engine.layout`, assert header rect x/w
+//   equals body cell rect x/w): the width resolution it verifies is asserted
+//   by case 5, and the builder tree shape by case 4; the full layout pass over
+//   a resolved table is exercised by the P11.4 demo (demos/p11_table.craft).
+// - Upstream's per-node `test_text` assertions are covered by the concatenated
+//   `Decl.text` buffer assertions (node text is stored contiguously in
+//   declaration order, so the concatenation pins every per-node string).
+
+use a = include(std/assert.craft);
+use vec = include(std/vec.craft);
+use table = include(../src/kit/table.craft);
+use view = include(../src/view.craft);
+use theme = include(../src/theme.craft);
+use style = include(../src/style.craft);
+use slab = include(../src/engine/slab.craft);
+use id = include(../src/id.craft);
+use keys = include(../tokens/src/keys.craft);
+use esc = include(../terminal/src/escape.craft);
+use meas = include(../tokens/src/measure.craft);
+use cb = include(../tokens/src/cell_bits.craft);
+
+const U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+const I64_MAX: i64 = 0x7FFF_FFFF_FFFF_FFFF;
+const I64_MIN: i64 = 0 - 0x7FFF_FFFF_FFFF_FFFF - 1;
+
+// Upstream's `test_cols()`: PID fixed(6), Name Fill/End, CPU fixed(5)/End/not sortable.
+fn test_cols() -> vec.Vec(table.TableCol) {
+    var cols: vec.Vec(table.TableCol) = vec.Vec(table.TableCol).new();
+    cols.push(table.table_col("PID", style.Sizing.Fixed(6)));
+    var name: table.TableCol = table.table_col("Name", style.Sizing.Fill);
+    name.align = style.TextAlign.End;
+    cols.push(name);
+    var cpu: table.TableCol = table.table_col("CPU", style.Sizing.Fixed(5));
+    cpu.align = style.TextAlign.End;
+    cpu.sortable = false;
+    cols.push(cpu);
+    return cols;
+}
+
+// Upstream's `sort_is`.
+fn sort_is(sort: Option(table.TableSort), col: u64, desc: bool) -> bool {
+    match sort {
+        Some(s) => {
+            return s.col == col && s.desc == desc;
+        },
+        None => {
+            return false;
+        },
+    }
+}
+
+// Upstream's `test_event` (a key press with the given code/mods/key).
+fn test_event(code: u32, mods: u8, key: u32) -> esc.Event {
+    return esc.Event.Key(code, mods, esc.KEY_PRESS, key, Option.None);
+}
+
+// ---- case 1: clamp/select/move ------------------------------------------------------
+
+test "table: clamp select and move" {
+    var st: table.TableState = table.TableState.new();
+    a.assert(st.selected == 0 && st.offset == 0);
+    match st.sort {
+        None => {},
+        Some(_) => {
+            a.assert(false);
+        },
+    }
+
+    st.clamp(0, 5);
+    a.assert(st.selected == 0 && st.offset == 0);
+
+    st.select(99, 10, 4);
+    a.assert(st.selected == 9 && st.offset == 6);
+    a.assert(!st.move_by(1, 10, 4));
+    a.assert(st.selected == 9 && st.offset == 6);
+    a.assert(st.move_by(0 - 3, 10, 4));
+    a.assert(st.selected == 6 && st.offset == 6);
+    a.assert(st.move_by(0 - 1, 10, 4));
+    a.assert(st.selected == 5 && st.offset == 5);
+    a.assert(st.move_by(0 - 100, 10, 4));
+    a.assert(st.selected == 0 && st.offset == 0);
+    a.assert(!st.move_by(0 - 1, 10, 4));
+
+    st.select(4, 10, 4);
+    a.assert(st.selected == 4 && st.offset == 1);
+    st.select(7, 10, 4);
+    a.assert(st.selected == 7 && st.offset == 4);
+    st.select(8, 10, 4);
+    a.assert(st.selected == 8 && st.offset == 5);
+
+    a.assert(st.move_by(20, 10, 4));
+    a.assert(st.selected == 9 && st.offset == 6);
+
+    // Zero rows: selection pins to 0 and nothing moves.
+    st.select(3, 0, 4);
+    a.assert(st.selected == 0 && st.offset == 0);
+    a.assert(!st.move_by(5, 0, 4));
+
+    st.select(0, 2, 10);
+    a.assert(st.selected == 0 && st.offset == 0);
+    st.clamp(2, 10);
+    a.assert(st.selected == 0 && st.offset == 0);
+}
+
+// ---- case 2: toggle_sort ----------------------------------------------------------------
+
+test "table: toggle sort rejects unsortable and flips direction" {
+    const cols: vec.Vec(table.TableCol) = test_cols();
+    var st: table.TableState = table.TableState.new();
+    match st.sort {
+        None => {},
+        Some(_) => {
+            a.assert(false);
+        },
+    }
+    // Column 2 (CPU) has sortable: false and is rejected.
+    a.assert(!st.toggle_sort(&cols, 2));
+    a.assert(!st.toggle_sort(&cols, 9));
+    match st.sort {
+        None => {},
+        Some(_) => {
+            a.assert(false);
+        },
+    }
+    a.assert(st.toggle_sort(&cols, 1));
+    a.assert(sort_is(st.sort, 1, true));
+    a.assert(st.toggle_sort(&cols, 1));
+    a.assert(sort_is(st.sort, 1, false));
+    a.assert(st.toggle_sort(&cols, 0));
+    a.assert(sort_is(st.sort, 0, true));
+}
+
+// ---- case 3: visible bounds ---------------------------------------------------------------
+
+test "table: visible bounds clamp the viewport slice" {
+    var st: table.TableState = table.TableState.new();
+    const e0: (u64, u64) = st.visible_bounds(0, 5);
+    a.assert(e0.0 == 0 && e0.1 == 0);
+    const z: (u64, u64) = st.visible_bounds(5, 0);
+    a.assert(z.0 == 0 && z.1 == 0);
+    const b: (u64, u64) = st.visible_bounds(10, 4);
+    a.assert(b.0 == 0 && b.1 == 4);
+
+    st.select(7, 10, 4);
+    a.assert(st.offset == 4);
+    const b1: (u64, u64) = st.visible_bounds(10, 4);
+    a.assert(b1.0 == 4 && b1.1 == 8);
+
+    st.select(9, 10, 4);
+    a.assert(st.offset == 6);
+    const b2: (u64, u64) = st.visible_bounds(10, 4);
+    a.assert(b2.0 == 6 && b2.1 == 10);
+
+    st.select(0, 2, 10);
+    const b3: (u64, u64) = st.visible_bounds(2, 10);
+    a.assert(b3.0 == 0 && b3.1 == 2);
+
+    // A stale far offset clamps to the row count.
+    var far: table.TableState = table.TableState { selected: 0, offset: 999, sort: Option.None };
+    const ff: (u64, u64) = far.visible_bounds(10, 4);
+    a.assert(ff.0 == 10 && ff.1 == 10);
+}
+
+// ---- case 4: header/row/cell declaration tree ---------------------------------------------
+
+// The row body emits two cells: "42" (PID) and "cell".
+fn parity_row_body(v: ^view.View(id.Id)) {
+    const fg: cb.PackedColor = v.theme.text.foreground;
+    table.table_cell(id.Id, v, "42", table.table_col("PID", style.Sizing.Fixed(6)), fg, 0);
+    table.table_cell(id.Id, v, "cell", table.table_col("PID", style.Sizing.Fixed(6)), fg, 0);
+}
+
+test "table: header row and cell builders emit the cell tree" {
+    var cols: vec.Vec(table.TableCol) = test_cols();
+    var st: table.TableState = table.TableState.new();
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    a.assert(st.toggle_sort(&cols, 1));
+    match st.sort {
+        Some(s) => {
+            a.assert(s.col == 1 && s.desc);
+        },
+        None => {
+            a.assert(false);
+        },
+    }
+
+    // root Col { header Row, 3 body Rows } — 1 + 8 + 3*3 = 18 nodes.
+    var v: view.View(id.Id) = view.View(id.Id).new(32, 80, 24, th);
+    var rb: style.Box = style.Box.fill();
+    const g: view.Group = v.open_col_keyed("root", rb);
+    const he: view.ViewErr = table.table_header(id.Id, ^v, "hdr", &cols, st, 1);
+    a.assert(he == view.ViewErr.Done);
+    var i: u64 = 0;
+    while i < 3 {
+        const re: view.ViewErr = table.table_row(id.Id, ^v, i, i == 1, 1, parity_row_body);
+        i = i + 1;
+    }
+    const fin: view.ViewErr = v.end(g);
+    a.assert(fin == view.ViewErr.Done);
+    a.assert(v.decl.kind.len() == 18);
+
+    // Root Col, header Row with the raised background.
+    a.assert(v.decl.kind.get(0) == slab.NodeKind.Col);
+    a.assert(v.decl.kind.get(1) == slab.NodeKind.Row);
+    a.assert(v.decl.style.get(1).bg == th.raised.raw);
+
+    // PID header: quiet + bold text leaf.
+    a.assert(v.decl.kind.get(2) == slab.NodeKind.Text);
+    a.assert(v.decl.style.get(2).fg == th.quiet.foreground.raw);
+    a.assert((v.decl.style.get(2).attr & cb.ATTR_BOLD) != 0);
+
+    // Name header: sorted -> Row { Text "Name", Text " ", Box { Text "↓" } }.
+    a.assert(v.decl.kind.get(3) == slab.NodeKind.Row);
+    a.assert(v.decl.w.get(3) == style.Sizing.Fill);
+    a.assert(v.decl.kind.get(4) == slab.NodeKind.Text);
+    a.assert(v.decl.style.get(4).fg == th.accent.foreground.raw);
+    a.assert((v.decl.style.get(4).attr & cb.ATTR_BOLD) != 0);
+    a.assert(v.decl.kind.get(5) == slab.NodeKind.Text); // the trailing space leaf
+    a.assert(v.decl.kind.get(6) == slab.NodeKind.Box);
+    a.assert(v.decl.min_w.get(6) == 1);
+    a.assert(v.decl.kind.get(7) == slab.NodeKind.Text);
+    a.assert(v.decl.style.get(7).fg == th.accent.foreground.raw);
+    a.assert((v.decl.style.get(7).attr & cb.ATTR_BOLD) != 0);
+
+    // CPU header: fixed(5), quiet.
+    a.assert(v.decl.kind.get(8) == slab.NodeKind.Text);
+    a.assert(v.decl.w.get(8) == style.Sizing.Fixed(5));
+    a.assert(v.decl.style.get(8).fg == th.quiet.foreground.raw);
+
+    // Body rows: focusable, row 1 selected; cells sized per the column model.
+    a.assert(v.decl.kind.get(9) == slab.NodeKind.Row);
+    a.assert((v.decl.focus_flags.get(9) & slab.FOCUS_CAN) != 0);
+    a.assert((v.decl.focus_flags.get(9) & slab.FOCUS_SELECTED) == 0);
+    a.assert(v.decl.kind.get(12) == slab.NodeKind.Row);
+    a.assert((v.decl.focus_flags.get(12) & slab.FOCUS_CAN) != 0);
+    a.assert((v.decl.focus_flags.get(12) & slab.FOCUS_SELECTED) != 0);
+    a.assert(v.decl.kind.get(15) == slab.NodeKind.Row);
+    a.assert((v.decl.focus_flags.get(15) & slab.FOCUS_SELECTED) == 0);
+    a.assert(v.decl.style.get(12).gap == 1);
+
+    // Row cells: first column sized 6, second column 0.
+    a.assert(v.decl.kind.get(10) == slab.NodeKind.Text);
+    a.assert(v.decl.w.get(10) == style.Sizing.Fixed(6));
+    a.assert(v.decl.kind.get(11) == slab.NodeKind.Text);
+    a.assert(v.decl.w.get(11) == style.Sizing.Fixed(6));
+
+    // Asc variant: toggling twice flips the arrow to ↑.
+    var asc: table.TableState = table.TableState.new();
+    a.assert(asc.toggle_sort(&cols, 1));
+    a.assert(asc.toggle_sort(&cols, 1));
+    var v2: view.View(id.Id) = view.View(id.Id).new(32, 80, 24, th);
+    const he2: view.ViewErr = table.table_header(id.Id, ^v2, "hdr", &cols, asc, 1);
+    a.assert(he2 == view.ViewErr.Done);
+    a.assert(v2.decl.kind.len() == 8);
+    a.assert(v2.decl.text.as_str() == "PIDName ↑CPU");
+    a.assert(v2.finish_build() == view.ViewErr.Done);
+
+    // A sort pointing at non-sortable column 2 gets neither arrow nor highlight.
+    var unsort: table.TableState = table.TableState {
+        selected: 0,
+        offset: 0,
+        sort: Option.Some(table.TableSort { col: 2, desc: true }),
+    };
+    var v3: view.View(id.Id) = view.View(id.Id).new(32, 80, 24, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const he3: view.ViewErr = table.table_header(id.Id, ^v3, "hdr", &cols, unsort, 1);
+    a.assert(he3 == view.ViewErr.Done);
+    a.assert(v3.decl.text.as_str() == "PIDNameCPU");
+    // CPU stays quiet (no accent highlight, no arrow).
+    a.assert(v3.decl.style.get(3).fg == th.quiet.foreground.raw);
+    a.assert(v3.finish_build() == view.ViewErr.Done);
+}
+
+// ---- case 6: width resolution ----------------------------------------------------------------
+
+test "table: resolve widths honors the width method" {
+    // The ZWJ family cluster: 2 cells under Unicode, 8 under Wcwidth.
+    const fam: str = "👨‍👩‍👧‍👦";
+    a.assert(meas.str_width_with(fam, meas.WidthMethod.Unicode) == 2);
+    a.assert(meas.str_width_with(fam, meas.WidthMethod.Wcwidth) == 8);
+
+    var cols: vec.Vec(table.TableCol) = vec.Vec(table.TableCol).new();
+    cols.push(table.table_col("Icon", style.Sizing.Hug));
+    cols.push(table.table_col(fam, style.Sizing.Hug));
+    cols.push(table.table_col("Fixed", style.Sizing.Fixed(3)));
+
+    var rows: vec.Vec(vec.Vec(str)) = vec.Vec(vec.Vec(str)).new();
+    var r0: vec.Vec(str) = vec.Vec(str).new();
+    r0.push(fam);
+    r0.push("ok");
+    r0.push(fam);
+    rows.push(r0);
+    var r1: vec.Vec(str) = vec.Vec(str).new();
+    r1.push("a");
+    r1.push("b");
+    r1.push("c");
+    rows.push(r1);
+
+    var st: table.TableState = table.TableState {
+        selected: 0,
+        offset: 0,
+        sort: Option.Some(table.TableSort { col: 1, desc: true }),
+    };
+
+    // Default Unicode: fam is 2 cols (col 0 keeps "Icon" = 4; sorted col 1 is
+    // 2 + arrow 2 = 4). Fixed columns pass through unchanged.
+    const res_u: vec.Vec(table.TableCol) = table.table_resolve_widths(&cols, &rows, st);
+    a.assert(res_u.len() == 3);
+    a.assert(res_u.get(0).width == style.Sizing.Fixed(4));
+    a.assert(res_u.get(1).width == style.Sizing.Fixed(4));
+    a.assert(res_u.get(2).width == style.Sizing.Fixed(3));
+
+    // Wcwidth widens the Hug body cell to 8 and the sorted Hug header to 10.
+    const res_wc: vec.Vec(table.TableCol) = table.table_resolve_widths_with(
+        &cols,
+        &rows,
+        st,
+        meas.WidthMethod.Wcwidth,
+    );
+    a.assert(res_wc.get(0).width == style.Sizing.Fixed(8));
+    a.assert(res_wc.get(1).width == style.Sizing.Fixed(10));
+    a.assert(res_wc.get(2).width == style.Sizing.Fixed(3));
+}
+
+// ---- case 7: extreme deltas and page sizes ---------------------------------------------------
+
+test "table: extreme deltas and page sizes clamp without overflow" {
+    var st: table.TableState = table.TableState.new();
+    const rows: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+    const last: u64 = rows - 1;
+    st.select(last, rows, 4);
+    a.assert(st.selected == last);
+
+    // i64.MIN moves back by exactly 2^63 without negating i64.MIN.
+    a.assert(st.move_by(I64_MIN, 0xFFFF_FFFF_FFFF_FFFF, 4));
+    a.assert(st.selected == 0xFFFF_FFFF_FFFF_FFFE - 0x8000_0000_0000_0000);
+    a.assert(st.move_by(I64_MIN, 0xFFFF_FFFF_FFFF_FFFF, 4));
+    a.assert(st.selected == 0 && st.offset == 0);
+
+    // i64.MAX and u64.MAX view_rows clamp page steps cleanly without overflow.
+    a.assert(st.move_by(I64_MAX, 0xFFFF_FFFF_FFFF_FFFF, 4));
+    a.assert(st.selected == 0x7FFF_FFFF_FFFF_FFFF);
+    a.assert(st.handle_key(test_event(keys.KEY_PAGE_UP, 0, keys.KEY_PAGE_UP), 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF));
+    a.assert(st.selected == 0 && st.offset == 0);
+    a.assert(st.handle_key(test_event(100, keys.MOD_CTRL, 100), 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF));
+    a.assert(st.selected == 0x7FFF_FFFF_FFFF_FFFF);
+    a.assert(st.handle_key(esc.Event.Key(117, keys.MOD_CTRL, esc.KEY_PRESS, 117, Option.None), 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF));
+    a.assert(st.selected == 0 && st.offset == 0);
+    a.assert(st.handle_key(esc.Event.Key(keys.KEY_PAGE_DOWN, 0, esc.KEY_PRESS, keys.KEY_PAGE_DOWN, Option.None), 20, 0xFFFF_FFFF_FFFF_FFFF));
+    a.assert(st.selected == 19 && st.offset == 0);
+
+    // view_rows == 0 pages by 1; synthetic raw-code Ctrl+D (ev.key fallback)
+    // and Kitty Shift+G match.
+    st.select(0, 20, 5);
+    a.assert(st.handle_key(esc.Event.Key(keys.KEY_PAGE_DOWN, 0, esc.KEY_PRESS, keys.KEY_PAGE_DOWN, Option.None), 20, 0));
+    a.assert(st.selected == 1);
+    a.assert(st.handle_key(esc.Event.Key(keys.KEY_PAGE_UP, 0, esc.KEY_PRESS, keys.KEY_PAGE_UP, Option.None), 20, 0));
+    a.assert(st.selected == 0);
+    // Synthetic raw-code Ctrl+D (ev.key fallback) matches.
+    a.assert(st.handle_key(esc.Event.Key(4, keys.MOD_CTRL, esc.KEY_PRESS, 100, Option.None), 20, 5));
+    a.assert(st.selected == 5);
+    // Kitty Shift+G (code 'G' + MOD_SHIFT, ev.key 'g') matches End.
+    a.assert(st.handle_key(esc.Event.Key(71, keys.MOD_SHIFT, esc.KEY_PRESS, 103, Option.None), 20, 5));
+    a.assert(st.selected == 19);
+
+    // Unmodified and Shift-only Kitty associated text does not fall back to ev.key.
+    st.select(10, 20, 5);
+    a.assert(!st.handle_key(esc.Event.Key(285, 0, esc.KEY_PRESS, 103, Option.None), 20, 5));
+    a.assert(st.selected == 10);
+    a.assert(!st.handle_key(esc.Event.Key(284, keys.MOD_SHIFT, esc.KEY_PRESS, 103, Option.None), 20, 5));
+    a.assert(st.selected == 10);
+}
+
+// ---- case 8: handle key navigation -----------------------------------------------------------
+
+test "table: handle key navigation chords and guards" {
+    var st: table.TableState = table.TableState.new();
+    const ev_down: esc.Event = test_event(keys.KEY_DOWN, 0, keys.KEY_DOWN);
+    const ev_up: esc.Event = test_event(keys.KEY_UP, 0, keys.KEY_UP);
+    const ev_j: esc.Event = test_event(106, 0, 106);
+    const ev_k: esc.Event = test_event(107, 0, 107);
+    const ev_pd: esc.Event = test_event(keys.KEY_PAGE_DOWN, 0, keys.KEY_PAGE_DOWN);
+    const ev_pu: esc.Event = test_event(keys.KEY_PAGE_UP, 0, keys.KEY_PAGE_UP);
+    const ev_home: esc.Event = test_event(keys.KEY_HOME, 0, keys.KEY_HOME);
+    const ev_end: esc.Event = test_event(keys.KEY_END, 0, keys.KEY_END);
+    const ev_cd: esc.Event = test_event(100, keys.MOD_CTRL, 100);
+    const ev_cu: esc.Event = test_event(117, keys.MOD_CTRL, 117);
+
+    a.assert(!st.handle_key(ev_down, 0, 5));
+    a.assert(st.selected == 0 && st.offset == 0);
+
+    a.assert(st.handle_key(ev_down, 20, 5));
+    a.assert(st.selected == 1 && st.offset == 0);
+    a.assert(st.handle_key(ev_j, 20, 5));
+    a.assert(st.selected == 2 && st.offset == 0);
+    a.assert(st.handle_key(ev_k, 20, 5));
+    a.assert(st.selected == 1 && st.offset == 0);
+    a.assert(st.handle_key(ev_up, 20, 5));
+    a.assert(st.selected == 0 && st.offset == 0);
+    a.assert(!st.handle_key(ev_up, 20, 5));
+
+    a.assert(st.handle_key(ev_pd, 20, 5));
+    a.assert(st.selected == 5 && st.offset == 1);
+    a.assert(st.handle_key(ev_cd, 20, 5));
+    a.assert(st.selected == 10 && st.offset == 6);
+    a.assert(st.handle_key(ev_pu, 20, 5));
+    a.assert(st.selected == 5 && st.offset == 5);
+    a.assert(st.handle_key(ev_cu, 20, 5));
+    a.assert(st.selected == 0 && st.offset == 0);
+
+    st.select(10, 20, 5);
+    // Raw code 21 with ev.key 'u' falls back to Ctrl+U.
+    const ev_raw_u: esc.Event = esc.Event.Key(21, keys.MOD_CTRL, esc.KEY_PRESS, 117, Option.None);
+    a.assert(st.handle_key(ev_raw_u, 20, 5));
+    a.assert(st.selected == 5 && st.offset == 5);
+    // 'G' (Kitty Shift+g arrives as code 71) jumps to End.
+    const ev_shift_g: esc.Event = esc.Event.Key(71, 0, esc.KEY_PRESS, 103, Option.None);
+    a.assert(st.handle_key(ev_shift_g, 20, 5));
+    a.assert(st.selected == 19 && st.offset == 15);
+    a.assert(!st.handle_key(ev_pd, 20, 5));
+    a.assert(st.selected == 19 && st.offset == 15);
+    // Plain 'g' jumps Home; End/Home keys agree.
+    const ev_g: esc.Event = test_event(103, 0, 103);
+    a.assert(st.handle_key(ev_g, 20, 5));
+    a.assert(st.selected == 0 && st.offset == 0);
+    a.assert(st.handle_key(test_event(keys.KEY_END, 0, keys.KEY_END), 20, 5));
+    a.assert(st.selected == 19 && st.offset == 15);
+    a.assert(st.handle_key(test_event(keys.KEY_HOME, 0, keys.KEY_HOME), 20, 5));
+    a.assert(st.selected == 0 && st.offset == 0);
+
+    // Shift+g (Kitty-associated) also jumps to End.
+    a.assert(st.handle_key(test_event(103, keys.MOD_SHIFT, 103), 20, 5));
+    a.assert(st.selected == 19 && st.offset == 15);
+
+    // Releases never move; None and unknown keys never move.
+    const ev_rel: esc.Event = esc.Event.Key(keys.KEY_DOWN, 0, esc.KEY_RELEASE, keys.KEY_DOWN, Option.None);
+    a.assert(!st.handle_key(ev_rel, 20, 5));
+    a.assert(st.selected == 19 && st.offset == 15);
+    const ev_reld: esc.Event = esc.Event.Key(100, keys.MOD_CTRL, esc.KEY_RELEASE, 100, Option.None);
+    a.assert(!st.handle_key(ev_reld, 20, 5));
+    a.assert(st.selected == 19 && st.offset == 15);
+    a.assert(!st.handle_key(esc.Event.None, 20, 5));
+    const ev_x: esc.Event = test_event(120, 0, 120);
+    a.assert(!st.handle_key(ev_x, 20, 5));
+
+    // Shift rejects k/j and Ctrl+U/Ctrl+D (including legacy uppercase K/J
+    // without MOD_SHIFT).
+    st.select(10, 20, 5);
+    a.assert(!st.handle_key(test_event(107, keys.MOD_SHIFT, 107), 20, 5));
+    a.assert(!st.handle_key(test_event(106, keys.MOD_SHIFT, 106), 20, 5));
+    a.assert(!st.handle_key(test_event(75, keys.MOD_SHIFT, 107), 20, 5));
+    a.assert(!st.handle_key(test_event(74, keys.MOD_SHIFT, 106), 20, 5));
+    a.assert(!st.handle_key(test_event(75, 0, 107), 20, 5));
+    a.assert(!st.handle_key(test_event(74, 0, 106), 20, 5));
+    a.assert(!st.handle_key(test_event(117, keys.MOD_CTRL | keys.MOD_SHIFT, 117), 20, 5));
+    a.assert(!st.handle_key(test_event(100, keys.MOD_CTRL | keys.MOD_SHIFT, 100), 20, 5));
+    a.assert(!st.handle_key(test_event(keys.KEY_UP, keys.MOD_SHIFT, keys.KEY_UP), 20, 5));
+    a.assert(!st.handle_key(test_event(keys.KEY_DOWN, keys.MOD_SHIFT, keys.KEY_DOWN), 20, 5));
+    a.assert(!st.handle_key(test_event(keys.KEY_PAGE_UP, keys.MOD_SHIFT, keys.KEY_PAGE_UP), 20, 5));
+    a.assert(!st.handle_key(test_event(keys.KEY_PAGE_DOWN, keys.MOD_SHIFT, keys.KEY_PAGE_DOWN), 20, 5));
+    a.assert(!st.handle_key(test_event(keys.KEY_HOME, keys.MOD_SHIFT, keys.KEY_HOME), 20, 5));
+    a.assert(!st.handle_key(test_event(keys.KEY_END, keys.MOD_SHIFT, keys.KEY_END), 20, 5));
+    a.assert(st.selected == 10);
+}

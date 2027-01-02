@@ -1,0 +1,545 @@
+// place.craft — pre-order layout placement pass for the tui engine.
+//
+// Port of the upstream tui/engine/place (634 lines). Places the
+// measured tree: absolute/relative offsets, alignment/anchor resolution,
+// overflow clamping, stack justify (start/center/end/between/around),
+// scroll placement with scrollbar reservation, and the overlay anchor
+// driver. Zero floating-point coordinates, zero temporary heap
+// allocations: the only mutable state is `Laid` itself.
+//
+// Port notes (Upstream -> Craft):
+//   * Upstream's by-value `d: Decl` / `mut l: Laid` params become
+//     `d: &slab.Decl` / `l: ^slab.Laid` (measure.craft precedent; Craft
+//     has no `mut` value params and these structs own Vecs). Read-only
+//     probes reborrow with `&*l`.
+//   * The scroll-measurement cluster (`scroll_bar_enabled`,
+//     `scroll_has_definite_h`, `scroll_child_h`, `scroll_measure_h`,
+//     `scroll_needs_bar`, `scroll_bar_extra_w`, `scroll_w_expands`),
+//     `width_for_height`, `resolve_fitted_size`, `layout_base_pref_w`,
+//     `height_cap`, `child_width_for_height` and `reverse_u32` were
+//     PULLED FORWARD into measure.craft by P4.2 because the upstream measure
+//     calls into them. Per the P4.2 handoff note ("migrate or reuse"),
+//     this module REUSES them from measure.craft, keeping every
+//     definition single-sourced.
+//   * Upstream's the upstream place re-declares local copies of `has_w_dep_h` and
+//     friends; here they converge on metrics.craft (`met.has_w_dep_h`),
+//     the P3.6 convergence point.
+//   * `std.num.min` becomes if/else; `.saturating_sub` becomes the
+//     module-private `sat_sub` (Craft arithmetic wraps; P4.1 precedent).
+//   * Or-pattern arms are split (`.Col | .Overlay` dispatch arms).
+//   * `@inline` has no Craft counterpart.
+//   * Visibility: Craft is per-module with no package-internal tier, so
+//     the Upstream-`priv` placement helpers are `pub` — engine-internal by
+//     convention (P3.6 precedent). Only `justify_start`, `justify_metrics`,
+//     `sat_sub` and `i64_to_u16` stay module-private.
+
+use slab = include(./slab.craft);
+use sty = include(../style.craft);
+use packed = include(./packed.craft);
+use met = include(./metrics.craft);
+use meas = include(./measure.craft);
+use flex = include(./flex.craft);
+use area = include(../../tokens/src/area.craft);
+
+// ---- internal helpers -----------------------------------------------------------
+
+fn sat_sub(a: u64, b: u64) -> u64 {
+    if a < b {
+        return 0;
+    }
+    return a - b;
+}
+
+/// Leading offset for `extra` free cells under `JUSTIFY_CENTER` or
+/// `JUSTIFY_END`.
+fn justify_start(justify: u8, extra: u64) -> u64 {
+    if justify == packed.JUSTIFY_CENTER {
+        return extra / 2;
+    }
+    if justify == packed.JUSTIFY_END {
+        return extra;
+    }
+    return 0;
+}
+
+/// Returns `(start_off, extra_gap, extra_gap_rem)` for distributing
+/// `extra_space` across `count`.
+fn justify_metrics(justify: u8, extra_space: u64, count: u64) -> (u64, u64, u64) {
+    const start_off: u64 = justify_start(justify, extra_space);
+    if justify == packed.JUSTIFY_BETWEEN && count > 1 {
+        const slots: u64 = count - 1;
+        return (start_off, extra_space / slots, extra_space % slots);
+    }
+    return (start_off, 0, 0);
+}
+
+/// Rounded `JUSTIFY_AROUND` offset for child `child_idx` of `count`
+/// (caller ensures `count > 0`).
+fn justify_around_offset(extra_space: u64, count: u64, child_idx: u64) -> u64 {
+    const raw_off: u64 = (extra_space * (2 * child_idx + 1) + count) / (2 * count);
+    if raw_off < extra_space {
+        return raw_off;
+    }
+    return extra_space;
+}
+
+fn i64_to_u16(v: i64) -> u16 {
+    if v <= 0 {
+        return 0;
+    }
+    if v >= 65535 {
+        return 65535;
+    }
+    return v as u16;
+}
+
+/// Like `resolve_fitted_size`, then re-probes auto width when `c` depends
+/// on its resolved height.
+pub fn resolve_fitted_size_reprobed(
+    d: &slab.Decl,
+    l: ^slab.Laid,
+    c: u64,
+    avail_w: u64,
+    avail_h: u64,
+    depth: u64,
+) -> (u64, u64) {
+    const fitted: (u64, u64) = meas.resolve_fitted_size(d, l, c, avail_w, avail_h, depth);
+    var ow: u64 = fitted.0;
+    const oh: u64 = fitted.1;
+    if d.w.get(c as usize) == sty.Sizing.Hug && met.has_w_dep_h(&*l, c) {
+        ow = meas.resolve_node_w(d, c, meas.width_for_height(d, l, c, oh, depth), avail_w);
+    }
+    return (ow, oh);
+}
+
+// ---- stack placement ---------------------------------------------------------------
+
+/// Places the children of a `Row`/`Col`/`Overlay` node `i`: solves the
+/// main axis through flex.craft, distributes free space per `justify`
+/// (start/center/end/between/around), aligns the cross axis per `align`,
+/// and recurses into each child via `layout_place`. Overlay children are
+/// skipped here; the overlay driver places them.
+pub fn place_stack(
+    d: &slab.Decl,
+    l: ^slab.Laid,
+    i: u64,
+    in_x: i64,
+    in_y: i64,
+    in_w: u64,
+    in_h: u64,
+    horizontal: bool,
+    depth: u64,
+) {
+    const st: packed.TuiStyle = d.style.get(i as usize);
+    const align: u8 = packed.TuiStyle.cross_align(st);
+    const justify: u8 = packed.TuiStyle.justify(st);
+    const gap: u64 = st.gap as u64;
+    const inner_main: u64 = if horizontal { in_w } else { in_h };
+    const inner_cross: u64 = if horizontal { in_h } else { in_w };
+    const origin_main: i64 = if horizontal { in_x } else { in_y };
+    const origin_cross: i64 = if horizontal { in_y } else { in_x };
+    const first: u32 = d.first_child.get(i as usize);
+    const solved: (u64, u64, u64, u64) =
+        flex.solve_main_axis(d, l, first, inner_main, inner_cross, gap, align, horizontal, depth + 1);
+    const count: u64 = solved.0;
+    const gap_eff: u64 = solved.1;
+    const gaps_eff: u64 = solved.2;
+    const total_main: u64 = solved.3;
+
+    const extra_space: u64 = sat_sub(inner_main, total_main);
+    const is_around: bool = justify == packed.JUSTIFY_AROUND && count > 0;
+    const jm: (u64, u64, u64) = justify_metrics(justify, extra_space, count);
+    const start_off: u64 = jm.0;
+    const extra_gap: u64 = jm.1;
+    const extra_gap_rem: u64 = jm.2;
+
+    var pos: i64 = origin_main + start_off as i64;
+    var max_cross: u64 = 0;
+    var sum_main: u64 = 0;
+    var child_idx: u64 = 0;
+    if first != slab.NO_NODE {
+        var c: u32 = first;
+        while true {
+            const cu: u64 = c as u64;
+            if d.kind.get(cu as usize) != slab.NodeKind.Overlay {
+                const ms: u64 = l.main_sz.get(cu as usize);
+                var pref_cross: u64 = 0;
+                if horizontal && meas.row_child_uses_wrapped_h(d, cu, align) {
+                    pref_cross = meas.height_for_width(d, l, cu, ms, depth + 1);
+                } else if horizontal {
+                    pref_cross = l.pref_h.get(cu as usize) as u64;
+                } else if d.w.get(cu as usize) == sty.Sizing.Hug
+                    && met.has_w_dep_h(&*l, cu)
+                    && !(align == packed.ALIGN_STRETCH && met.is_container(d.kind.get(cu as usize)))
+                {
+                    pref_cross = meas.width_for_height(d, l, cu, ms, depth + 1);
+                } else {
+                    pref_cross = l.pref_w.get(cu as usize) as u64;
+                }
+                const cs: (i64, u64) = meas.cross_span_with_pref(d, cu, pref_cross, inner_cross, origin_cross, align, horizontal, true);
+                const cross_pos: i64 = cs.0;
+                const cross_size: u64 = cs.1;
+                const child_pos: i64 = if is_around {
+                    pos + justify_around_offset(extra_space, count, child_idx) as i64
+                } else {
+                    pos
+                };
+                if horizontal {
+                    layout_place(d, l, cu, child_pos, cross_pos, ms, cross_size, depth + 1);
+                } else {
+                    layout_place(d, l, cu, cross_pos, child_pos, cross_size, ms, depth + 1);
+                }
+                if cross_size > max_cross {
+                    max_cross = cross_size;
+                }
+                sum_main = sum_main + ms;
+                const bonus: u64 = if child_idx < extra_gap_rem { 1 } else { 0 };
+                pos = pos + (ms + gap_eff + extra_gap + bonus) as i64;
+                child_idx = child_idx + 1;
+            }
+            const nx: u32 = d.next_sibling.get(cu as usize);
+            if nx == slab.NO_NODE {
+                break;
+            }
+            c = nx;
+        }
+    }
+    const content_main: u64 = sum_main + gaps_eff;
+    if horizontal {
+        l.content_w.set(i as usize, content_main);
+        l.content_h.set(i as usize, max_cross);
+    } else {
+        l.content_w.set(i as usize, max_cross);
+        l.content_h.set(i as usize, content_main);
+    }
+}
+
+// ---- scroll placement ----------------------------------------------------------------
+
+/// Scrollbar decision recorded in `Laid.scroll_bar` (Upstream: the upstream place
+/// priv consts).
+pub const SCROLL_BAR_AUTO: u8 = 0;
+pub const SCROLL_BAR_OFF: u8 = 1;
+pub const SCROLL_BAR_ON: u8 = 2;
+
+/// Places a `Scroll` node's children like a vertical stack, unshifted and
+/// never shrunk to fit; `content_h` records the full scrollable height
+/// including gaps.
+fn place_scroll_pass(
+    d: &slab.Decl,
+    l: ^slab.Laid,
+    i: u64,
+    in_x: i64,
+    in_y: i64,
+    avail_w: u64,
+    inner_h: u64,
+    definite_h: bool,
+    depth: u64,
+) {
+    const st: packed.TuiStyle = d.style.get(i as usize);
+    const align: u8 = packed.TuiStyle.cross_align(st);
+    const gap: u64 = st.gap as u64;
+    var pos: i64 = in_y;
+    var max_w: u64 = 0;
+    var sum_h: u64 = 0;
+    var count: u64 = 0;
+    const first: u32 = d.first_child.get(i as usize);
+    if first != slab.NO_NODE {
+        var c: u32 = first;
+        while true {
+            const cu: u64 = c as u64;
+            if d.kind.get(cu as usize) != slab.NodeKind.Overlay {
+                const cs0: (i64, u64) = meas.cross_span_opt(d, &*l, cu, avail_w, in_x, align, false, false);
+                const h_sz: u64 = meas.scroll_child_h(d, l, cu, cs0.1, inner_h, definite_h, depth);
+                var cross_x: i64 = cs0.0;
+                var cross_w: u64 = cs0.1;
+                if d.w.get(cu as usize) == sty.Sizing.Hug
+                    && met.has_w_dep_h(&*l, cu)
+                    && !(align == packed.ALIGN_STRETCH && met.is_container(d.kind.get(cu as usize)))
+                {
+                    const pref_w: u64 = meas.width_for_height(d, l, cu, h_sz, depth + 1);
+                    const cs1: (i64, u64) = meas.cross_span_with_pref(d, cu, pref_w, avail_w, in_x, align, false, false);
+                    cross_x = cs1.0;
+                    cross_w = cs1.1;
+                }
+                layout_place(d, l, cu, cross_x, pos, cross_w, h_sz, depth + 1);
+                if cross_w > max_w {
+                    max_w = cross_w;
+                }
+                sum_h = sum_h + h_sz;
+                count = count + 1;
+                pos = pos + (h_sz + gap) as i64;
+            }
+            const nx: u32 = d.next_sibling.get(cu as usize);
+            if nx == slab.NO_NODE {
+                break;
+            }
+            c = nx;
+        }
+    }
+    const gaps: u64 = if count > 1 { gap * (count - 1) } else { 0 };
+    const content_h: u64 = sum_h + gaps;
+    l.content_w.set(i as usize, max_w);
+    l.content_h.set(i as usize, content_h);
+    const justify: u8 = packed.TuiStyle.justify(st);
+    if justify != packed.JUSTIFY_START && count > 0 && inner_h > content_h {
+        const extra_space: u64 = inner_h - content_h;
+        const is_around: bool = justify == packed.JUSTIFY_AROUND;
+        const jm: (u64, u64, u64) = justify_metrics(justify, extra_space, count);
+        var accum: u64 = jm.0;
+        var child_idx: u64 = 0;
+        var c: u32 = first;
+        while c != slab.NO_NODE {
+            const cu: u64 = c as u64;
+            if d.kind.get(cu as usize) != slab.NodeKind.Overlay {
+                const shift: u64 = if is_around {
+                    justify_around_offset(extra_space, count, child_idx)
+                } else {
+                    accum
+                };
+                if shift > 0 {
+                    shift_subtree_y(d, l, cu, shift as i64, depth + 1);
+                }
+                const bonus: u64 = if child_idx < jm.2 { 1 } else { 0 };
+                accum = accum + jm.1 + bonus;
+                child_idx = child_idx + 1;
+            }
+            c = d.next_sibling.get(cu as usize);
+        }
+    }
+}
+
+/// Shifts a placed non-overlay subtree downward by `dy` without
+/// re-running layout or touching overlays.
+fn shift_subtree_y(d: &slab.Decl, l: ^slab.Laid, i: u64, dy: i64, depth: u64) {
+    if depth >= slab.MAX_TREE_DEPTH || d.kind.get(i as usize) == slab.NodeKind.Overlay {
+        return;
+    }
+    l.pos_y.set(i as usize, l.pos_y.get(i as usize) + dy);
+    l.in_y.set(i as usize, l.in_y.get(i as usize) + dy);
+    const r: area.Area = l.rect.get(i as usize);
+    const ir: area.Area = l.inner.get(i as usize);
+    l.rect.set(i as usize, area.Area.new(r.x, i64_to_u16(l.pos_y.get(i as usize)), r.w, r.h));
+    l.inner.set(i as usize, area.Area.new(ir.x, i64_to_u16(l.in_y.get(i as usize)), ir.w, ir.h));
+    var c: u32 = d.first_child.get(i as usize);
+    while c != slab.NO_NODE {
+        const cu: u64 = c as u64;
+        shift_subtree_y(d, l, cu, dy, depth + 1);
+        c = d.next_sibling.get(cu as usize);
+    }
+}
+
+/// Places a `Scroll` node's children like a vertical stack and records the
+/// scrollbar decision in `Laid.scroll_bar`.
+fn place_scroll(
+    d: &slab.Decl,
+    l: ^slab.Laid,
+    i: u64,
+    in_x: i64,
+    in_y: i64,
+    inner_w: u64,
+    inner_h: u64,
+    depth: u64,
+) {
+    const definite_h: bool = meas.scroll_has_definite_h(d, i);
+    const reserve_bar: bool = meas.scroll_needs_bar(d, l, i, inner_w, inner_h, definite_h, depth);
+    const avail_w: u64 = if reserve_bar { inner_w - 1 } else { inner_w };
+    place_scroll_pass(d, l, i, in_x, in_y, avail_w, inner_h, definite_h, depth);
+    if i < l.scroll_bar.len() as u64 {
+        l.scroll_bar.set(
+            i as usize,
+            if reserve_bar && l.content_h.get(i as usize) > inner_h { SCROLL_BAR_ON } else { SCROLL_BAR_OFF },
+        );
+    }
+}
+
+// ---- box placement -----------------------------------------------------------------
+
+/// Places each non-overlay child of a `Box` inside `inner` honoring its
+/// `w`/`h`. `justify` aligns horizontally (center/end); `align` aligns
+/// vertically (center/end).
+fn place_box(
+    d: &slab.Decl,
+    l: ^slab.Laid,
+    i: u64,
+    in_x: i64,
+    in_y: i64,
+    inner_w: u64,
+    inner_h: u64,
+    depth: u64,
+) {
+    const st: packed.TuiStyle = d.style.get(i as usize);
+    const align: u8 = packed.TuiStyle.cross_align(st);
+    const justify: u8 = packed.TuiStyle.justify(st);
+    var max_w: u64 = 0;
+    var max_h: u64 = 0;
+    var c: u32 = d.first_child.get(i as usize);
+    while c != slab.NO_NODE {
+        const cu: u64 = c as u64;
+        if d.kind.get(cu as usize) != slab.NodeKind.Overlay {
+            const fitted: (u64, u64) = resolve_fitted_size_reprobed(d, l, cu, inner_w, inner_h, depth + 1);
+            const ow_c: u64 = fitted.0;
+            const oh_c: u64 = fitted.1;
+            const cx: i64 = in_x + justify_start(justify, sat_sub(inner_w, ow_c)) as i64;
+            const cy: i64 = in_y + meas.cross_align_offset(inner_h, oh_c, align) as i64;
+            layout_place(d, l, cu, cx, cy, ow_c, oh_c, depth + 1);
+            if ow_c > max_w {
+                max_w = ow_c;
+            }
+            if oh_c > max_h {
+                max_h = oh_c;
+            }
+        }
+        c = d.next_sibling.get(cu as usize);
+    }
+    l.content_w.set(i as usize, max_w);
+    l.content_h.set(i as usize, max_h);
+}
+
+// ---- recursive placement ----------------------------------------------------------------
+
+/// Recursive pre-order placement pass. Stores wide logical coordinates
+/// (`pos_x`/`pos_y`, `in_x`/`in_y`), clamped `rect`/`inner`, and
+/// dispatches container layout.
+pub fn layout_place(
+    d: &slab.Decl,
+    l: ^slab.Laid,
+    i: u64,
+    ax: i64,
+    ay: i64,
+    aw: u64,
+    ah: u64,
+    depth: u64,
+) {
+    if depth >= slab.MAX_TREE_DEPTH {
+        return;
+    }
+    l.place_visits = l.place_visits + 1;
+    l.pos_x.set(i as usize, ax);
+    l.pos_y.set(i as usize, ay);
+    l.rect.set(
+        i as usize,
+        area.Area.new(i64_to_u16(ax), i64_to_u16(ay), met.layout_to_u16(aw), met.layout_to_u16(ah)),
+    );
+    const ins: (u64, u64, u64, u64) = met.layout_insets(d, i);
+    const cw: u64 = ins.1 + ins.3;
+    const ch: u64 = ins.0 + ins.2;
+    const ix: i64 = ax + (if ins.3 > aw { aw } else { ins.3 }) as i64;
+    const iy: i64 = ay + (if ins.0 > ah { ah } else { ins.0 }) as i64;
+    const iw: u64 = sat_sub(aw, cw);
+    const ih: u64 = sat_sub(ah, ch);
+    l.in_x.set(i as usize, ix);
+    l.in_y.set(i as usize, iy);
+    l.inner.set(
+        i as usize,
+        area.Area.new(i64_to_u16(ix), i64_to_u16(iy), met.layout_to_u16(iw), met.layout_to_u16(ih)),
+    );
+    l.content_w.set(i as usize, iw);
+    l.content_h.set(i as usize, ih);
+    const kind: slab.NodeKind = d.kind.get(i as usize);
+    match kind {
+        slab.NodeKind.Row => {
+            place_stack(d, l, i, ix, iy, iw, ih, true, depth);
+        }
+        slab.NodeKind.Col => {
+            place_stack(d, l, i, ix, iy, iw, ih, false, depth);
+        }
+        slab.NodeKind.Overlay => {
+            place_stack(d, l, i, ix, iy, iw, ih, false, depth);
+        }
+        slab.NodeKind.Scroll => {
+            place_scroll(d, l, i, ix, iy, iw, ih, depth);
+        }
+        slab.NodeKind.Box => {
+            place_box(d, l, i, ix, iy, iw, ih, depth);
+        }
+        _ => {}
+    }
+}
+
+// ---- placement driver -------------------------------------------------------------------
+
+/// Computes whole-cell layout for `d` in a `cols x rows` viewport,
+/// filling `l`: measures every root (deferred overlays at depth 0),
+/// places non-overlay roots at the viewport origin, then anchors and
+/// places each recorded overlay.
+pub fn layout(d: &slab.Decl, cols: u16, rows: u16, l: ^slab.Laid) {
+    const n: u64 = d.len();
+    l.prepare(n, cols, rows);
+    if n == 0 {
+        return;
+    }
+    var i: u64 = 0;
+    while i < n {
+        if d.parent.get(i as usize) == slab.NO_NODE {
+            if d.kind.get(i as usize) == slab.NodeKind.Overlay {
+                l.ov_stack.push(i as u32);
+            } else {
+                meas.layout_measure(d, l, i, 0);
+            }
+        }
+        i = i + 1;
+    }
+    const root_ov_end: u64 = l.ov_stack.len() as u64;
+    meas.reverse_u32(^l.ov_stack, 0, root_ov_end);
+    while l.ov_stack.len() > 0 {
+        const popped: Option(u32) = l.ov_stack.pop();
+        match popped {
+            Some(ov) => {
+                l.overlays.push(ov);
+                const before: u64 = l.ov_stack.len() as u64;
+                meas.layout_measure(d, l, ov as u64, 0);
+                const after: u64 = l.ov_stack.len() as u64;
+                meas.reverse_u32(^l.ov_stack, before, after);
+            }
+            None => {}
+        }
+    }
+    const view_w: u64 = cols as u64;
+    const view_h: u64 = rows as u64;
+    var r: u64 = 0;
+    while r < n {
+        if d.parent.get(r as usize) == slab.NO_NODE && d.kind.get(r as usize) != slab.NodeKind.Overlay {
+            layout_place(d, l, r, 0, 0, view_w, view_h, 0);
+        }
+        r = r + 1;
+    }
+    const ov_count: u64 = l.overlays.len() as u64;
+    var k: u64 = 0;
+    while k < ov_count {
+        const ov: u64 = l.overlays.get(k as usize) as u64;
+        const fitted: (u64, u64) = resolve_fitted_size_reprobed(d, l, ov, view_w, view_h, 0);
+        const ow: u64 = fitted.0;
+        const oh: u64 = fitted.1;
+        const max_ox: i64 = if view_w > ow { (view_w - ow) as i64 } else { 0 };
+        const max_oy: i64 = if view_h > oh { (view_h - oh) as i64 } else { 0 };
+        var anchor: u8 = packed.OVERLAY_CENTER;
+        var off_x: i64 = 0;
+        var off_y: i64 = 0;
+        const si: u64 = d.slot.get(ov as usize) as u64;
+        if si < d.overlays.len() as u64 {
+            const sl: slab.OverlaySlot = d.overlays.get(si as usize);
+            anchor = sl.anchor;
+            off_x = sl.offset_x as i64;
+            off_y = sl.offset_y as i64;
+        }
+        var raw_ox: i64 = 0;
+        if anchor == packed.OVERLAY_TOP_RIGHT || anchor == packed.OVERLAY_RIGHT {
+            raw_ox = view_w as i64 - ow as i64 - off_x;
+        } else if anchor == packed.OVERLAY_ABS {
+            raw_ox = off_x;
+        } else {
+            raw_ox = max_ox / 2 + off_x;
+        }
+        var raw_oy: i64 = 0;
+        if anchor == packed.OVERLAY_TOP_CENTER || anchor == packed.OVERLAY_TOP_RIGHT || anchor == packed.OVERLAY_ABS {
+            raw_oy = off_y;
+        } else {
+            raw_oy = max_oy / 2 + off_y;
+        }
+        const ox: i64 = if raw_ox < 0 { 0 } else if raw_ox > max_ox { max_ox } else { raw_ox };
+        const oy: i64 = if raw_oy < 0 { 0 } else if raw_oy > max_oy { max_oy } else { raw_oy };
+        layout_place(d, l, ov, ox, oy, ow, oh, 0);
+        k = k + 1;
+    }
+}

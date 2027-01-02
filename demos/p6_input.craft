@@ -1,0 +1,341 @@
+// p6_input.craft — P6.3 demo: the terminal input Event/Key model end to end.
+//
+// Feeds real key/mouse/paste/reply byte sequences through the P6.2 stream
+// assembler (packages/terminal/src/stream.craft), which drives the P6.1
+// escape decoder (escape.craft) and the P6.3 reply decoder
+// (packages/terminal/src/replies.craft), and asserts the decoded `Event`
+// values against hand-computed expectations: arrows and function keys with
+// modifiers, SGR/X10 mouse (press/release/drag/wheel/mods/pixel form),
+// bracketed paste, focus, DA1, the DSR/CPR report (`last_is_cpr`), the Kitty
+// flags reply, Kitty keys (press/release/shifted text), DECRQM, resize,
+// frames, plain text and UTF-8, and the capability replies (OSC 10/11/4
+// colours in `rgb:` and `#hex` forms, XTGETTCAP RGB/Tc, XTVERSION), plus the
+// input.craft probe writers. The pty-driven end-to-end check is
+// demos/p6_input_reader.craft run under tests/test_p6_input_pty.py.
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+//
+// Expectations mirror the upstream terminal/input_tests where a
+// matching case exists (e.g. the XTVERSION/XTGETTCAP/mouse cases).
+
+use io = include(std/io.craft);
+use text = include(std/str.craft);
+use esc = include(../terminal/src/escape.craft);
+use stream = include(../terminal/src/stream.craft);
+use inp = include(../terminal/src/input.craft);
+
+// Build a byte buffer from a literal (const-generic so the length is checked).
+fn mkb(const N: usize, bs: [N]u8) -> text.String {
+    var out: text.String = text.String.new();
+    var i: usize = 0;
+    while i < N {
+        out.push_byte(bs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Feed `data` to a fresh stream and drain every event (final = true), joined
+// by "|". Paste events render as `Paste[payload]` via the stream's captured
+// payload; every other event via `esc.describe`.
+fn render(data: str) -> text.String {
+    var s: stream.Stream = stream.Stream.new();
+    var out: text.String = text.String.new();
+    s.feed(data);
+    while true {
+        match s.next(true) {
+            Option.Some(ev) => {
+                if out.len() > 0 {
+                    out.push_str("|");
+                }
+                match ev {
+                    esc.Event.Paste(_) => {
+                        out.push_str("Paste[");
+                        const p: text.String = s.last_paste();
+                        out.push_str(p.as_str());
+                        out.push_str("]");
+                    }
+                    _ => {
+                        const d: text.String = esc.describe(ev);
+                        out.push_str(d.as_str());
+                    }
+                }
+            }
+            Option.None => {
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+// One-event check: `data` must decode to exactly the one event `want`.
+fn check(label: str, data: text.String, want: str) -> u32 {
+    const got: text.String = render(data.as_str());
+    if got.as_str() != want {
+        io.println("FAIL:", label);
+        io.println("   got:", got.as_str());
+        io.println("  want:", want);
+        return 1;
+    }
+    return 0;
+}
+
+// Byte-exact check (probe writers): compare a built buffer against `want`.
+fn check_bytes(label: str, got: ^text.String, want: ^text.String) -> u32 {
+    if got.as_str() != want.as_str() {
+        io.println("FAIL:", label);
+        io.println("   got:", got.as_str());
+        io.println("  want:", want.as_str());
+        return 1;
+    }
+    return 0;
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+
+    // ---- keys: cursor/function keys with modifiers --------------------------
+
+    // Up arrow: CSI A.
+    fails = fails + check("up", mkb(3, [0x1b, 0x5b, 0x41]), "Key(57352,0,1,57352,-)");
+    // Ctrl+Right: CSI 1;5 C (mods param 5 -> 4 = MOD_CTRL).
+    fails = fails + check("ctrl right", mkb(6, [0x1b, 0x5b, 0x31, 0x3b, 0x35, 0x43]), "Key(57351,4,1,57351,-)");
+    // Shift+Down: CSI 1;2 B.
+    fails = fails + check("shift down", mkb(6, [0x1b, 0x5b, 0x31, 0x3b, 0x32, 0x42]), "Key(57353,1,1,57353,-)");
+    // SS3 F1.
+    fails = fails + check("SS3 F1", mkb(3, [0x1b, 0x4f, 0x50]), "Key(57364,0,1,57364,-)");
+    // F5: CSI 15 ~.
+    fails = fails + check("F5", mkb(5, [0x1b, 0x5b, 0x31, 0x35, 0x7e]), "Key(57368,0,1,57368,-)");
+    // Shift+F11: CSI 24;2 ~ (ti_tilde_key(24) = KEY_F1 + 12).
+    fails = fails + check("shift F11", mkb(7, [0x1b, 0x5b, 0x32, 0x34, 0x3b, 0x32, 0x7e]), "Key(57375,1,1,57375,-)");
+    // Kitty key: CSI 97;2:1;65 u — key 'a', shift+press, types 'A'; the key
+    // stays 97 (unshifted) so a release matches its press.
+    fails = fails + check("kitty shift a", mkb(12, [0x1b, 0x5b, 0x39, 0x37, 0x3b, 0x32, 0x3a, 0x31, 0x3b, 0x36, 0x35, 0x75]), "Key(65,1,1,97,-)");
+    // Kitty release: CSI 97;1:3 u — key 'a', no mods, event 3 (release).
+    fails = fails + check("kitty release a", mkb(9, [0x1b, 0x5b, 0x39, 0x37, 0x3b, 0x31, 0x3a, 0x33, 0x75]), "Key(97,0,3,97,-)");
+    // Plain text and UTF-8.
+    fails = fails + check("q", mkb(1, [0x71]), "Key(113,0,1,113,-)");
+    fails = fails + check("e-acute", mkb(2, [0xc3, 0xa9]), "Key(233,0,1,233,-)");
+    // ETX byte as Ctrl+C (ti_control(3) -> 'c' + MOD_CTRL).
+    fails = fails + check("ctrl-c byte", mkb(1, [0x03]), "Key(99,4,1,99,-)");
+    // Alt+x.
+    fails = fails + check("alt-x", mkb(2, [0x1b, 0x78]), "Key(120,2,1,120,-)");
+    // Focus in / out.
+    fails = fails + check("focus", mkb(6, [0x1b, 0x5b, 0x49, 0x1b, 0x5b, 0x4f]), "Focus(1)|Focus(0)");
+
+    // ---- mouse -----------------------------------------------------------------
+
+    // SGR press at cell (9,4) (1-based 10;5 in the wire form).
+    fails = fails + check("sgr press", mkb(10, [0x1b, 0x5b, 0x3c, 0x30, 0x3b, 0x31, 0x30, 0x3b, 0x35, 0x4d]), "Mouse(0,0,9,4,0,128,128)");
+    // SGR release (lower-case m).
+    fails = fails + check("sgr release", mkb(10, [0x1b, 0x5b, 0x3c, 0x30, 0x3b, 0x31, 0x30, 0x3b, 0x35, 0x6d]), "Mouse(1,0,9,4,0,128,128)");
+    // Ctrl+press (cb bit 16).
+    fails = fails + check("ctrl press", mkb(11, [0x1b, 0x5b, 0x3c, 0x31, 0x36, 0x3b, 0x31, 0x30, 0x3b, 0x35, 0x4d]), "Mouse(0,0,9,4,4,128,128)");
+    // Drag: motion bit 32 with no button held resolves to a drag on button 0.
+    fails = fails + check("drag", mkb(11, [0x1b, 0x5b, 0x3c, 0x33, 0x32, 0x3b, 0x31, 0x31, 0x3b, 0x35, 0x4d]), "Mouse(2,0,10,4,0,128,128)");
+    // Wheel up: bit 64.
+    fails = fails + check("wheel up", mkb(10, [0x1b, 0x5b, 0x3c, 0x36, 0x34, 0x3b, 0x33, 0x3b, 0x33, 0x4d]), "Mouse(4,0,2,2,0,128,128)");
+    // X10 press then release (release resolves against the held-buttons state
+    // the stream tracks, like Upstream's InputForm).
+    {
+        var s: stream.Stream = stream.Stream.new();
+        s.feed(mkb(6, [0x1b, 0x5b, 0x4d, 32, 42, 37]).as_str());
+        s.feed(mkb(6, [0x1b, 0x5b, 0x4d, 35, 42, 37]).as_str());
+        var joined: text.String = text.String.new();
+        while true {
+            match s.next(true) {
+                Option.Some(ev) => {
+                    if joined.len() > 0 {
+                        joined.push_str("|");
+                    }
+                    const d: text.String = esc.describe(ev);
+                    joined.push_str(d.as_str());
+                }
+                Option.None => {
+                    break;
+                }
+            }
+        }
+        if joined.as_str() != "Mouse(0,0,9,4,0,128,128)|Mouse(1,0,9,4,0,128,128)" {
+            io.println("FAIL: x10 press/release");
+            io.println("   got:", joined.as_str());
+            io.println("  want: Mouse(0,0,9,4,0,128,128)|Mouse(1,0,9,4,0,128,128)");
+            fails = fails + 1;
+        }
+    }
+    // Pixel form (DEC mode 1016): Mode report sets pixels, a size report sets
+    // the cell size, then SGR coordinates become cell + 256ths inside it.
+    {
+        var s: stream.Stream = stream.Stream.new();
+        s.feed(mkb(11, [0x1b, 0x5b, 0x3f, 0x31, 0x30, 0x31, 0x36, 0x3b, 0x31, 0x24, 0x79]).as_str());
+        // CSI ? 1016;1$y  (Mode 1016 = 1 -> pixels)
+        var out: text.String = text.String.new();
+        match s.next(true) {
+            Option.Some(ev) => {
+                const d: text.String = esc.describe(ev);
+                out.push_str(d.as_str());
+            }
+            Option.None => {}
+        }
+        s.feed(mkb(20, [0x1b, 0x5b, 0x34, 0x38, 0x3b, 0x32, 0x34, 0x3b, 0x38, 0x30, 0x3b, 0x34, 0x38, 0x30, 0x3b, 0x31, 0x36, 0x30, 0x30, 0x74]).as_str());
+        // CSI 48;24;80;480;1600 t  (80x24 cells, 1600x480 px -> 20x20 px cells)
+        match s.next(true) {
+            Option.Some(ev) => {
+                const d: text.String = esc.describe(ev);
+                out.push_str("|");
+                out.push_str(d.as_str());
+            }
+            Option.None => {}
+        }
+        s.feed(mkb(11, [0x1b, 0x5b, 0x3c, 0x30, 0x3b, 0x34, 0x36, 0x3b, 0x32, 0x36, 0x4d]).as_str());
+        // SGR press at pixel (45,25) -> cell (2,1), sub (64,64) of 256.
+        match s.next(true) {
+            Option.Some(ev) => {
+                const d2: text.String = esc.describe(ev);
+                out.push_str("|");
+                out.push_str(d2.as_str());
+            }
+            Option.None => {}
+        }
+        const want_pix: str = "Mode(1016,1)|Resize(80,24,1600,480,1)|Mouse(0,0,2,1,0,64,64)";
+        if out.as_str() != want_pix {
+            io.println("FAIL: pixel mouse");
+            io.println("   got:", out.as_str());
+            io.println("  want:", want_pix);
+            fails = fails + 1;
+        }
+    }
+
+    // ---- paste ---------------------------------------------------------------
+
+    fails = fails + check("paste", mkb(14, [0x1b, 0x5b, 0x32, 0x30, 0x30, 0x7e, 0x68, 0x69, 0x1b, 0x5b, 0x32, 0x30, 0x31, 0x7e]), "Paste[hi]");
+
+    // ---- DA1 / DSR / Kitty flags / DECRQM / resize / frames -------------------
+
+    // DA1: CSI ? 62;1;2 c (any params answer).
+    fails = fails + check("DA1", mkb(10, [0x1b, 0x5b, 0x3f, 0x36, 0x32, 0x3b, 0x31, 0x3b, 0x32, 0x63]), "DeviceAttrs");
+    // DSR/CPR: CSI 12;34 R decodes as Unknown but flags last_is_cpr.
+    {
+        var s: stream.Stream = stream.Stream.new();
+        s.feed(mkb(8, [0x1b, 0x5b, 0x31, 0x32, 0x3b, 0x33, 0x34, 0x52]).as_str());
+        var desc: text.String = text.String.new();
+        match s.next(true) {
+            Option.Some(ev) => {
+                const d: text.String = esc.describe(ev);
+                desc.push_str(d.as_str());
+            }
+            Option.None => {}
+        }
+        if desc.as_str() != "Unknown(0,8)" || !s.last_is_cpr {
+            io.println("FAIL: DSR/CPR");
+            io.println("   got:", desc.as_str(), "is_cpr:", s.last_is_cpr);
+            io.println("  want: Unknown(0,8) is_cpr: true");
+            fails = fails + 1;
+        }
+    }
+    // Kitty flags reply: CSI ? 21 u.
+    fails = fails + check("kitty flags", mkb(6, [0x1b, 0x5b, 0x3f, 0x32, 0x31, 0x75]), "KittyFlags(21)");
+    // DECRQM: CSI ? 2026;1 $ y.
+    fails = fails + check("decrqm", mkb(11, [0x1b, 0x5b, 0x3f, 0x32, 0x30, 0x32, 0x36, 0x3b, 0x31, 0x24, 0x79]), "Mode(2026,1)");
+    // Resize: CSI 48;24;80;480;1600 t.
+    fails = fails + check("resize", mkb(20, [0x1b, 0x5b, 0x34, 0x38, 0x3b, 0x32, 0x34, 0x3b, 0x38, 0x30, 0x3b, 0x34, 0x38, 0x30, 0x3b, 0x31, 0x36, 0x30, 0x30, 0x74]), "Resize(80,24,1600,480,1)");
+    // Frames: CSI = 3;1 w.
+    fails = fails + check("frames", mkb(7, [0x1b, 0x5b, 0x3d, 0x33, 0x3b, 0x31, 0x77]), "Frames(3,1)");
+
+    // ---- capability replies (replies.craft via the stream) --------------------
+
+    // OSC 10 foreground, rgb: form.
+    fails = fails + check("osc10 rgb", mkb(18, [0x1b, 0x5d, 0x31, 0x30, 0x3b, 0x72, 0x67, 0x62, 0x3a, 0x66, 0x66, 0x2f, 0x66, 0x66, 0x2f, 0x66, 0x66, 0x07]), "Foreground(16777215)");
+    // OSC 11 background, dark (luma 30*1000 < 128000).
+    fails = fails + check("osc11 dark", mkb(18, [0x1b, 0x5d, 0x31, 0x31, 0x3b, 0x72, 0x67, 0x62, 0x3a, 0x31, 0x65, 0x2f, 0x31, 0x65, 0x2f, 0x31, 0x65, 0x07]), "Background(0,1973790)");
+    // OSC 11 background, light (luma 200*1000 >= 128000).
+    fails = fails + check("osc11 light", mkb(18, [0x1b, 0x5d, 0x31, 0x31, 0x3b, 0x72, 0x67, 0x62, 0x3a, 0x63, 0x38, 0x2f, 0x63, 0x38, 0x2f, 0x63, 0x38, 0x07]), "Background(1,13158600)");
+    // OSC 10 hex form.
+    fails = fails + check("osc10 hex", mkb(13, [0x1b, 0x5d, 0x31, 0x30, 0x3b, 0x23, 0x66, 0x66, 0x38, 0x30, 0x30, 0x30, 0x07]), "Foreground(16744448)");
+    // OSC 4 palette slot 17, ST-terminated.
+    fails = fails + check("osc4 palette", mkb(21, [0x1b, 0x5d, 0x34, 0x3b, 0x31, 0x37, 0x3b, 0x72, 0x67, 0x62, 0x3a, 0x66, 0x66, 0x2f, 0x38, 0x30, 0x2f, 0x30, 0x30, 0x1b, 0x5c]), "Palette(17,16744448)");
+    // XTGETTCAP RGB: =382f382f38 ("8/8/8").
+    fails = fails + check("xtgettcap rgb", mkb(24, [0x1b, 0x50, 0x31, 0x2b, 0x72, 0x35, 0x32, 0x34, 0x37, 0x34, 0x32, 0x3d, 0x33, 0x38, 0x32, 0x66, 0x33, 0x38, 0x32, 0x66, 0x33, 0x38, 0x1b, 0x5c]), "Truecolor");
+    // XTGETTCAP RGB: empty value (capability present).
+    fails = fails + check("xtgettcap empty", mkb(13, [0x1b, 0x50, 0x31, 0x2b, 0x72, 0x35, 0x32, 0x34, 0x37, 0x34, 0x32, 0x1b, 0x5c]), "Truecolor");
+    // XTGETTCAP RGB: "=39" is not a valid value -> stays Unknown.
+    fails = fails + check("xtgettcap bad", mkb(16, [0x1b, 0x50, 0x31, 0x2b, 0x72, 0x35, 0x32, 0x34, 0x37, 0x34, 0x32, 0x3d, 0x33, 0x39, 0x1b, 0x5c]), "Unknown(0,16)");
+    // XTGETTCAP Tc: "=38".
+    fails = fails + check("xtgettcap tc", mkb(14, [0x1b, 0x50, 0x31, 0x2b, 0x72, 0x35, 0x34, 0x36, 0x33, 0x3d, 0x33, 0x38, 0x1b, 0x5c]), "Truecolor");
+    // XTVERSION: kitty(0.35).
+    fails = fails + check("xtversion kitty", mkb(17, [0x1b, 0x50, 0x3e, 0x7c, 0x6b, 0x69, 0x74, 0x74, 0x79, 0x28, 0x30, 0x2e, 0x33, 0x35, 0x29, 0x1b, 0x5c]), "TermVersion(kitty,0,35,0)");
+    // XTVERSION: Windows Terminal 1.22.0 (name contains a space).
+    fails = fails + check("xtversion wt", mkb(29, [0x1b, 0x50, 0x3e, 0x7c, 0x57, 0x69, 0x6e, 0x64, 0x6f, 0x77, 0x73, 0x20, 0x54, 0x65, 0x72, 0x6d, 0x69, 0x6e, 0x61, 0x6c, 0x20, 0x31, 0x2e, 0x32, 0x32, 0x2e, 0x30, 0x1b, 0x5c]), "TermVersion(windows_terminal,1,22,0)");
+    // XTVERSION: tmux next-3.6 (next- prefix).
+    fails = fails + check("xtversion tmux", mkb(19, [0x1b, 0x50, 0x3e, 0x7c, 0x74, 0x6d, 0x75, 0x78, 0x20, 0x6e, 0x65, 0x78, 0x74, 0x2d, 0x33, 0x2e, 0x36, 0x1b, 0x5c]), "TermVersion(tmux,3,6,0)");
+    // XTVERSION: foot(1.16.2).
+    fails = fails + check("xtversion foot", mkb(18, [0x1b, 0x50, 0x3e, 0x7c, 0x66, 0x6f, 0x6f, 0x74, 0x28, 0x31, 0x2e, 0x31, 0x36, 0x2e, 0x32, 0x29, 0x1b, 0x5c]), "TermVersion(foot,1,16,2)");
+    // XTVERSION: WezTerm nightly (non-numeric version -> 0.0.0).
+    fails = fails + check("xtversion wezterm", mkb(21, [0x1b, 0x50, 0x3e, 0x7c, 0x57, 0x65, 0x7a, 0x54, 0x65, 0x72, 0x6d, 0x20, 0x6e, 0x69, 0x67, 0x68, 0x74, 0x6c, 0x79, 0x1b, 0x5c]), "TermVersion(wezterm,0,0,0)");
+    // Unsupported DCS shape stays Unknown.
+    fails = fails + check("dcs unsupported", mkb(7, [0x1b, 0x50, 0x30, 0x2b, 0x72, 0x1b, 0x5c]), "Unknown(0,7)");
+    // ETX aborts a control string as Ctrl+C.
+    fails = fails + check("etx abort", mkb(12, [0x1b, 0x5d, 0x31, 0x31, 0x3b, 0x72, 0x67, 0x62, 0x3a, 0x66, 0x66, 0x03]), "Key(99,4,1,99,-)");
+    // Malformed OSC 11 payload stays Unknown.
+    fails = fails + check("osc11 malformed", mkb(16, [0x1b, 0x5d, 0x31, 0x31, 0x3b, 0x72, 0x67, 0x62, 0x3a, 0x66, 0x2f, 0x7a, 0x7a, 0x2f, 0x66, 0x07]), "Unknown(0,16)");
+    // Over-cap control string (>= 128 bytes) stays Unknown.
+    {
+        var big: text.String = text.String.new();
+        big.push_str("\x1b]10;rgb:");
+        var i: usize = 0;
+        while i < 200 {
+            big.push_byte(0x66);
+            i = i + 1;
+        }
+        big.push_byte(0x07);
+        const got: text.String = render(big.as_str());
+        if got.as_str() != "Unknown(0,210)" {
+            io.println("FAIL: over-cap osc");
+            io.println("   got:", got.as_str());
+            io.println("  want: Unknown(0,210)");
+            fails = fails + 1;
+        }
+    }
+    // A reply interrupting a key prefix: the partial CSI is Unknown, the reply
+    // decodes, and the trailing keys survive.
+    fails = fails + check("reply interrupts key", mkb(25, [0x1b, 0x5b, 0x31, 0x3b, 0x35, 0x1b, 0x5d, 0x31, 0x31, 0x3b, 0x72, 0x67, 0x62, 0x3a, 0x63, 0x38, 0x2f, 0x63, 0x38, 0x2f, 0x63, 0x38, 0x07, 0x43, 0x6b]), "Unknown(0,5)|Background(1,13158600)|Key(67,0,1,99,-)|Key(107,0,1,107,-)");
+
+    // ---- probe writers (input.craft) -------------------------------------------
+
+    {
+        var out: text.String = text.String.new();
+        inp.write_probe(^out);
+        var want: text.String = text.String.new();
+        want.push_str("\x1b[?2026$p\x1b[?u\x1b[c");
+        fails = fails + check_bytes("write_probe", ^out, ^want);
+    }
+    {
+        var out: text.String = text.String.new();
+        const opts: inp.HostOptions = inp.HostOptions { probes: false, kitty: false };
+        inp.write_probe_options(^out, opts);
+        var want: text.String = text.String.new();
+        want.push_str("\x1b[c");
+        fails = fails + check_bytes("write_probe DA1 only", ^out, ^want);
+    }
+    {
+        var out: text.String = text.String.new();
+        inp.write_kitty_keyboard(^out, 17);
+        var want: text.String = text.String.new();
+        want.push_str("\x1b[>17u");
+        fails = fails + check_bytes("write_kitty_keyboard push", ^out, ^want);
+    }
+    {
+        var out: text.String = text.String.new();
+        inp.write_kitty_keyboard(^out, 0);
+        var want: text.String = text.String.new();
+        want.push_str("\x1b[<u");
+        fails = fails + check_bytes("write_kitty_keyboard pop", ^out, ^want);
+    }
+
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

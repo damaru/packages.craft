@@ -1,0 +1,230 @@
+// p2_cell.craft — P2.1 demo: the terminal cell model.
+//
+// Exercises cell construction and the two-lane pack/unpack round-trips, the
+// width / wide-char rules (including the width clamp), the sub-cell glyph model
+// (octant / braille / quadrant / eighth-block / ASCII), pen and attribute
+// round-trips through `Color` / `Attr` / `Style`, and the rect + border-glyph
+// helpers. Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use cell = include(../terminal/src/cell.craft);
+use sub = include(../terminal/src/subcell.craft);
+use area = include(../tokens/src/area.craft);
+
+// Labelled check: prints FAIL with the description when `ok` is false.
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+// Option(u8) as a plain integer for equality checks (-1 = None).
+fn opt_u8(o: Option(u8)) -> i64 {
+    return match o {
+        Some(v) => { v as i64 }
+        None => { -1 }
+    };
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+
+    // ---- blank cell -----------------------------------------------------------
+    const blank: cell.Cell = cell.blank_cell();
+    fails = fails + check(cell.unpack_glyph(blank.a) == 32, "blank glyph is space");
+    fails = fails + check(cell.unpack_width(blank.a) == 1, "blank width is 1");
+    fails = fails + check(cell.unpack_attr(blank.a).bits == 0, "blank attr is none");
+    fails = fails + check(blank.b == cell.BLANK_B, "blank lane b is zero");
+    fails = fails + check(cell.unpack_fg(blank.b) == cell.Color.Default, "blank fg is default");
+    fails = fails + check(cell.unpack_bg(blank.b) == cell.Color.Default, "blank bg is default");
+
+    // ---- Color pack / unpack --------------------------------------------------
+    fails = fails + check(cell.pack_color(cell.Color.Default) == 0, "default color packs to 0");
+    fails = fails + check(cell.unpack_color(0) == cell.Color.Default, "0 unpacks to default");
+    fails = fails + check(cell.pack_color(cell.ansi(4)) == (1 << 24) | 4, "ansi(4) packs with ANSI tag");
+    fails = fails + check(cell.unpack_color(cell.pack_color(cell.ansi(4))) == cell.ansi(4), "ansi round-trip");
+    fails = fails + check(cell.unpack_color(cell.pack_color(cell.palette(200))) == cell.palette(200), "palette round-trip");
+    fails = fails + check(cell.unpack_color(cell.pack_color(cell.rgb(0x11, 0x22, 0x33))) == cell.rgb(0x11, 0x22, 0x33), "rgb round-trip");
+    // ansi(20) encodes with the PALETTE tag (Upstream: Color.Ansi uses PackedColor.indexed)
+    fails = fails + check(cell.unpack_color(cell.pack_color(cell.ansi(20))) == cell.palette(20), "ansi(20) unpacks as palette(20)");
+    // hex_color
+    fails = fails + check(cell.hex_color(0x112233) == cell.rgb(0x11, 0x22, 0x33), "hex_color splits channels");
+    fails = fails + check(cell.rgb(1, 2, 3) == cell.Color.Rgb(1, 2, 3), "rgb constructor == Rgb variant");
+
+    // ---- Attr -----------------------------------------------------------------
+    fails = fails + check(cell.ATTR_NONE.bits == 0, "ATTR_NONE is 0");
+    fails = fails + check(cell.ATTR_BOLD.bits == 1, "ATTR_BOLD is 1");
+    fails = fails + check(cell.ATTR_UNDERLINE.bits == 8, "ATTR_UNDERLINE is 8");
+    fails = fails + check(cell.ATTR_OVERLINE.bits == 512, "ATTR_OVERLINE is 512");
+    const combo: cell.Attr = cell.attr_with(cell.ATTR_BOLD, cell.ATTR_ITALIC);
+    fails = fails + check(cell.attr_has(combo, cell.ATTR_BOLD), "attr_has bold");
+    fails = fails + check(cell.attr_has(combo, cell.ATTR_ITALIC), "attr_has italic");
+    fails = fails + check(!cell.attr_has(combo, cell.ATTR_UNDERLINE), "attr_has underline == false");
+    const stripped: cell.Attr = cell.attr_without(combo, cell.ATTR_BOLD);
+    fails = fails + check(!cell.attr_has(stripped, cell.ATTR_BOLD), "attr_without removes bold");
+    fails = fails + check(cell.attr_has(stripped, cell.ATTR_ITALIC), "attr_without keeps italic");
+
+    // ---- Style / Cell round-trip ---------------------------------------------
+    const st: cell.Style = cell.style_full(cell.rgb(0xDE, 0xAD, 0xBE), cell.ansi(2), cell.attr_with(cell.ATTR_BOLD, cell.ATTR_UNDERLINE));
+    var c: cell.Cell = cell.blank_cell();
+    c.a = cell.pack_cell_a(0x2592, st.attr, 1);
+    c.b = cell.pack_cell_b(st.fg, st.bg);
+    const rt: cell.Style = cell.unpack_style(c.a, c.b);
+    fails = fails + check(rt.fg == st.fg, "style fg round-trips");
+    fails = fails + check(rt.bg == st.bg, "style bg round-trips");
+    fails = fails + check(rt.attr.bits == st.attr.bits, "style attr round-trips");
+    fails = fails + check(cell.unpack_glyph(c.a) == 0x2592, "glyph round-trips through lane a");
+
+    // default style helpers
+    fails = fails + check(cell.default_style().fg == cell.Color.Default, "default_style fg");
+    fails = fails + check(cell.style_fg(cell.ansi(1)).bg == cell.Color.Default, "style_fg leaves bg default");
+    fails = fails + check(cell.style_fg_bg(cell.ansi(1), cell.ansi(2)).attr.bits == 0, "style_fg_bg attr none");
+    fails = fails + check(cell.style_full(cell.ansi(1), cell.ansi(2), cell.ATTR_BOLD).attr.bits == cell.ATTR_BOLD.bits, "style_full carries attr");
+
+    // ---- width / wide-char rules ---------------------------------------------
+    // width 1 (narrow), width 2 (wide / CJK), clamp above 2.
+    fails = fails + check(cell.unpack_width(cell.pack_cell_a(0x41, cell.ATTR_NONE, 1)) == 1, "width 1 round-trips");
+    fails = fails + check(cell.unpack_width(cell.pack_cell_a(0x6F22, cell.ATTR_NONE, 2)) == 2, "width 2 (wide) round-trips");
+    fails = fails + check(cell.pack_cell_a(0x6F22, cell.ATTR_NONE, 5) == cell.pack_cell_a(0x6F22, cell.ATTR_NONE, 2), "width 5 clamps to 2");
+    fails = fails + check(cell.unpack_width(cell.pack_cell_a(0x6F22, cell.ATTR_NONE, 3)) == 2, "sentinel width 3 clamps to 2");
+    fails = fails + check(cell.unpack_width(cell.pack_cell_a(0x41, cell.ATTR_NONE, 0)) == 0, "width 0 round-trips");
+    // glyph survives even at wide width
+    fails = fails + check(cell.unpack_glyph(cell.pack_cell_a(0x6F22, cell.ATTR_NONE, 2)) == 0x6F22, "wide glyph preserved");
+
+    // ---- lane a flags (link slot) --------------------------------------------
+    const fa: u64 = cell.pack_cell_a_flags(0x41, cell.ATTR_BOLD, 1, 0x1234);
+    fails = fails + check(cell.unpack_flags(fa) == 0x1234, "flags round-trip");
+    fails = fails + check(cell.unpack_glyph(fa) == 0x41, "flags do not clobber glyph");
+    fails = fails + check(cell.unpack_attr(fa).bits == cell.ATTR_BOLD.bits, "flags do not clobber attr");
+    fails = fails + check(cell.unpack_width(fa) == 1, "flags do not clobber width");
+    fails = fails + check(cell.unpack_flags(cell.pack_cell_a_flags(0x41, cell.ATTR_NONE, 1, 0x4000)) == 0, "flags mask to 14 bits");
+
+    // ---- pooled glyph helpers --------------------------------------------------
+    fails = fails + check(!cell.is_pooled_glyph(0x41), "plain glyph not pooled");
+    fails = fails + check(cell.is_pooled_glyph(0x8000_0041), "top-bit glyph is pooled");
+    fails = fails + check(cell.pooled_glyph_index(0x8000_0041) == 0x41, "pooled index strips pool bit");
+
+    // ---- sub-cell: octant / braille / quadrant / eighth ----------------------
+    // octant <-> mask round-trips for every mask
+    var oct_fail: u32 = 0;
+    var m: u32 = 0;
+    while m < 256 {
+        const scalar: u32 = sub.octant_char(m as u8);
+        match sub.octant_mask(scalar) {
+            Some(back) => {
+                if (back as u32) != m {
+                    oct_fail = oct_fail + 1;
+                }
+            }
+            None => {
+                oct_fail = oct_fail + 1;
+            }
+        }
+        m = m + 1;
+    }
+    fails = fails + check(oct_fail == 0, "octant_char/octant_mask round-trip all 256 masks");
+
+    // braille <-> mask round-trips
+    var br_fail: u32 = 0;
+    var b: u32 = 0;
+    while b < 256 {
+        const sc: u32 = sub.braille_char(b as u8);
+        match sub.braille_mask(sc) {
+            Some(back) => {
+                if (back as u32) != b {
+                    br_fail = br_fail + 1;
+                }
+            }
+            None => {
+                br_fail = br_fail + 1;
+            }
+        }
+        b = b + 1;
+    }
+    fails = fails + check(br_fail == 0, "braille_char/braille_mask round-trip all 256 masks");
+    fails = fails + check(sub.braille_char(0) == 0x2800, "braille mask 0 -> U+2800");
+    fails = fails + check(opt_u8(sub.braille_mask(0x2800)) == 0, "U+2800 -> mask 0");
+    fails = fails + check(opt_u8(sub.braille_mask(0x27FF)) == -1, "U+27FF -> None");
+    fails = fails + check(opt_u8(sub.braille_mask(0x2900)) == -1, "U+2900 -> None");
+
+    // octant + braille drawing paths agree on the chosen scalar
+    fails = fails + check(sub.dots_char(sub.Glyphs.Octant, 0x2A, false) == sub.octant_char(0x2A), "dots_char octant path");
+    fails = fails + check(sub.dots_char(sub.Glyphs.Octant, 0x2A, true) == sub.braille_char(0x2A), "dots_char braille path");
+    fails = fails + check(sub.dots_char(sub.Glyphs.Block, 0xFF, false) == 0x2588, "dots_char block full -> U+2588");
+    fails = fails + check(sub.dots_char(sub.Glyphs.Ascii, 0xFF, false) == 0x23, "dots_char ascii full -> '#'");
+    fails = fails + check(sub.dots_char(sub.Glyphs.Ascii, 0x00, false) == 0x20, "dots_char ascii empty -> space");
+
+    // quadrant rounds one-dot lines to a visible block
+    fails = fails + check(sub.quadrant_char(0x01) == sub.quadrant_char(0x05), "quadrant one-dot visible (bit0 ~ bit2)");
+    fails = fails + check(sub.quadrant_char(0x00) == 0x20, "quadrant empty -> space");
+
+    // eighth blocks
+    fails = fails + check(sub.eighth_v_char(sub.Glyphs.Octant, 0) == 0x20, "eighth_v 0 -> space");
+    fails = fails + check(sub.eighth_v_char(sub.Glyphs.Octant, 8) == 0x2588, "eighth_v 8 -> full block");
+    fails = fails + check(sub.eighth_v_char(sub.Glyphs.Octant, 20) == 0x2588, "eighth_v >8 clamps to full");
+    fails = fails + check(sub.eighth_h_char(sub.Glyphs.Octant, 0) == 0x20, "eighth_h 0 -> space");
+    fails = fails + check(sub.eighth_h_char(sub.Glyphs.Octant, 8) == 0x2588, "eighth_h 8 -> full block");
+    fails = fails + check(sub.eighth_v_char(sub.Glyphs.Ascii, 8) == 0x23, "eighth_v ascii full -> #");
+    fails = fails + check(sub.eighth_h_char(sub.Glyphs.Ascii, 8) == 0x3d, "eighth_h ascii full -> =");
+
+    // "attach" a sub-cell glyph to a cell lane and "detach" it again
+    var sub_cell: cell.Cell = cell.blank_cell();
+    sub_cell.a = cell.pack_cell_a(sub.octant_char(0b00000001), cell.ATTR_NONE, 1);
+    fails = fails + check(cell.unpack_glyph(sub_cell.a) == sub.octant_char(0b00000001), "octant glyph attaches to a cell lane");
+
+    // ---- glyphs naming / selection -------------------------------------------
+    match sub.glyphs_named("octant") {
+        Some(g) => { fails = fails + check(g == sub.Glyphs.Octant, "glyphs_named octant"); }
+        None => { fails = fails + 1; io.println("FAIL: glyphs_named octant returned None"); }
+    }
+    match sub.glyphs_named("BLOCK") {
+        Some(g) => { fails = fails + check(g == sub.Glyphs.Block, "glyphs_named BLOCK (case-insensitive)"); }
+        None => { fails = fails + 1; io.println("FAIL: glyphs_named BLOCK returned None"); }
+    }
+    match sub.glyphs_named("nonsense") {
+        Some(_) => { fails = fails + 1; io.println("FAIL: glyphs_named nonsense returned Some"); }
+        None => {}
+    }
+    fails = fails + check(sub.glyphs_for("ascii", "") == sub.Glyphs.Ascii, "glyphs_for override wins");
+    fails = fails + check(sub.glyphs_for("", "xterm-kitty") == sub.Glyphs.Octant, "glyphs_for kitty -> octant");
+    fails = fails + check(sub.glyphs_for("", "xterm") == sub.Glyphs.Block, "glyphs_for unknown -> block");
+    fails = fails + check(sub.glyphs_for("", "") == sub.Glyphs.Block, "glyphs_for empty -> block");
+
+    // ---- rect helpers ----------------------------------------------------------
+    const r: area.Area = cell.rect(2, 3, 10, 4);
+    fails = fails + check(r.x == 2 && r.y == 3 && r.w == 10 && r.h == 4, "rect fields");
+    fails = fails + check(cell.rect_contains(r, 2, 3), "rect contains top-left");
+    fails = fails + check(cell.rect_contains(r, 11, 6), "rect contains bottom-right");
+    fails = fails + check(!cell.rect_contains(r, 1, 3), "rect excludes left of origin");
+    fails = fails + check(!cell.rect_contains(r, 12, 3), "rect excludes past right edge");
+    fails = fails + check(cell.rect_empty(cell.rect(0, 0, 0, 5)), "rect_empty zero width");
+    const ra: area.Area = cell.rect(0, 0, 10, 10);
+    const rb: area.Area = cell.rect(5, 5, 10, 10);
+    const inter: area.Area = cell.rect_intersect(ra, rb);
+    fails = fails + check(inter.x == 5 && inter.y == 5 && inter.w == 5 && inter.h == 5, "rect_intersect overlap");
+    const rc: area.Area = cell.rect(100, 100, 5, 5);
+    fails = fails + check(cell.rect_empty(cell.rect_intersect(ra, rc)), "rect_intersect disjoint is empty");
+    // clamp to u16 range
+    fails = fails + check(cell.rect(0, 0, 70000, 1).w == 65535, "rect clamps w to u16");
+
+    // ---- border glyphs ----------------------------------------------------------
+    const bs: cell.BorderGlyphs = cell.border_glyphs(cell.Border.Single);
+    fails = fails + check(bs.top_left == 0x250c && bs.bottom_right == 0x2518, "single border corners");
+    fails = fails + check(bs.horizontal == 0x2500 && bs.vertical == 0x2502, "single border lines");
+    const br: cell.BorderGlyphs = cell.border_glyphs(cell.Border.Rounded);
+    fails = fails + check(br.top_left == 0x256d && br.bottom_right == 0x256f, "rounded border corners");
+    const bd: cell.BorderGlyphs = cell.border_glyphs(cell.Border.Double);
+    fails = fails + check(bd.top_left == 0x2554 && bd.cross == 0x256c, "double border corners/cross");
+    const bt: cell.BorderGlyphs = cell.border_glyphs(cell.Border.Thick);
+    fails = fails + check(bt.top_left == 0x250f && bt.horizontal == 0x2501, "thick border corners/lines");
+
+    // ---- verdict ------------------------------------------------------------------
+    if fails != 0 {
+        io.println(fails, "check(s) FAILED");
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

@@ -1,0 +1,802 @@
+// tree.craft — Phase-14 kit tree widget (task P14.2).
+//
+// Port of the Claw `tea` plugin tree component (../claw/plugins/tea/tea_tree.c)
+// into the Craft kit idiom: a collapsible node forest whose flattened visible
+// rows ride `vlist.VList` (the Fenwick virtualized list) so rendering only
+// touches the viewport window, plus retained cursor/selection state, key
+// routing, and a declaration builder that composes the P8 `View<Msg>` builder
+// (src/view.craft) and the leaf emitters (src/leaves.craft).
+//
+// Semantics kept from tea:
+//   * flatten — pre-order: a node is visible when its parent chain is expanded;
+//     an expanded node's children follow it at depth+1 (tea `flatten`).
+//   * rebuild — `rows = max(1, height - showHelp)`; an empty tree zeroes the
+//     cursor and offset; otherwise the cursor clamps into `0..nv-1`, and the
+//     offset only moves when the cursor leaves the window: up to the cursor
+//     when above, `cursor - rows + 1` when below, then clamped to
+//     `max(0, nv - rows)` (tea `tree_rebuild`).
+//   * keys — Up/`k` and Down/`j` step one visible row; PageUp/`b` and
+//     PageDown/`f`/Space step one viewport; Home/`g` and End/`G` jump to the
+//     first/last row; Right/`l` expands, Left/`h` collapses, Enter activates
+//     (tea `tree_update`; Enter's tea toggle becomes the activate dispatch —
+//     see the deviations below).
+//   * methods — `setNodes`/`setSize`/`toggle`/`open`/`close`/`selected`/
+//     `visible` map to `clear`+`add`/`set_size`/`toggle`/`open`/`close`/
+//     `cursor_label`/`row_count`.
+//   * glyphs — tea's defaults: open `▼`, closed `▶`, cursor `→`, indent two
+//     spaces; a leaf's mark is a space.
+//   * insertion order — children keep insertion order (no sorting anywhere).
+//
+// Deviations from tea (recorded in examples/tui/PORT-PLAN.md under P14.2):
+//   * tea's tree is a C struct over a `props` value map; this is a pub struct
+//     with public fields and plain methods (the P14.1 precedent). tea's
+//     `TeaCmd *` return becomes the `TreeMsg` enum a Craft caller folds into
+//     its own `Msg` type — Enter dispatches `TreeMsg.Activated(node)` instead
+//     of tea's toggle-in-place (the task's "enter activates" rule); the
+//     `toggle`/`open`/`close` methods keep tea's toggle semantics for callers
+//     that want them.
+//   * tea keeps one flat `Vis` array rebuilt per key; here the flattened rows
+//     ride `vlist.VList` (one height-1 row per visible node) so the viewport
+//     window comes from `visible_range`/`seek` and the module shares the P10.3
+//     virtualization substrate. The rebuild is still O(visible) per key, like
+//     tea's.
+//   * tea's node model is `{ label, open, children }` over a TeaValue tree;
+//     here `TreeNode` carries `label`, `depth`, `parent`, `expanded`,
+//     `focusable` and `children`, and the tree is a forest (`add(parent,
+//     label)` with `NO_PARENT` for a top-level node) — tea's single-root model
+//     is the one-top-level-node case. Labels are borrowed `str` fields (the
+//     src/kit precedent); children are `u64` ids.
+//   * tea has no focusable notion: every row takes the cursor. `focusable`
+//     gates cursor movement here — Up/Down/Home/End/Page step to the nearest
+//     focusable row in that direction and stop when there is none; `move_to`
+//     places the cursor programmatically without the gate.
+//   * tea's `selected()` returns the label under the cursor; here the cursor
+//     is `cursor` and the committed row is `selected` (Enter commits
+//     `selected = cursor` and reports `Activated`), so "selection" and
+//     "cursor" are both present. `cursor_label` keeps tea's `selected()`
+//     reading.
+//   * tea emits raw SGR per glyph; the builder emits theme pens through
+//     `leaves.text` (the P14.1 precedent): cursor and root rows take
+//     `theme.accent` (cursor also bold), other rows `theme.quiet`. tea's
+//     non-cursor row prefix is three columns against the cursor's two — the
+//     builder aligns both to two.
+//
+// The public API follows tea's names where Craft allows; see PORT-PLAN.md P14.2.
+
+use vec = include(std/vec.craft);
+use text = include(std/str.craft);
+use vlist = include(../vlist.craft);
+use sty = include(../style.craft);
+use theme = include(../theme.craft);
+use view = include(../view.craft);
+use leaves = include(../leaves.craft);
+use commands = include(../commands.craft);
+use keys = include(../../tokens/src/keys.craft);
+use esc = include(../../terminal/src/escape.craft);
+
+// ---- constants ------------------------------------------------------------------------
+
+/// Parent slot of a top-level node (tea has one root; a forest marks the roots
+/// with this sentinel).
+pub const NO_PARENT: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+// Vim-style aliases and the page/home/end keys the tree listens for, next to
+// the `KEY_*` codes in packages/tokens/src/keys.craft.
+const CODE_SPACE: u32 = 32; // ' '
+const CODE_B: u32 = 98; // 'b' (page up)
+const CODE_F: u32 = 102; // 'f' (page down)
+const CODE_G: u32 = 103; // 'g' (home)
+const CODE_UPPER_G: u32 = 71; // 'G' (end)
+const CODE_H: u32 = 104; // 'h' (collapse)
+const CODE_J: u32 = 106; // 'j' (down)
+const CODE_K: u32 = 107; // 'k' (up)
+const CODE_L: u32 = 108; // 'l' (expand)
+
+// ---- node model ----------------------------------------------------------------------------
+
+/// One tree node: `label`, `depth` (0 at the top level), `parent`, the
+/// `expanded` flag, whether cursor movement may land on it (`focusable`), and
+/// `children` in insertion order.
+pub struct TreeNode {
+    pub label: str,
+    pub depth: u64,
+    pub parent: u64,
+    pub expanded: bool,
+    pub focusable: bool,
+    pub children: vec.Vec(u64),
+}
+
+/// Builds a node with `tree_node`'s defaults: `depth` 0, no `parent`,
+/// collapsed, focusable, childless. `Tree.add` and `Tree.add_node` overwrite
+/// `depth`/`parent` on attach.
+pub fn tree_node(label: str) -> TreeNode {
+    return TreeNode {
+        label: label,
+        depth: 0,
+        parent: NO_PARENT,
+        expanded: false,
+        focusable: true,
+        children: vec.Vec(u64).new(),
+    };
+}
+
+// ---- tree ----------------------------------------------------------------------------------
+
+/// Retained collapsible tree. `nodes` is the arena (`u64` ids), `flat` the
+/// pre-order list of visible row ids (the flattened rows), and `rows` the
+/// Fenwick `vlist.VList` those rows ride on (one height-1 row each), which
+/// supplies the viewport window (`visible_range`), seek and totals. `cursor`
+/// is the highlighted row, `selected` the committed row (Enter commits it),
+/// `offset` the first visible row tea's `tree_rebuild` computes, and
+/// `width`/`height`/`show_help` size the viewport.
+pub struct Tree {
+    pub nodes: vec.Vec(TreeNode),
+    pub flat: vec.Vec(u64),
+    pub rows: vlist.VList,
+    pub cursor: u64,
+    pub selected: u64,
+    pub offset: u64,
+    pub width: u64,
+    pub height: u64,
+    pub show_help: bool,
+    pub focused: bool,
+    pub open_char: str,
+    pub closed_char: str,
+    pub cursor_char: str,
+    pub indent: str,
+}
+
+/// Builds an empty tree with tea's `tree_init` defaults: 40x12, help line on,
+/// `▼`/`▶`/`→` glyphs, two-space indent, cursor and selection on row 0.
+pub fn tree() -> Tree {
+    return Tree {
+        nodes: vec.Vec(TreeNode).new(),
+        flat: vec.Vec(u64).new(),
+        rows: vlist.VList.new(16),
+        cursor: 0,
+        selected: 0,
+        offset: 0,
+        width: 40,
+        height: 12,
+        show_help: true,
+        focused: false,
+        open_char: "▼",
+        closed_char: "▶",
+        cursor_char: "→",
+        indent: "  ",
+    };
+}
+
+/// What one handled key means to the caller, the tea `TeaCmd *` slot made
+/// concrete: a Craft app folds it into its own `Msg` type (the P14.1 pattern).
+pub enum TreeMsg {
+    /// The key was not handled, or handling changed nothing.
+    None,
+    /// The cursor moved (Up/Down/Page/Home/End).
+    Moved,
+    /// `node` expanded (Right/`l`).
+    Expanded(u64),
+    /// `node` collapsed (Left/`h`).
+    Collapsed(u64),
+    /// Enter activated the cursor's `node`; `selected` now points at it.
+    Activated(u64),
+}
+
+// ---- construction ----------------------------------------------------------------------------
+
+/// Clears the forest, the flattened rows and the Fenwick list, and resets the
+/// cursor/selection/offset (tea's `setNodes` reset, minus the new root). The
+/// size, glyphs and help flag are kept.
+pub fn Tree.clear(self: ^Tree) {
+    self.nodes.clear();
+    self.flat.clear();
+    self.rows.clear();
+    self.cursor = 0;
+    self.selected = 0;
+    self.offset = 0;
+}
+
+/// Appends a child of `parent` (`NO_PARENT` for a top-level node) with
+/// `tree_node`'s defaults, then rebuilds. Returns the new node id, or
+/// `NO_PARENT` when `parent` is not an existing node.
+pub fn Tree.add(self: ^Tree, parent: u64, label: str) -> u64 {
+    var node: TreeNode = tree_node(label);
+    if parent != NO_PARENT {
+        if parent >= self.nodes.len() as u64 {
+            return NO_PARENT;
+        }
+        node.depth = self.nodes.get_ref(parent as usize).depth + 1;
+    }
+    node.parent = parent;
+    self.nodes.push(node);
+    if parent != NO_PARENT {
+        const pm: mut(_, TreeNode) = self.nodes.get_mut(parent as usize);
+        pm.children.push(self.nodes.len() as u64 - 1);
+    }
+    self.rebuild();
+    return self.nodes.len() as u64 - 1;
+}
+
+/// Attaches a caller-built node under `parent` (`NO_PARENT` for a top-level
+/// node), overwriting its `depth`/`parent` from the arena position, then
+/// rebuilds. Returns the new node id, or `NO_PARENT` for a bad parent.
+pub fn Tree.add_node(self: ^Tree, parent: u64, node: TreeNode) -> u64 {
+    var depth: u64 = 0;
+    if parent != NO_PARENT {
+        if parent >= self.nodes.len() as u64 {
+            return NO_PARENT;
+        }
+        depth = self.nodes.get_ref(parent as usize).depth + 1;
+    }
+    var attached: TreeNode = TreeNode {
+        label: node.label,
+        depth: depth,
+        parent: parent,
+        expanded: node.expanded,
+        focusable: node.focusable,
+        children: node.children.clone(),
+    };
+    self.nodes.push(attached);
+    if parent != NO_PARENT {
+        const pm: mut(_, TreeNode) = self.nodes.get_mut(parent as usize);
+        pm.children.push(self.nodes.len() as u64 - 1);
+    }
+    self.rebuild();
+    return self.nodes.len() as u64 - 1;
+}
+
+// ---- rebuild -------------------------------------------------------------------------------
+
+/// Viewport row count: `height` minus the help line when shown, never below 1
+/// (tea's `rows`).
+pub fn Tree.viewport_rows(self: ref(Tree)) -> u64 {
+    var r: u64 = self.height;
+    if self.show_help && r > 0 {
+        r = r - 1;
+    }
+    if r < 1 {
+        return 1;
+    }
+    return r;
+}
+
+/// Re-flattens the visible rows into `flat` (pre-order, children in insertion
+/// order), re-seeds the Fenwick list with one height-1 row per visible node,
+/// and applies tea's `tree_rebuild` cursor and offset fixups. O(visible nodes),
+/// like tea's rebuild-per-key.
+pub fn Tree.rebuild(self: ^Tree) {
+    self.flat.clear();
+    // Pre-order DFS over an explicit stack; children push in reverse so the
+    // first child pops first (insertion order is kept).
+    if self.nodes.len() > 0 {
+        var stack: vec.Vec(u64) = vec.Vec(u64).new();
+        stack.push(0);
+        while stack.len() > 0 {
+            const top: usize = stack.len() - 1;
+            const id: u64 = stack.get(top);
+            stack.truncate(top);
+            self.flat.push(id);
+            const node: ref(TreeNode) = self.nodes.get_ref(id as usize);
+            if node.expanded {
+                var i: usize = node.children.len();
+                while i > 0 {
+                    i = i - 1;
+                    const child: u64 = node.children.get(i);
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    // One height-1 Fenwick row per visible node.
+    self.rows.clear();
+    var i: usize = 0;
+    while i < self.flat.len() {
+        const _ok: bool = self.rows.push(1);
+        i = i + 1;
+    }
+    const nv: u64 = self.flat.len() as u64;
+    if nv == 0 {
+        self.cursor = 0;
+        self.selected = 0;
+        self.offset = 0;
+        return;
+    }
+    if self.cursor >= nv {
+        self.cursor = nv - 1;
+    }
+    if self.selected >= nv {
+        self.selected = nv - 1;
+    }
+    // tea's tree_rebuild: the offset only moves when the cursor leaves the
+    // window; up to the cursor above, cursor - rows + 1 below.
+    if self.cursor < self.offset {
+        self.offset = self.cursor;
+    } else if self.cursor >= self.offset + self.viewport_rows() {
+        self.offset = self.cursor - self.viewport_rows() + 1;
+    }
+    var max_off: u64 = 0;
+    if nv > self.viewport_rows() {
+        max_off = nv - self.viewport_rows();
+    }
+    if self.offset > max_off {
+        self.offset = max_off;
+    }
+    // Mirror the offset into the Fenwick list so `visible_range` windows the
+    // same rows (unit row heights make the y offset the row index).
+    self.rows.scroll_to(self.offset as i64, self.viewport_rows() as i64);
+}
+
+/// Sets width and height (each at least 1) and rebuilds; returns the cursor,
+/// mirroring tea's `setSize`.
+pub fn Tree.set_size(self: ^Tree, width: u64, height: u64) -> u64 {
+    if width < 1 {
+        self.width = 1;
+    } else {
+        self.width = width;
+    }
+    if height < 1 {
+        self.height = 1;
+    } else {
+        self.height = height;
+    }
+    self.rebuild();
+    return self.cursor;
+}
+
+// ---- cursor and selection ----------------------------------------------------------------------
+
+/// The node id under `row`, or `None` when the row is out of range.
+pub fn Tree.node_at(self: ref(Tree), row: u64) -> Option(u64) {
+    if row >= self.flat.len() as u64 {
+        return Option.None;
+    }
+    return Option.Some(self.flat.get(row as usize));
+}
+
+/// The node id under the cursor (tea's `current`).
+pub fn Tree.cursor_node(self: ref(Tree)) -> Option(u64) {
+    return self.node_at(self.cursor);
+}
+
+/// The node id under `selected`, or `None` when out of range.
+pub fn Tree.selected_node(self: ref(Tree)) -> Option(u64) {
+    return self.node_at(self.selected);
+}
+
+/// The label under `row`, or the empty string when out of range.
+pub fn Tree.label_at(a: lifetime, self: ref(a, Tree), row: u64) -> str(a) {
+    match self.node_at(row) {
+        None => {
+            return "";
+        },
+        Some(id) => {
+            return self.nodes.get_ref(id as usize).label;
+        },
+    }
+}
+
+/// The label under the cursor (tea's `selected` method payload).
+pub fn Tree.cursor_label(a: lifetime, self: ref(a, Tree)) -> str(a) {
+    return self.label_at(self.cursor);
+}
+
+/// Number of visible rows (tea's `visible` method).
+pub fn Tree.row_count(self: ref(Tree)) -> u64 {
+    return self.flat.len() as u64;
+}
+
+/// The `(first, end)` visible-row window the Fenwick list reports for the
+/// current viewport (`visible_range` with no overscan).
+pub fn Tree.window(self: ref(Tree)) -> (u64, u64) {
+    const wr: vlist.VisibleRange = self.rows.visible_range(self.viewport_rows() as i64, 0);
+    return (wr.first, wr.end);
+}
+
+/// Moves the cursor to `row` (clamped into `0..row_count-1`) and rebuilds;
+/// returns whether the cursor moved. Programmatic placement — the `focusable`
+/// gate does not apply.
+pub fn Tree.move_to(self: ^Tree, row: u64) -> bool {
+    const nv: u64 = self.flat.len() as u64;
+    if nv == 0 {
+        return false;
+    }
+    var target: u64 = row;
+    if target >= nv {
+        target = nv - 1;
+    }
+    if target == self.cursor {
+        return false;
+    }
+    self.cursor = target;
+    self.rebuild();
+    return true;
+}
+
+/// Moves the cursor by `delta` visible rows toward the nearest focusable row
+/// (tea's `move`: cursor += delta, clamped, then rebuilt) and returns whether
+/// it moved. A `delta` of 0 never moves; when no focusable row lies in the
+/// step's direction the cursor stays.
+pub fn Tree.move(self: ^Tree, delta: i64) -> bool {
+    if delta == 0 {
+        return false;
+    }
+    const nv: u64 = self.flat.len() as u64;
+    if nv == 0 {
+        return false;
+    }
+    var c: u64 = self.cursor;
+    if c >= nv {
+        c = nv - 1;
+    }
+    // tea: cursor += delta, clamped into 0..nv-1.
+    var target: u64 = c;
+    if delta > 0 {
+        const d: u64 = delta as u64;
+        if d >= nv - c {
+            target = nv - 1;
+        } else {
+            target = c + d;
+        }
+    } else {
+        // Craft arithmetic wraps, so `0 - I64_MIN` lands on the magnitude's
+        // two's-complement bit pattern — the same value `as u64` wants.
+        const m: u64 = (0 - delta) as u64;
+        if m >= c + 1 {
+            target = 0;
+        } else {
+            target = c - m;
+        }
+    }
+    const step: i64 = if delta > 0 { 1 } else { 0 - 1 };
+    match tree_scan_focusable(self, target as i64, step) {
+        None => {
+            return false;
+        },
+        Some(row) => {
+            if row == self.cursor {
+                return false;
+            }
+            self.cursor = row;
+            self.rebuild();
+            return true;
+        },
+    }
+}
+
+/// Moves the cursor to the first focusable row (tea's Home/`g`); returns
+/// whether it moved.
+pub fn Tree.goto_first(self: ^Tree) -> bool {
+    if self.flat.len() == 0 {
+        return false;
+    }
+    match tree_scan_focusable(self, 0, 1) {
+        None => {
+            return false;
+        },
+        Some(row) => {
+            if row == self.cursor {
+                return false;
+            }
+            self.cursor = row;
+            self.rebuild();
+            return true;
+        },
+    }
+}
+
+/// Moves the cursor to the last focusable row (tea's End/`G`); returns whether
+/// it moved.
+pub fn Tree.goto_last(self: ^Tree) -> bool {
+    const nv: u64 = self.flat.len() as u64;
+    if nv == 0 {
+        return false;
+    }
+    match tree_scan_focusable(self, (nv - 1) as i64, 0 - 1) {
+        None => {
+            return false;
+        },
+        Some(row) => {
+            if row == self.cursor {
+                return false;
+            }
+            self.cursor = row;
+            self.rebuild();
+            return true;
+        },
+    }
+}
+
+/// Moves the committed selection to `row` (clamped); returns whether it moved.
+/// The cursor is unaffected — selection moves with Enter or this call.
+pub fn Tree.select(self: ^Tree, row: u64) -> bool {
+    const nv: u64 = self.flat.len() as u64;
+    if nv == 0 {
+        return false;
+    }
+    var target: u64 = row;
+    if target >= nv {
+        target = nv - 1;
+    }
+    if self.selected == target {
+        return false;
+    }
+    self.selected = target;
+    return true;
+}
+
+// ---- expand / collapse ------------------------------------------------------------------------
+
+/// Sets `node`'s expansion to `want`; returns false when the node is unknown,
+/// childless (tea's `c->n` guard) or already in that state. Rebuilds on change.
+fn tree_set_expanded(t: ^Tree, id: u64, want: bool) -> bool {
+    if id >= t.nodes.len() as u64 {
+        return false;
+    }
+    const nm: mut(_, TreeNode) = t.nodes.get_mut(id as usize);
+    if nm.children.len() == 0 {
+        return false;
+    }
+    if nm.expanded == want {
+        return false;
+    }
+    nm.expanded = want;
+    t.rebuild();
+    return true;
+}
+
+/// The first focusable row at or after `from`, scanning by `step` (+1/-1), or
+/// `None` when the scan leaves the flat list without a hit.
+fn tree_scan_focusable(t: ^Tree, from: i64, step: i64) -> Option(u64) {
+    const n: i64 = t.flat.len() as i64;
+    var i: i64 = from;
+    while i >= 0 && i < n {
+        const row: u64 = i as u64;
+        const node_id: u64 = t.flat.get(row as usize);
+        if t.nodes.get_ref(node_id as usize).focusable {
+            return Option.Some(row);
+        }
+        i = i + step;
+    }
+    return Option.None;
+}
+
+/// Expands `node` (tea's `open` method); returns whether anything changed.
+pub fn Tree.expand(self: ^Tree, id: u64) -> bool {
+    return tree_set_expanded(self, id, true);
+}
+
+/// Collapses `node` (tea's `close` method); returns whether anything changed.
+pub fn Tree.collapse(self: ^Tree, id: u64) -> bool {
+    return tree_set_expanded(self, id, false);
+}
+
+/// Flips the cursor node's expansion (tea's `toggle` method); returns whether
+/// anything changed. Leaves never change.
+pub fn Tree.toggle(self: ^Tree) -> bool {
+    match self.cursor_node() {
+        None => {
+            return false;
+        },
+        Some(id) => {
+            const was: bool = self.nodes.get_ref(id as usize).expanded;
+            return tree_set_expanded(self, id, !was);
+        },
+    }
+}
+
+/// Expands the cursor node (tea's `open`); returns whether anything changed.
+pub fn Tree.open(self: ^Tree) -> bool {
+    match self.cursor_node() {
+        None => {
+            return false;
+        },
+        Some(id) => {
+            return tree_set_expanded(self, id, true);
+        },
+    }
+}
+
+/// Collapses the cursor node (tea's `close`); returns whether anything
+/// changed.
+pub fn Tree.close(self: ^Tree) -> bool {
+    match self.cursor_node() {
+        None => {
+            return false;
+        },
+        Some(id) => {
+            return tree_set_expanded(self, id, false);
+        },
+    }
+}
+
+// ---- activation and keys ------------------------------------------------------------------------
+
+/// Commits the cursor row as `selected` and reports `Activated(node)` — the
+/// tea Enter arm's dispatch point (tea toggles in place; the Craft caller
+/// folds this into its own `Msg`). `None` on an empty tree.
+pub fn Tree.activate(self: ^Tree) -> TreeMsg {
+    match self.cursor_node() {
+        None => {
+            return TreeMsg.None;
+        },
+        Some(id) => {
+            self.selected = self.cursor;
+            return TreeMsg.Activated(id);
+        },
+    }
+}
+
+/// Routes one event (tea's `tree_update`): Up/`k` and Down/`j` step the cursor
+/// over visible rows, PageUp/`b` and PageDown/`f`/Space step a viewport,
+/// Home/`g` and End/`G` jump to the first/last focusable row, Right/`l`
+/// expands and Left/`h` collapses the cursor node, and Enter activates it.
+/// Returns the `TreeMsg` the key produced; key releases never match.
+pub fn Tree.handle_key(self: ^Tree, ev: esc.Event) -> TreeMsg {
+    if commands.matches_chord(commands.chord(keys.KEY_UP, 0), ev)
+        || commands.matches_chord(commands.chord(CODE_K, 0), ev) {
+        return tree_move_msg(self, 0 - 1);
+    }
+    if commands.matches_chord(commands.chord(keys.KEY_DOWN, 0), ev)
+        || commands.matches_chord(commands.chord(CODE_J, 0), ev) {
+        return tree_move_msg(self, 1);
+    }
+    if commands.matches_chord(commands.chord(keys.KEY_PAGE_UP, 0), ev)
+        || commands.matches_chord(commands.chord(CODE_B, 0), ev) {
+        const r: i64 = self.viewport_rows() as i64;
+        return tree_move_msg(self, 0 - r);
+    }
+    if commands.matches_chord(commands.chord(keys.KEY_PAGE_DOWN, 0), ev)
+        || commands.matches_chord(commands.chord(CODE_F, 0), ev)
+        || commands.matches_chord(commands.chord(CODE_SPACE, 0), ev) {
+        const r: i64 = self.viewport_rows() as i64;
+        return tree_move_msg(self, r);
+    }
+    if commands.matches_chord(commands.chord(keys.KEY_HOME, 0), ev)
+        || commands.matches_chord(commands.chord(CODE_G, 0), ev) {
+        if self.goto_first() {
+            return TreeMsg.Moved;
+        }
+        return TreeMsg.None;
+    }
+    if commands.matches_chord(commands.chord(keys.KEY_END, 0), ev)
+        || commands.matches_chord(commands.chord(CODE_UPPER_G, 0), ev) {
+        if self.goto_last() {
+            return TreeMsg.Moved;
+        }
+        return TreeMsg.None;
+    }
+    if commands.matches_chord(commands.chord(keys.KEY_ENTER, 0), ev) {
+        return self.activate();
+    }
+    if commands.matches_chord(commands.chord(keys.KEY_RIGHT, 0), ev)
+        || commands.matches_chord(commands.chord(CODE_L, 0), ev) {
+        match self.cursor_node() {
+            None => {
+                return TreeMsg.None;
+            },
+            Some(id) => {
+                if self.expand(id) {
+                    return TreeMsg.Expanded(id);
+                }
+                return TreeMsg.None;
+            },
+        }
+    }
+    if commands.matches_chord(commands.chord(keys.KEY_LEFT, 0), ev)
+        || commands.matches_chord(commands.chord(CODE_H, 0), ev) {
+        match self.cursor_node() {
+            None => {
+                return TreeMsg.None;
+            },
+            Some(id) => {
+                if self.collapse(id) {
+                    return TreeMsg.Collapsed(id);
+                }
+                return TreeMsg.None;
+            },
+        }
+    }
+    return TreeMsg.None;
+}
+
+/// Moves by `delta` and wraps the result as `TreeMsg.Moved`/`None` (the
+/// handle_key move arms).
+fn tree_move_msg(t: ^Tree, delta: i64) -> TreeMsg {
+    if t.move(delta) {
+        return TreeMsg.Moved;
+    }
+    return TreeMsg.None;
+}
+
+// ---- rendering -------------------------------------------------------------------------------
+
+/// The rendered text of visible row `row`: the cursor prefix (`→ ` on the
+/// cursor row, two spaces elsewhere so columns align), `indent` repeated per
+/// depth, the expander glyph (`▼`/`▶` for a node with children, a space for a
+/// leaf), a space, and the label (tea's `tree_view` line). Empty when `row` is
+/// out of range.
+pub fn tree_row_text(t: ref(Tree), row: u64) -> text.String {
+    var out: text.String = text.String.new();
+    if row >= t.flat.len() as u64 {
+        return out;
+    }
+    const node_id: u64 = t.flat.get(row as usize);
+    const node: ref(TreeNode) = t.nodes.get_ref(node_id as usize);
+    if row == t.cursor {
+        out.push_str(t.cursor_char);
+        out.push_str(" ");
+    } else {
+        out.push_str("  ");
+    }
+    var d: u64 = 0;
+    while d < node.depth {
+        out.push_str(t.indent);
+        d = d + 1;
+    }
+    if node.children.len() > 0 {
+        if node.expanded {
+            out.push_str(t.open_char);
+        } else {
+            out.push_str(t.closed_char);
+        }
+    } else {
+        out.push_str(" ");
+    }
+    out.push_str(" ");
+    out.push_str(node.label);
+    return out;
+}
+
+/// The ink for visible row `row`: `theme.accent` for the cursor row and root
+/// rows (tea's `selectedStyle`/`rootStyle`), `theme.quiet` otherwise (tea's
+/// `nodeStyle`). The cursor row additionally renders bold at the call site.
+pub fn tree_pen(is_cursor: bool, depth: u64, th: theme.Theme) -> sty.InkPen {
+    if is_cursor || depth == 0 {
+        return th.accent;
+    }
+    return th.quiet;
+}
+
+/// Emits the tree as a keyed column holding one keyed row per visible row in
+/// the current `visible_range` window (the virtualized slice — rows outside it
+/// are not declared). Each row is one text leaf: cursor prefix, per-depth
+/// indent, expander glyph and label, inked by `tree_pen` (bold on the cursor
+/// row). The cursor row is the selected, focusable one. Returns the column's
+/// close `ViewErr`.
+pub fn tree_rows(
+    M: type,
+    v: ^view.View(M),
+    key: str,
+    t: ref(Tree),
+) -> view.ViewErr {
+    var cb: sty.Box = sty.Box.hug();
+    cb.focusable = t.focused;
+    const col: view.Group = v.open_col_keyed(key, cb);
+    const wr: vlist.VisibleRange = t.rows.visible_range(t.viewport_rows() as i64, 0);
+    var row: u64 = wr.first;
+    while row < wr.end {
+        const sc: view.IdScope = v.push_index(row);
+        var rb: sty.Box = sty.Box.hug();
+        rb.height = sty.Sizing.Fixed(1);
+        rb.clip = true;
+        rb.selected = row == t.cursor;
+        rb.focusable = t.focused && row == t.cursor;
+        const rg: view.Group = v.open_row_keyed("row", rb);
+        const node_id: u64 = t.flat.get(row as usize);
+        const depth: u64 = t.nodes.get_ref(node_id as usize).depth;
+        const is_cursor: bool = row == t.cursor;
+        var to: sty.TextOptions = leaves.text_options();
+        const pen: sty.InkPen = tree_pen(is_cursor, depth, v.theme);
+        to.foreground = pen.foreground;
+        to.attributes = pen.attributes;
+        to.bold = is_cursor;
+        var line: text.String = tree_row_text(t, row);
+        leaves.text(M, v, line.as_str(), to);
+        const re: view.ViewErr = v.end(rg);
+        const _re: view.ViewErr = re;
+        const pe: view.ViewErr = v.pop_scope(sc);
+        const _pe: view.ViewErr = pe;
+        row = row + 1;
+    }
+    return v.end(col);
+}

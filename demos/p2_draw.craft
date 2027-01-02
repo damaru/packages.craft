@@ -1,0 +1,244 @@
+// p2_draw.craft — P2.3 demo: drawing primitives onto the Upstream-API grid.
+//
+// Draws boxes/lines/dividers, fills (narrow + wide glyphs), string runs
+// (ASCII fast path, plain non-ASCII, pooled clusters), clipped strings,
+// signed-offset strings, and bulk lane writes (including sentinel/stale
+// normalization), prints ASCII dumps, asserts expected pixels, and checks
+// the wide-glyph invariants. Prints PASS and exits 0, or prints FAIL lines
+// and exits non-zero.
+
+use io = include(std/io.craft);
+use text = include(std/str.craft);
+use grid = include(../terminal/src/grid.craft);
+use cm = include(../terminal/src/cell.craft);
+use draw = include(../terminal/src/draw.craft);
+use area = include(../tokens/src/area.craft);
+
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn str_eq(a: str, b: str) -> bool {
+    if a.len != b.len {
+        return false;
+    }
+    var i: usize = 0;
+    while i < a.len {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn glyph_at(g: ^grid.Grid, col: u32, row: u32) -> u32 {
+    return cm.unpack_glyph(g.cell(col, row).a);
+}
+
+// ASCII dump: one line per grid row, cell graphemes concatenated.
+fn dump(g: ^grid.Grid) -> text.String {
+    var out: text.String = text.String.new();
+    var r: u32 = 0;
+    while r < g.h {
+        var c: u32 = 0;
+        while c < g.w {
+            const t: text.String = g.cell_text(c, r);
+            out.push_str(t.as_str());
+            c = c + 1;
+        }
+        out.push_byte(10);
+        r = r + 1;
+    }
+    return out;
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+    const st: cm.Style = cm.style_fg(cm.Color.Ansi(4));
+
+    // ---- draw_box: Single --------------------------------------------------
+    var g: grid.Grid = grid.Grid.new(14, 6);
+    draw.draw_box(^g, area.Area.new(1, 1, 10, 4), cm.Border.Single, st);
+    fails = fails + check(glyph_at(^g, 1, 1) == 0x250c, "box top-left");
+    fails = fails + check(glyph_at(^g, 10, 1) == 0x2510, "box top-right");
+    fails = fails + check(glyph_at(^g, 1, 4) == 0x2514, "box bottom-left");
+    fails = fails + check(glyph_at(^g, 10, 4) == 0x2518, "box bottom-right");
+    fails = fails + check(glyph_at(^g, 5, 1) == 0x2500, "box top edge");
+    fails = fails + check(glyph_at(^g, 1, 2) == 0x2502, "box left edge");
+    fails = fails + check(glyph_at(^g, 10, 3) == 0x2502, "box right edge");
+    fails = fails + check(glyph_at(^g, 4, 2) == 32 && glyph_at(^g, 9, 3) == 32, "box interior blank");
+    fails = fails + check((^g).cell_style(1, 1).fg == cm.Color.Ansi(4), "box style fg");
+    fails = fails + check((^g).verify_invariants(), "box invariants");
+    io.println("--- box (single) ---");
+    io.println(dump(^g).as_str());
+
+    // ---- rounded + double boxes --------------------------------------------
+    var gr: grid.Grid = grid.Grid.new(8, 5);
+    draw.draw_box(^gr, area.Area.new(0, 0, 8, 5), cm.Border.Rounded, cm.default_style());
+    fails = fails + check(glyph_at(^gr, 0, 0) == 0x256d, "rounded tl");
+    fails = fails + check(glyph_at(^gr, 7, 4) == 0x256f, "rounded br");
+    var gd: grid.Grid = grid.Grid.new(8, 5);
+    draw.draw_box(^gd, area.Area.new(0, 0, 8, 5), cm.Border.Double, cm.default_style());
+    fails = fails + check(glyph_at(^gd, 0, 0) == 0x2554, "double tl");
+    fails = fails + check(glyph_at(^gd, 4, 0) == 0x2550, "double top edge");
+    fails = fails + check(glyph_at(^gd, 0, 2) == 0x2551, "double left edge");
+
+    // ---- hline / vline ------------------------------------------------------
+    var g4: grid.Grid = grid.Grid.new(10, 3);
+    draw.hline(^g4, 0, 1, 10, cm.Border.Single, cm.default_style());
+    draw.vline(^g4, 5, 0, 3, cm.Border.Single, cm.default_style());
+    fails = fails + check(glyph_at(^g4, 0, 1) == 0x2500 && glyph_at(^g4, 9, 1) == 0x2500, "hline ends");
+    fails = fails + check(glyph_at(^g4, 5, 0) == 0x2502 && glyph_at(^g4, 5, 2) == 0x2502, "vline ends");
+    fails = fails + check(glyph_at(^g4, 5, 1) == 0x2502, "vline overwrites hline");
+    fails = fails + check(glyph_at(^g4, 2, 0) == 32, "untouched cell blank");
+
+    // ---- dividers with tees ---------------------------------------------------
+    draw.draw_divider_h(^g4, area.Area.new(0, 0, 10, 3), 2, cm.Border.Single, cm.default_style());
+    fails = fails + check(glyph_at(^g4, 0, 2) == 0x251c, "divider_h tee_left");
+    fails = fails + check(glyph_at(^g4, 9, 2) == 0x2524, "divider_h tee_right");
+    fails = fails + check(glyph_at(^g4, 4, 2) == 0x2500, "divider_h fill");
+    var gv: grid.Grid = grid.Grid.new(5, 5);
+    draw.draw_divider_v(^gv, area.Area.new(0, 0, 5, 5), 2, cm.Border.Single, cm.default_style());
+    fails = fails + check(glyph_at(^gv, 2, 0) == 0x252c, "divider_v tee_top");
+    fails = fails + check(glyph_at(^gv, 2, 4) == 0x2534, "divider_v tee_bottom");
+    fails = fails + check(glyph_at(^gv, 2, 2) == 0x2502, "divider_v fill");
+
+    // ---- fill_rect / clear_rect ------------------------------------------------
+    var g5: grid.Grid = grid.Grid.new(8, 4);
+    draw.fill_rect(^g5, area.Area.new(1, 1, 4, 2), 88, cm.default_style());
+    fails = fails + check(glyph_at(^g5, 1, 1) == 88 && glyph_at(^g5, 4, 2) == 88, "fill_rect body");
+    fails = fails + check(glyph_at(^g5, 0, 0) == 32 && glyph_at(^g5, 5, 1) == 32, "fill_rect bounds");
+    draw.clear_rect(^g5, area.Area.new(2, 1, 2, 1), cm.default_style());
+    fails = fails + check(glyph_at(^g5, 2, 1) == 32 && glyph_at(^g5, 3, 1) == 32, "clear_rect");
+    fails = fails + check(glyph_at(^g5, 1, 1) == 88, "clear_rect leaves rest");
+
+    // ---- wide-glyph fill -------------------------------------------------------
+    var g6: grid.Grid = grid.Grid.new(8, 2);
+    draw.fill_rect(^g6, area.Area.new(0, 0, 5, 1), 0x6f22, cm.default_style());
+    fails = fails + check(g6.cell_width(0, 0) == 2, "wide fill head width 2");
+    fails = fails + check(glyph_at(^g6, 0, 0) == 0x6f22, "wide fill head glyph");
+    fails = fails + check(g6.cell_width(1, 0) == 0, "wide fill continuation");
+    fails = fails + check(glyph_at(^g6, 2, 0) == 0x6f22 && g6.cell_width(2, 0) == 2, "wide fill second");
+    fails = fails + check(glyph_at(^g6, 4, 0) == 32 && g6.cell_width(4, 0) == 1, "wide fill trailing space");
+    fails = fails + check(g6.verify_invariants(), "wide fill invariants");
+
+    // ---- put_str: ASCII, mixed, wide ------------------------------------------
+    var g7: grid.Grid = grid.Grid.new(16, 2);
+    const end7: u32 = draw.put_str(^g7, 2, 0, "hello", cm.default_style());
+    fails = fails + check(end7 == 7, "put_str returns col + width");
+    fails = fails + check(glyph_at(^g7, 2, 0) == 104 && glyph_at(^g7, 6, 0) == 111, "put_str cells");
+    const end7b: u32 = draw.put_str(^g7, 8, 1, "aé漢b", cm.default_style());
+    fails = fails + check(end7b == 13, "put_str wide advance");
+    fails = fails + check(glyph_at(^g7, 8, 1) == 97, "put_str ascii head");
+    fails = fails + check(glyph_at(^g7, 9, 1) == 0xe9, "put_str 2-byte scalar");
+    fails = fails + check(g7.cell_width(10, 1) == 2 && glyph_at(^g7, 10, 1) == 0x6f22, "put_str wide head");
+    fails = fails + check(g7.cell_width(11, 1) == 0, "put_str wide continuation");
+    fails = fails + check(glyph_at(^g7, 12, 1) == 98, "put_str after wide");
+    var pool_t: text.String = (^g7).cell_text(10, 1);
+    fails = fails + check(str_eq(pool_t.as_str(), "漢"), "pooled wide cell_text");
+    fails = fails + check(g7.verify_invariants(), "put_str invariants");
+
+    // ---- clip: only cells inside the scissor rect are drawn -------------------
+    var g9: grid.Grid = grid.Grid.new(12, 2);
+    g9.push_clip(area.Area.new(5, 0, 4, 1));
+    draw.put_str(^g9, 3, 0, "abcdef", cm.default_style());
+    fails = fails + check(glyph_at(^g9, 3, 0) == 32 && glyph_at(^g9, 4, 0) == 32, "clip hides left");
+    fails = fails + check(glyph_at(^g9, 5, 0) == 99 && glyph_at(^g9, 8, 0) == 102, "clip keeps inside");
+    fails = fails + check(glyph_at(^g9, 9, 0) == 32, "clip hides right");
+    g9.pop_clip();
+    draw.put_str(^g9, 3, 0, "ab", cm.default_style());
+    fails = fails + check(glyph_at(^g9, 3, 0) == 97, "pop_clip restores");
+
+    // ---- put_str_clipped --------------------------------------------------------
+    var g10: grid.Grid = grid.Grid.new(10, 1);
+    const e10: u32 = draw.put_str_clipped(^g10, 0, 0, 3, "hello", cm.default_style());
+    fails = fails + check(e10 == 3, "put_str_clipped end col");
+    fails = fails + check(glyph_at(^g10, 0, 0) == 104 && glyph_at(^g10, 2, 0) == 108, "put_str_clipped drawn");
+    fails = fails + check(glyph_at(^g10, 3, 0) == 32, "put_str_clipped stops");
+
+    // ---- put_str_signed (negative x) ---------------------------------------------
+    var g11: grid.Grid = grid.Grid.new(6, 1);
+    const e11: i64 = draw.put_str_signed(^g11, -1, 0, "AB", cm.default_style());
+    fails = fails + check(e11 == 1, "put_str_signed end");
+    fails = fails + check(glyph_at(^g11, 0, 0) == 66, "put_str_signed visible half");
+    fails = fails + check(glyph_at(^g11, 1, 0) == 32, "put_str_signed nothing extra");
+
+    // ---- put_grapheme (base + combining mark) ------------------------------------
+    var g12: grid.Grid = grid.Grid.new(4, 1);
+    var cl: text.String = text.String.new();
+    cl.push_char('e');
+    cl.push_char('\u{301}');
+    draw.put_grapheme(^g12, 0, 0, cl.as_str(), cm.default_style());
+    fails = fails + check(g12.cell_width(0, 0) == 1, "grapheme cluster width 1");
+    var gt: text.String = (^g12).cell_text(0, 0);
+    fails = fails + check(str_eq(gt.as_str(), cl.as_str()), "grapheme cluster round-trip");
+    fails = fails + check(g12.verify_invariants(), "grapheme invariants");
+
+    // ---- put_lanes: bulk writes, normalization, clip ------------------------------
+    var g13: grid.Grid = grid.Grid.new(8, 2);
+    const pb: u64 = cm.pack_cell_b(cm.Color.Default, cm.Color.Default);
+    const la: [5]u64 = [
+        cm.pack_cell_a(65, cm.ATTR_NONE, 1),
+        cm.pack_cell_a(66, cm.ATTR_NONE, 1),
+        cm.pack_cell_a(0x6f22, cm.ATTR_NONE, 2),
+        cm.pack_cell_a(0, cm.ATTR_NONE, 0),
+        cm.pack_cell_a(67, cm.ATTR_NONE, 1),
+    ];
+    const lb: [5]u64 = [pb, pb, pb, pb, pb];
+    const n1: u32 = draw.put_lanes(^g13, 0, 1, la[..], lb[..]);
+    fails = fails + check(n1 == 5, "put_lanes count");
+    fails = fails + check(glyph_at(^g13, 1, 0) == 65 && glyph_at(^g13, 2, 0) == 66, "put_lanes ascii");
+    fails = fails + check(glyph_at(^g13, 3, 0) == 0x6f22 && g13.cell_width(4, 0) == 0, "put_lanes wide pair");
+    fails = fails + check(glyph_at(^g13, 5, 0) == 67, "put_lanes after wide");
+    fails = fails + check(g13.is_row_damaged(0), "put_lanes marks damage");
+    // leading width-0 continuation is normalized away
+    const la2: [2]u64 = [cm.pack_cell_a(0, cm.ATTR_NONE, 0), cm.pack_cell_a(89, cm.ATTR_NONE, 1)];
+    const lb2: [2]u64 = [pb, pb];
+    const n2: u32 = draw.put_lanes(^g13, 1, 0, la2[..], lb2[..]);
+    fails = fails + check(n2 == 2, "put_lanes leading-cont count");
+    fails = fails + check(glyph_at(^g13, 0, 1) == 32 && g13.cell_width(0, 1) == 1, "leading cont blanked");
+    fails = fails + check(glyph_at(^g13, 1, 1) == 89, "after blanked cont");
+    // reserved width-3 sentinel is blanked
+    const sentinel: u64 = cm.pack_cell_a(90, cm.ATTR_NONE, 1) | (1 as u64) << 49;
+    const la3: [2]u64 = [cm.pack_cell_a(88, cm.ATTR_NONE, 1), sentinel];
+    const lb3: [2]u64 = [pb, pb];
+    const _n3: u32 = draw.put_lanes(^g13, 1, 3, la3[..], lb3[..]);
+    fails = fails + check(glyph_at(^g13, 3, 1) == 88, "sentinel row written");
+    fails = fails + check(glyph_at(^g13, 4, 1) == 32 && g13.cell_width(4, 1) == 1, "width-3 sentinel blanked");
+    // stale pooled glyph sanitizes to '?'
+    const la4: [1]u64 = [cm.pack_cell_a(0x8000_0000 | 99, cm.ATTR_NONE, 1)];
+    const lb4: [1]u64 = [pb];
+    const _n4: u32 = draw.put_lanes(^g13, 1, 7, la4[..], lb4[..]);
+    fails = fails + check(glyph_at(^g13, 7, 1) == 63, "stale pooled -> '?'");
+    fails = fails + check(g13.verify_invariants(), "put_lanes invariants");
+    // clip skips leading slice entries
+    var g14: grid.Grid = grid.Grid.new(8, 1);
+    g14.push_clip(area.Area.new(2, 0, 3, 1));
+    const n5: u32 = draw.put_lanes(^g14, 0, 0, la[..], lb[..]);
+    fails = fails + check(n5 == 3, "put_lanes clip count");
+    fails = fails + check(glyph_at(^g14, 2, 0) == 0x6f22 && glyph_at(^g14, 3, 0) == 0 && glyph_at(^g14, 4, 0) == 67, "put_lanes clip placement");
+    fails = fails + check(glyph_at(^g14, 0, 0) == 32 && glyph_at(^g14, 1, 0) == 32, "put_lanes pre-clip untouched");
+    g14.pop_clip();
+
+    // ---- damage bookkeeping ------------------------------------------------------
+    fails = fails + check(g13.verify_damage(), "damage verified before commit");
+    (^g13).commit();
+    fails = fails + check(!g13.has_damage(), "commit clears damage");
+
+    io.println("--- text grid ---");
+    io.println(dump(^g7).as_str());
+    io.println("--- wide-fill grid ---");
+    io.println(dump(^g6).as_str());
+
+    if fails != 0 {
+        io.println("FAIL count:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

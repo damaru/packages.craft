@@ -1,0 +1,474 @@
+// p4_flex.craft — P4.1 demo: main-axis Fill largest-remainder distribution
+// and overflow scaling (src/engine/flex.craft, port of the upstream engine/flex).
+//
+// Builds Decl/Laid trees with mixed child sizings (Fixed, Hug, Fill,
+// FillWeight, Percent), runs the main-axis distribution, and asserts the
+// computed sizes in `Laid.main_sz` against hand-computed expectations:
+// equal and weighted Fill splits, largest-remainder rounding and tie
+// breaking, CSS min/max freeze, Fixed/Percent/Hug sizing, proportional
+// overflow scaling (with and without min-floor reservation), the overflow
+// min-floor freeze pass, gap shrink, overlay skipping, the sole-Fill fast
+// path, the remainder heap and violation accumulator in isolation.
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use flex = include(../src/engine/flex.craft);
+use slab = include(../src/engine/slab.craft);
+use sty = include(../src/style.craft);
+use nid = include(../src/id.craft);
+use packed = include(../src/engine/packed.craft);
+
+// Labelled check: prints FAIL with the description when `ok` is false.
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+// Pushes one node with all per-node Decl columns filled. Returns its index.
+fn push_node(
+    d: ^slab.Decl,
+    kind: slab.NodeKind,
+    w: sty.Sizing,
+    h: sty.Sizing,
+    min_main: u16,
+    max_main: u16,
+) -> u32 {
+    d.id.push(nid.Id.none());
+    d.kind.push(kind);
+    d.parent.push(slab.NO_NODE);
+    d.first_child.push(slab.NO_NODE);
+    d.last_child.push(slab.NO_NODE);
+    d.next_sibling.push(slab.NO_NODE);
+    d.style.push(packed.TuiStyle.zero());
+    d.w.push(w);
+    d.h.push(h);
+    d.min_w.push(min_main);
+    d.max_w.push(max_main);
+    d.min_h.push(min_main);
+    d.max_h.push(max_main);
+    d.text_off.push(0);
+    d.text_len.push(0);
+    d.span_off.push(0);
+    d.span_len.push(0);
+    d.aux_color.push(0);
+    d.slot.push(0);
+    d.msg_idx.push(slab.NO_MSG);
+    d.hover_msg_idx.push(slab.NO_MSG);
+    d.pad_sides.push(0);
+    d.focus_flags.push(0);
+    return d.kind.len() as u32 - 1;
+}
+
+// Appends a child after `root`, wiring parent/first/last/next, and returns
+// its index.
+fn add_child(
+    d: ^slab.Decl,
+    root: u32,
+    kind: slab.NodeKind,
+    w: sty.Sizing,
+    h: sty.Sizing,
+    min_main: u16,
+    max_main: u16,
+) -> u32 {
+    const idx: u32 = push_node(d, kind, w, h, min_main, max_main);
+    d.parent.set(idx as usize, root);
+    if d.first_child.get(root as usize) == slab.NO_NODE {
+        d.first_child.set(root as usize, idx);
+    } else {
+        d.next_sibling.set(d.last_child.get(root as usize) as usize, idx);
+    }
+    d.last_child.set(root as usize, idx);
+    return idx;
+}
+
+// ---- distribution cases -----------------------------------------------------------
+
+// 3 equal Fill children over 10 cells: base 3/3/3, one leftover, remainders
+// all tie at 1 -> declaration order gives it to the first -> [4, 3, 3].
+fn case_equal_fill() -> u32 {
+    var d: slab.Decl = slab.Decl.new(16);
+    var l: slab.Laid = slab.Laid.new(16);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535);
+    const a: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535);
+    const b: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535);
+    const c: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535);
+    l.prepare(d.len(), 80, 24);
+    const r: (u64, u64, u64, u64) = flex.solve_main_axis(&d, ^l, d.first_child.get(0), 10, 0, 0, 0, true, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.main_sz.get(a as usize) == 4, "equal fill: first gets the remainder");
+    fails = fails + check(l.main_sz.get(b as usize) == 3, "equal fill: second base");
+    fails = fails + check(l.main_sz.get(c as usize) == 3, "equal fill: third base");
+    fails = fails + check(r.0 == 3 && r.1 == 0 && r.2 == 0 && r.3 == 10, "equal fill: return tuple");
+    return fails;
+}
+
+// Weighted fill: weights [1, 2] over 10 cells -> bases 3/6 with remainders
+// 1/2; the single leftover goes to the larger remainder -> [3, 7].
+fn case_weighted_fill() -> u32 {
+    var d: slab.Decl = slab.Decl.new(16);
+    var l: slab.Laid = slab.Laid.new(16);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535);
+    const x: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill_weight(1), sty.Sizing.fixed(1), 0, 65535);
+    const y: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill_weight(2), sty.Sizing.fixed(1), 0, 65535);
+    l.prepare(d.len(), 80, 24);
+    const r: (u64, u64, u64, u64) = flex.solve_main_axis(&d, ^l, d.first_child.get(0), 10, 0, 0, 0, true, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.main_sz.get(x as usize) == 3, "weighted fill: light child base");
+    fails = fails + check(l.main_sz.get(y as usize) == 7, "weighted fill: heavy child takes remainder");
+    fails = fails + check(r.0 == 2 && r.3 == 10, "weighted fill: totals");
+    return fails;
+}
+
+// CSS min-freeze: a Fill with min 8 over 10 cells freezes at 8, the
+// unconstrained sibling keeps the rest (the upstream layout_tests case).
+fn case_min_freeze() -> u32 {
+    var d: slab.Decl = slab.Decl.new(16);
+    var l: slab.Laid = slab.Laid.new(16);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535);
+    const a: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 8, 65535);
+    const b: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535);
+    l.prepare(d.len(), 80, 24);
+    flex.solve_main_axis(&d, ^l, d.first_child.get(0), 10, 0, 0, 0, true, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.main_sz.get(a as usize) == 8, "min freeze: constrained child at its min");
+    fails = fails + check(l.main_sz.get(b as usize) == 2, "min freeze: sibling gets the rest");
+    return fails;
+}
+
+// CSS max-freeze: a Fill child capped at 3 keeps 3, the sibling takes 7
+// (layout_tests "fill max-bound freeze" case).
+fn case_max_freeze() -> u32 {
+    var d: slab.Decl = slab.Decl.new(16);
+    var l: slab.Laid = slab.Laid.new(16);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535);
+    const a: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 3);
+    const b: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535);
+    l.prepare(d.len(), 80, 24);
+    flex.solve_main_axis(&d, ^l, d.first_child.get(0), 10, 0, 0, 0, true, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.main_sz.get(a as usize) == 3, "max freeze: capped child keeps max");
+    fails = fails + check(l.main_sz.get(b as usize) == 7, "max freeze: sibling takes the rest");
+    return fails;
+}
+
+// Mixed sizing with a gap: Fixed(5) + Fill + Fill over 20 with gap 1 ->
+// gaps consume 2, the two fills split 13 as 7/6 (remainder to the first).
+fn case_mixed_gap() -> u32 {
+    var d: slab.Decl = slab.Decl.new(16);
+    var l: slab.Laid = slab.Laid.new(16);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535);
+    const a: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fixed(5), sty.Sizing.fixed(1), 0, 65535);
+    const b: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535);
+    const c: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535);
+    l.prepare(d.len(), 80, 24);
+    const r: (u64, u64, u64, u64) = flex.solve_main_axis(&d, ^l, d.first_child.get(0), 20, 0, 1, 0, true, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.main_sz.get(a as usize) == 5, "mixed: fixed child keeps its size");
+    fails = fails + check(l.main_sz.get(b as usize) == 7, "mixed: first fill takes the extra cell");
+    fails = fails + check(l.main_sz.get(c as usize) == 6, "mixed: second fill base");
+    fails = fails + check(r.0 == 3 && r.1 == 1 && r.2 == 2 && r.3 == 20, "mixed: count/gap/total");
+    return fails;
+}
+
+// Percent child: 25% of 20 = 5; Fixed(3) stays; the Fill takes 12.
+fn case_percent() -> u32 {
+    var d: slab.Decl = slab.Decl.new(16);
+    var l: slab.Laid = slab.Laid.new(16);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535);
+    const p: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.percent(25), sty.Sizing.fixed(1), 0, 65535);
+    const f: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fixed(3), sty.Sizing.fixed(1), 0, 65535);
+    const fl: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535);
+    l.prepare(d.len(), 80, 24);
+    const r: (u64, u64, u64, u64) = flex.solve_main_axis(&d, ^l, d.first_child.get(0), 20, 0, 0, 0, true, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.main_sz.get(p as usize) == 5, "percent: 25% of 20 is 5");
+    fails = fails + check(l.main_sz.get(f as usize) == 3, "percent: fixed child untouched");
+    fails = fails + check(l.main_sz.get(fl as usize) == 12, "percent: fill gets the remainder");
+    fails = fails + check(r.3 == 20, "percent: total fills the axis");
+    return fails;
+}
+
+// Hug child resolves to its measured preference width (7); the Fill takes
+// the rest. (The width-dependence probe path is P4.2; see flex.craft.)
+fn case_hug_horizontal() -> u32 {
+    var d: slab.Decl = slab.Decl.new(16);
+    var l: slab.Laid = slab.Laid.new(16);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535);
+    const h: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.hug(), sty.Sizing.fixed(1), 0, 65535);
+    const fl: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535);
+    l.prepare(d.len(), 80, 24);
+    l.pref_w.set(h as usize, 7);
+    flex.solve_main_axis(&d, ^l, d.first_child.get(0), 20, 0, 0, 0, true, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.main_sz.get(h as usize) == 7, "hug: pref width clamped as fixed");
+    fails = fails + check(l.main_sz.get(fl as usize) == 13, "hug: fill takes the rest");
+    return fails;
+}
+
+// Vertical (Col) main axis: Hug(pref_h 4) + Fill over 10 rows.
+fn case_hug_vertical() -> u32 {
+    var d: slab.Decl = slab.Decl.new(16);
+    var l: slab.Laid = slab.Laid.new(16);
+    const root: u32 = push_node(^d, slab.NodeKind.Col, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535);
+    const h: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fixed(1), sty.Sizing.hug(), 0, 65535);
+    const fl: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535);
+    l.prepare(d.len(), 80, 24);
+    l.pref_h.set(h as usize, 4);
+    const r: (u64, u64, u64, u64) = flex.solve_main_axis(&d, ^l, d.first_child.get(0), 10, 0, 0, 0, false, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.main_sz.get(h as usize) == 4, "vertical hug: pref height used");
+    fails = fails + check(l.main_sz.get(fl as usize) == 6, "vertical hug: fill takes the rest");
+    fails = fails + check(r.0 == 2 && r.3 == 10, "vertical hug: totals");
+    return fails;
+}
+
+// Overflow: two Fixed(4) children in 7 cells scale to [4, 3] — the
+// truncated 3/3 leaves one cell, and the tie in remainders ((7*4)%8 = 4
+// both) breaks by declaration order.
+fn case_overflow_scale() -> u32 {
+    var d: slab.Decl = slab.Decl.new(16);
+    var l: slab.Laid = slab.Laid.new(16);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535);
+    const p: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 0, 65535);
+    const q: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 0, 65535);
+    l.prepare(d.len(), 80, 24);
+    flex.solve_main_axis(&d, ^l, d.first_child.get(0), 7, 0, 0, 0, true, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.main_sz.get(p as usize) == 4, "overflow: tie remainder goes to first child");
+    fails = fails + check(l.main_sz.get(q as usize) == 3, "overflow: second child scales down");
+    return fails;
+}
+
+// Overflow with reserved floors: Fill(min 3) keeps its 3-cell floor while
+// Fixed(9) scales into the remaining budget (total_min 3 <= budget 5).
+fn case_overflow_reserve() -> u32 {
+    var d: slab.Decl = slab.Decl.new(16);
+    var l: slab.Laid = slab.Laid.new(16);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535);
+    const fl: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 3, 65535);
+    const fx: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fixed(9), sty.Sizing.fixed(1), 0, 65535);
+    l.prepare(d.len(), 80, 24);
+    flex.solve_main_axis(&d, ^l, d.first_child.get(0), 5, 0, 0, 0, true, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.main_sz.get(fl as usize) == 3, "overflow reserve: fill keeps its min");
+    fails = fails + check(l.main_sz.get(fx as usize) == 2, "overflow reserve: fixed scales into the rest");
+    return fails;
+}
+
+// Overflow without floor reservation (total_min 4 > budget 3): the fill is
+// starved to 0 and the fixed child scales 4 -> 3.
+fn case_overflow_starve() -> u32 {
+    var d: slab.Decl = slab.Decl.new(16);
+    var l: slab.Laid = slab.Laid.new(16);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535);
+    const fx: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 0, 65535);
+    const fl: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 4, 65535);
+    l.prepare(d.len(), 80, 24);
+    const r: (u64, u64, u64, u64) = flex.solve_main_axis(&d, ^l, d.first_child.get(0), 3, 0, 0, 0, true, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.main_sz.get(fl as usize) == 0, "overflow no-reserve: fill starved to 0");
+    fails = fails + check(l.main_sz.get(fx as usize) == 3, "overflow no-reserve: fixed scales to budget");
+    return fails;
+}
+
+// Overflow min-floor freeze: Fixed(10, min 8) + Fixed(10, min 0) over 12 —
+// the first child's scaled size (10*12/20 = 6) would dip below its floor 8,
+// so it freezes at 8 and the second scales into the remaining 4.
+fn case_overflow_floor_freeze() -> u32 {
+    var d: slab.Decl = slab.Decl.new(16);
+    var l: slab.Laid = slab.Laid.new(16);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535);
+    const a: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fixed(10), sty.Sizing.fixed(1), 8, 65535);
+    const b: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fixed(10), sty.Sizing.fixed(1), 0, 65535);
+    l.prepare(d.len(), 80, 24);
+    flex.solve_main_axis(&d, ^l, d.first_child.get(0), 12, 0, 0, 0, true, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.main_sz.get(a as usize) == 8, "overflow floor: child freezes at its min");
+    fails = fails + check(l.main_sz.get(b as usize) == 4, "overflow floor: sibling scales into the rest");
+    return fails;
+}
+
+// Gap shrink: width 1, 3 fills, gap 1 -> gap_eff collapses to 0 and the
+// single cell goes to the first fill (layout_tests r2 #0a).
+fn case_gap_shrink() -> u32 {
+    var d: slab.Decl = slab.Decl.new(16);
+    var l: slab.Laid = slab.Laid.new(16);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535);
+    const a: u32 = add_child(^d, root, slab.NodeKind.Spacer, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535);
+    const b: u32 = add_child(^d, root, slab.NodeKind.Spacer, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535);
+    const c: u32 = add_child(^d, root, slab.NodeKind.Spacer, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535);
+    l.prepare(d.len(), 80, 24);
+    const r: (u64, u64, u64, u64) = flex.solve_main_axis(&d, ^l, d.first_child.get(0), 1, 0, 1, 0, true, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.main_sz.get(a as usize) == 1, "gap shrink: one cell to the first fill");
+    fails = fails + check(l.main_sz.get(b as usize) == 0 && l.main_sz.get(c as usize) == 0, "gap shrink: others starved");
+    fails = fails + check(r.1 == 0 && r.2 == 0 && r.3 == 1, "gap shrink: gap_eff collapses to 0");
+    return fails;
+}
+
+// Overlay children are skipped entirely (no count, no sizing).
+fn case_overlay_skip() -> u32 {
+    var d: slab.Decl = slab.Decl.new(16);
+    var l: slab.Laid = slab.Laid.new(16);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535);
+    const a: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535);
+    const ov: u32 = add_child(^d, root, slab.NodeKind.Overlay, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535);
+    const c: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535);
+    l.prepare(d.len(), 80, 24);
+    const r: (u64, u64, u64, u64) = flex.solve_main_axis(&d, ^l, d.first_child.get(0), 6, 0, 0, 0, true, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.main_sz.get(a as usize) == 3 && l.main_sz.get(ov as usize) == 0 && l.main_sz.get(c as usize) == 3, "overlay: skipped, fills split");
+    fails = fails + check(r.0 == 2 && r.3 == 6, "overlay: count excludes it");
+    return fails;
+}
+
+// Sole Fill child: capped by max_width; and the max < min case where the
+// fill minimum wins (the early-return path in solve_main_axis).
+fn case_sole_fill() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535);
+    const a: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 4);
+    l.prepare(d.len(), 80, 24);
+    const r1: (u64, u64, u64, u64) = flex.solve_main_axis(&d, ^l, d.first_child.get(0), 20, 0, 0, 0, true, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.main_sz.get(a as usize) == 4, "sole fill: capped by max");
+    fails = fails + check(r1.3 == 4, "sole fill: total is the capped size");
+
+    var d2: slab.Decl = slab.Decl.new(8);
+    var l2: slab.Laid = slab.Laid.new(8);
+    const root2: u32 = push_node(^d2, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535);
+    const b: u32 = add_child(^d2, root2, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 6, 3);
+    l2.prepare(d2.len(), 80, 24);
+    const r2: (u64, u64, u64, u64) = flex.solve_main_axis(&d2, ^l2, d2.first_child.get(0), 20, 0, 0, 0, true, 0);
+    fails = fails + check(l2.main_sz.get(b as usize) == 6, "sole fill: min wins over smaller max");
+    fails = fails + check(r2.3 == 6, "sole fill min: total is the min");
+    return fails;
+}
+
+// FillWeight(0) counts as weight 1: [0-weight, 3] over 9 -> [2, 7].
+fn case_fillweight_zero() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535);
+    const a: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill_weight(0), sty.Sizing.fixed(1), 0, 65535);
+    const b: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill_weight(3), sty.Sizing.fixed(1), 0, 65535);
+    l.prepare(d.len(), 80, 24);
+    flex.solve_main_axis(&d, ^l, d.first_child.get(0), 9, 0, 0, 0, true, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.main_sz.get(a as usize) == 2, "fillweight 0: counts as weight 1");
+    fails = fails + check(l.main_sz.get(b as usize) == 7, "fillweight 3: gets the remainder");
+    return fails;
+}
+
+// give_remainders direct: heap path (largest remainder, tie -> lower decl
+// order) and the extra0 >= n fast path.
+fn case_give_remainders() -> u32 {
+    var l: slab.Laid = slab.Laid.new(16);
+    l.prepare(8, 10, 10);
+    // Candidates 1, 2, 3 with fractional remainders 5, 5, 3.
+    l.rem_node.push(1);
+    l.rem_val.push(5);
+    l.rem_ord.push(0);
+    l.rem_node.push(2);
+    l.rem_val.push(5);
+    l.rem_ord.push(1);
+    l.rem_node.push(3);
+    l.rem_val.push(3);
+    l.rem_ord.push(2);
+    flex.give_remainders(^l, 2);
+    var fails: u32 = 0;
+    fails = fails + check(l.main_sz.get(1) == 1 && l.main_frozen.get(1) == 2, "give_rem: first tie gets a cell");
+    fails = fails + check(l.main_sz.get(2) == 1 && l.main_frozen.get(2) == 2, "give_rem: second tie gets a cell");
+    fails = fails + check(l.main_sz.get(3) == 0 && l.main_frozen.get(3) == 0, "give_rem: smallest remainder starved");
+    // Fast path: extra0 >= n gives every candidate one cell.
+    l.rem_node.clear();
+    l.rem_val.clear();
+    l.rem_ord.clear();
+    l.rem_node.push(4);
+    l.rem_val.push(1);
+    l.rem_ord.push(0);
+    l.rem_node.push(5);
+    l.rem_val.push(9);
+    l.rem_ord.push(1);
+    flex.give_remainders(^l, 3);
+    fails = fails + check(l.main_sz.get(4) == 1 && l.main_sz.get(5) == 1, "give_rem: fast path covers all");
+    // No-op paths.
+    flex.give_remainders(^l, 0);
+    fails = fails + check(l.main_sz.get(4) == 1, "give_rem: extra0 == 0 is a no-op");
+    l.rem_node.clear();
+    l.rem_val.clear();
+    l.rem_ord.clear();
+    flex.give_remainders(^l, 5);
+    fails = fails + check(l.main_sz.get(5) == 1, "give_rem: empty candidate set is a no-op");
+    return fails;
+}
+
+// tui_viol_step: below-min accumulates pos (capped), above-max accumulates
+// neg (saturating), in-range is silent.
+fn case_viol_step() -> u32 {
+    var fails: u32 = 0;
+    const s1: (u64, u64, bool) = flex.tui_viol_step(0, 0, 100, 5, 10, 50);
+    fails = fails + check(s1.0 == 5 && s1.1 == 0 && s1.2, "viol: below min accumulates pos");
+    const s2: (u64, u64, bool) = flex.tui_viol_step(95, 0, 100, 5, 10, 50);
+    fails = fails + check(s2.0 == 100 && s2.2, "viol: pos capped at pos_cap");
+    const s3: (u64, u64, bool) = flex.tui_viol_step(0, 0, 100, 60, 10, 50);
+    fails = fails + check(s3.0 == 0 && s3.1 == 10 && s3.2, "viol: above max accumulates neg");
+    const s4: (u64, u64, bool) = flex.tui_viol_step(3, 7, 100, 20, 10, 50);
+    fails = fails + check(s4.0 == 3 && s4.1 == 7 && !s4.2, "viol: in range is silent");
+    const sat_neg: u64 = 0xFFFF_FFFF_FFFF_FFFF - 5;
+    const s5: (u64, u64, bool) = flex.tui_viol_step(0, sat_neg, 100, 60, 10, 50);
+    fails = fails + check(s5.1 == 0xFFFF_FFFF_FFFF_FFFF && s5.2, "viol: neg saturates");
+    return fails;
+}
+
+// main_fill_weight: axis selection and the FillWeight(0) -> 1 guard.
+fn case_weights() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    const n0: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(3), 0, 65535);
+    const n1: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.hug(), sty.Sizing.fill(), 0, 65535);
+    const n2: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.fill_weight(0), sty.Sizing.fill_weight(7), 0, 65535);
+    const n3: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.percent(50), sty.Sizing.hug(), 0, 65535);
+    var fails: u32 = 0;
+    fails = fails + check(flex.main_fill_weight(&d, n0 as u64, true) == 1, "weight: Fill is 1 (h)");
+    fails = fails + check(flex.main_fill_weight(&d, n0 as u64, false) == 0, "weight: Fixed is 0 (v)");
+    fails = fails + check(flex.main_fill_weight(&d, n1 as u64, false) == 1, "weight: Fill is 1 (v)");
+    fails = fails + check(flex.main_fill_weight(&d, n2 as u64, true) == 1, "weight: FillWeight(0) counts as 1");
+    fails = fails + check(flex.main_fill_weight(&d, n2 as u64, false) == 7, "weight: FillWeight(7) is 7");
+    fails = fails + check(flex.main_fill_weight(&d, n3 as u64, true) == 0, "weight: Percent is 0");
+    return fails;
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+    fails = fails + case_equal_fill();
+    fails = fails + case_weighted_fill();
+    fails = fails + case_min_freeze();
+    fails = fails + case_max_freeze();
+    fails = fails + case_mixed_gap();
+    fails = fails + case_percent();
+    fails = fails + case_hug_horizontal();
+    fails = fails + case_hug_vertical();
+    fails = fails + case_overflow_scale();
+    fails = fails + case_overflow_reserve();
+    fails = fails + case_overflow_starve();
+    fails = fails + case_overflow_floor_freeze();
+    fails = fails + case_gap_shrink();
+    fails = fails + case_overlay_skip();
+    fails = fails + case_sole_fill();
+    fails = fails + case_fillweight_zero();
+    fails = fails + case_give_remainders();
+    fails = fails + case_viol_step();
+    fails = fails + case_weights();
+
+    // ---- verdict --------------------------------------------------------------------
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

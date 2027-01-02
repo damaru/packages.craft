@@ -1,0 +1,1090 @@
+// focus.craft — retained focus state, keyboard traversal, collapsed-focus
+// sync, and overlay focus traps for the tui engine.
+//
+// Port of the upstream tui/engine/focus (679 lines).
+//
+// Port notes (Upstream -> Craft):
+//   * Upstream's by-value `d: Decl` / `l: Laid` params become `d: &slab.Decl` /
+//     `l: &slab.Laid` (P5.4+ precedent; Craft has no `mut` value params).
+//     `sync_collapsed_focus(mut d, l)` becomes `d: ^slab.Decl` (it writes
+//     `focus_flags`).
+//   * Upstream's `priv` struct fields map to non-`pub` struct fields (the
+//     RichLayout scratch-buffer precedent), so `FocusState.new` is the only
+//     constructor.
+//   * Upstream's `sync_traps_with` takes an `is_laid: u32 -> bool` callback
+//     (`{_ => true}` from `sync`, `{nd => l.rect.len() < d.len() ||
+//     is_laid_overlay(l, nd)}` from `sync_with_layout`). Craft closures need
+//     explicit capture lists, so the callback becomes a `check_laid: bool`
+//     parameter: when true the membership test `l.rect.len() < d.len() ||
+//     is_laid_overlay(l, still)` runs, when false every discovered overlay
+//     counts as laid (Upstream's `{_ => true}`). `sync` has no `Laid`, so it
+//     passes a placeholder empty one (`Laid.new(0)` allocates nothing) that
+//     is never read.
+//   * Upstream's multi-variable `loop (vars) { continue(...) / break val }`
+//     traversals become `while true` loops with `var` locals and early
+//     returns (P3.2/P6.3 precedent).
+//   * Upstream's `d.text.hash()` is `hash.hash_str` over the same bytes (any
+//     deterministic 64-bit digest serves the fingerprint's invalidation
+//     contract); `std/hash`'s FNV basis/prime are private there, so the
+//     standard FNV-1a constants are restated locally.
+//   * `std.num.max/min<i64>` are local `imax`/`imin` (P5.4 precedent); Craft
+//     integer arithmetic wraps, matching Upstream's `wrapping_mul`.
+//   * Or-patterns are buggy in craft 0.1.0; `kind is .Button | .Input`
+//     becomes `== Button || == Input`.
+//   * Visibility: Craft is per-module with no package-internal tier; the
+//     Upstream-`priv` helpers stay module-private and the public names match
+//     Upstream exactly. Engine-internal by convention (P3.6 precedent); not
+//     wired into lib.craft.
+
+use vec = include(std/vec.craft);
+use hash = include(std/hash.craft);
+use nid = include(../id.craft);
+use sty = include(../style.craft);
+use area = include(../../tokens/src/area.craft);
+use slab = include(./slab.craft);
+use packed = include(./packed.craft);
+use raster = include(./raster.craft);
+use surface = include(./surface.craft);
+use canvas = include(./canvas.craft);
+use hit = include(./hit.craft);
+
+// ---- small helpers ----------------------------------------------------------------
+
+fn imax(a: i64, b: i64) -> i64 {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+fn imin(a: i64, b: i64) -> i64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+/// Standard FNV-1a 64-bit basis/prime (std/hash keeps them private).
+const FNV_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x100_0000_01b3;
+
+fn fnv_mix(h: u64, v: u64) -> u64 {
+    return (h ^ v) * FNV_PRIME;
+}
+
+// ---- FocusState ---------------------------------------------------------------------
+
+/// Retained focus state across frames: current focus, hover, overlay trap
+/// stack, and trap flag. The `layout_*` fields cache the last
+/// `sync_with_layout` frame so standalone `next`/`prev`/`set` can reuse the
+/// layout-derived collapsed set without a fresh layout pass.
+pub struct FocusState {
+    pub current: nid.Id,
+    pub hovered: nid.Id,
+    pub saved: vec.Vec(nid.Id),
+    pub trap_ids: vec.Vec(nid.Id),
+    pub in_trap: bool,
+    layout_synced: bool,
+    layout_trap: u32,
+    layout_trap_id: nid.Id,
+    layout_len: u64,
+    layout_fp: u64,
+    layout_collapsed: vec.Vec(u32),
+    layout_kept_scroll_clipped: nid.Id,
+}
+
+/// Creates an empty focus state with capacity for a shallow trap stack.
+pub fn FocusState.new() -> FocusState {
+    return FocusState {
+        current: nid.Id.none(),
+        hovered: nid.Id.none(),
+        saved: vec.Vec(nid.Id).with_capacity(8),
+        trap_ids: vec.Vec(nid.Id).with_capacity(8),
+        in_trap: false,
+        layout_synced: false,
+        layout_trap: slab.NO_NODE,
+        layout_trap_id: nid.Id.none(),
+        layout_len: 0,
+        layout_fp: 0,
+        layout_collapsed: vec.Vec(u32).new(),
+        layout_kept_scroll_clipped: nid.Id.none(),
+    };
+}
+
+/// Clears hover state without touching keyboard focus.
+pub fn FocusState.clear_hover(self: ^FocusState) {
+    self.hovered = nid.Id.none();
+}
+
+// ---- overlay / trap discovery -------------------------------------------------------
+
+/// Whether `node` was discovered and recorded in `l.overlays` during layout
+/// (excluding overlays skipped past `MAX_TREE_DEPTH`).
+pub fn is_laid_overlay(l: &slab.Laid, node: u32) -> bool {
+    var i: usize = 0;
+    while i < l.overlays.len() {
+        if l.overlays.get(i) == node {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Returns the index of the last `Overlay` node with `FOCUS_TRAP` set, or
+/// `NO_NODE`.
+pub fn active_trap(d: &slab.Decl) -> u32 {
+    const n: u64 = d.len();
+    var found: u32 = slab.NO_NODE;
+    var i: u64 = 0;
+    while i < n {
+        const ff: u8 = d.focus_flags.get(i as usize);
+        if d.kind.get(i as usize) == slab.NodeKind.Overlay && (ff & slab.FOCUS_TRAP) != 0 {
+            found = i as u32;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+/// Like `active_trap`, restricted to overlays actually recorded in
+/// `l.overlays` when `l` covers `d`.
+pub fn active_trap_in_layout(d: &slab.Decl, l: &slab.Laid) -> u32 {
+    const n: u64 = d.len();
+    if l.rect.len() as u64 < n {
+        return active_trap(d);
+    }
+    var found: u32 = slab.NO_NODE;
+    var k: usize = 0;
+    while k < l.overlays.len() {
+        const idx: u64 = l.overlays.get(k) as u64;
+        if idx < n
+            && d.kind.get(idx as usize) == slab.NodeKind.Overlay
+            && (d.focus_flags.get(idx as usize) & slab.FOCUS_TRAP) != 0
+        {
+            found = idx as u32;
+        }
+        k = k + 1;
+    }
+    return found;
+}
+
+// ---- focusability ------------------------------------------------------------------
+
+/// Whether `node` holds a real identity, can receive focus, and is not
+/// disabled (ignoring `FOCUS_COLLAPSED`).
+fn has_focus_identity(d: &slab.Decl, node: u32) -> bool {
+    const n: u64 = d.len();
+    if node == slab.NO_NODE || node as u64 >= n {
+        return false;
+    }
+    const idx: u64 = node as u64;
+    if nid.Id.is_none(d.id.get(idx as usize)) {
+        return false;
+    }
+    const ff: u8 = d.focus_flags.get(idx as usize);
+    return (ff & slab.FOCUS_CAN) != 0 && (ff & slab.FOCUS_DISABLED) == 0;
+}
+
+/// Whether `node` holds a real identity, can receive focus, and is neither
+/// disabled nor collapsed.
+pub fn is_focusable(d: &slab.Decl, node: u32) -> bool {
+    return (
+        has_focus_identity(d, node)
+            && (d.focus_flags.get(node as usize) & slab.FOCUS_COLLAPSED) == 0
+    );
+}
+
+/// Whether `kind` requires non-empty inner content bounds (excluding
+/// border/padding) to be usable.
+fn uses_inner_bounds(kind: slab.NodeKind) -> bool {
+    return kind == slab.NodeKind.Button || kind == slab.NodeKind.Input;
+}
+
+/// Whether laid-out `node` has collapsed out of view (empty visible content
+/// bounds for `Button` and `Input`, or empty visible outer bounds for other
+/// nodes). Zero heap allocations.
+pub fn tui_node_is_collapsed(d: &slab.Decl, l: &slab.Laid, node: u64) -> bool {
+    if node >= d.len() {
+        return true;
+    }
+    if uses_inner_bounds(d.kind.get(node as usize)) {
+        return area.Area.is_empty(surface.node_visible_inner_rect(d, l, node));
+    }
+    return area.Area.is_empty(canvas.node_visible_rect(d, l, node));
+}
+
+/// Whether `node` is collapsed in laid-out geometry `l`, reusing
+/// `tui_node_is_collapsed` (the same helper `sync_collapsed_focus` records
+/// into `FOCUS_COLLAPSED`) without relying on pre-refreshed flags. Falls back
+/// to the stored `FOCUS_COLLAPSED` bit when `l` does not cover all nodes of
+/// `d`.
+fn is_collapsed_in_layout(d: &slab.Decl, l: &slab.Laid, node: u64) -> bool {
+    const n: u64 = d.len();
+    if node >= n {
+        return true;
+    }
+    if l.rect.len() as u64 < n {
+        return (d.focus_flags.get(node as usize) & slab.FOCUS_COLLAPSED) != 0;
+    }
+    return tui_node_is_collapsed(d, l, node);
+}
+
+/// Whether laid-out `node` has non-empty own geometry (`inner` for `Button`
+/// and `Input`, `rect` otherwise).
+fn has_layout_size(d: &slab.Decl, l: &slab.Laid, node: u64) -> bool {
+    if node >= d.len() || node >= l.rect.len() as u64 || node >= l.inner.len() as u64 {
+        return false;
+    }
+    if uses_inner_bounds(d.kind.get(node as usize)) {
+        return !area.Area.is_empty(l.inner.get(node as usize));
+    }
+    return !area.Area.is_empty(l.rect.get(node as usize));
+}
+
+/// Whether laid-out `node` still has non-empty layout geometry and is only
+/// clipped by an enclosing non-empty `Scroll` viewport (rather than zero-sized
+/// itself or hidden by a collapsed container or non-scroll ancestor). Zero heap
+/// allocations (mirrors `node_bounds`' 128-entry chain).
+fn tui_node_is_scroll_clipped(d: &slab.Decl, l: &slab.Laid, node: u64) -> bool {
+    if !has_layout_size(d, l, node) || l.cols == 0 || l.rows == 0 {
+        return false;
+    }
+    var chain: [128]u32;
+    const len: u64 = surface.collect_ancestor_chain(d, l, node, ^chain);
+    if len == 0 {
+        return false;
+    }
+    var saw_scroll: bool = false;
+    var has_clip: bool = true;
+    var cx0: i64 = 0;
+    var cy0: i64 = 0;
+    var cx1: i64 = l.cols as i64;
+    var cy1: i64 = l.rows as i64;
+    var k: u64 = len;
+    while k > 1 {
+        k = k - 1;
+        const a: u64 = chain[k as usize] as u64;
+        const st: packed.TuiStyle = d.style.get(a as usize);
+        const kind: slab.NodeKind = d.kind.get(a as usize);
+        if raster.clips_children(st, kind) {
+            const r: area.Area = l.rect.get(a as usize);
+            const inner: area.Area = l.inner.get(a as usize);
+            if area.Area.is_empty(r) || area.Area.is_empty(inner) {
+                return false;
+            }
+            const ax0: i64 = l.pos_x.get(a as usize);
+            const ay0: i64 = l.pos_y.get(a as usize);
+            const ax1: i64 = ax0 + r.w as i64;
+            const ay1: i64 = ay0 + r.h as i64;
+            const vx0: i64 = if has_clip { imax(ax0, cx0) } else { ax0 };
+            const vy0: i64 = if has_clip { imax(ay0, cy0) } else { ay0 };
+            const vx1: i64 = if has_clip { imin(ax1, cx1) } else { ax1 };
+            const vy1: i64 = if has_clip { imin(ay1, cy1) } else { ay1 };
+            if vx1 <= vx0 || vy1 <= vy0 {
+                return false;
+            }
+            const ix0: i64 = l.in_x.get(a as usize);
+            const iy0: i64 = l.in_y.get(a as usize);
+            const clip_w: u64 = if kind == slab.NodeKind.Scroll {
+                hit.tui_scroll_content_w(d, l, a, inner.w as u64, inner.h as u64)
+            } else {
+                inner.w as u64
+            };
+            const nx0: i64 = imax(ix0, vx0);
+            const ny0: i64 = imax(iy0, vy0);
+            const nx1: i64 = imin(ix0 + clip_w as i64, vx1);
+            const ny1: i64 = imin(iy0 + inner.h as i64, vy1);
+            if nx1 <= nx0 || ny1 <= ny0 {
+                return false;
+            }
+            if kind == slab.NodeKind.Scroll {
+                saw_scroll = true;
+                // A non-empty Scroll viewport can reveal any child in its
+                // content space; drop the viewport clip and continue enforcing
+                // nested non-scroll clippers.
+                has_clip = false;
+            } else {
+                cx0 = nx0;
+                cy0 = ny0;
+                cx1 = nx1;
+                cy1 = ny1;
+                has_clip = true;
+            }
+        }
+    }
+    if !saw_scroll {
+        return false;
+    }
+    if !has_clip {
+        return true;
+    }
+    const use_inner: bool = uses_inner_bounds(d.kind.get(node as usize));
+    const nr: area.Area = if use_inner {
+        l.inner.get(node as usize)
+    } else {
+        l.rect.get(node as usize)
+    };
+    const bx0: i64 = if use_inner {
+        l.in_x.get(node as usize)
+    } else {
+        l.pos_x.get(node as usize)
+    };
+    const by0: i64 = if use_inner {
+        l.in_y.get(node as usize)
+    } else {
+        l.pos_y.get(node as usize)
+    };
+    return imin(bx0 + nr.w as i64, cx1) > imax(bx0, cx0)
+        && imin(by0 + nr.h as i64, cy1) > imax(by0, cy0);
+}
+
+/// Marks or clears `FOCUS_COLLAPSED` on every focusable node from its laid-out
+/// visible bounds (visible content bounds for `Button` and `Input`, outer
+/// bounds otherwise, accounting for scroll offsets and clipping ancestors).
+/// Zero heap allocations.
+pub fn sync_collapsed_focus(d: ^slab.Decl, l: &slab.Laid) {
+    const n: u64 = d.len();
+    if l.rect.len() as u64 < n {
+        return;
+    }
+    var i: u64 = 0;
+    while i < n {
+        var ff: u8 = d.focus_flags.get(i as usize);
+        if d.kind.get(i as usize) == slab.NodeKind.Overlay
+            && (ff & slab.FOCUS_TRAP) != 0
+            && !is_laid_overlay(l, i as u32)
+        {
+            ff = ff & ((0xff as u8) ^ slab.FOCUS_TRAP);
+            d.focus_flags.set(i as usize, ff);
+        }
+        if (ff & slab.FOCUS_CAN) != 0 {
+            if tui_node_is_collapsed(&*d, l, i) {
+                d.focus_flags.set(i as usize, ff | slab.FOCUS_COLLAPSED);
+            } else if (ff & slab.FOCUS_COLLAPSED) != 0 {
+                d.focus_flags.set(i as usize, ff & ((0xff as u8) ^ slab.FOCUS_COLLAPSED));
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// ---- scope and traversal -------------------------------------------------------------
+
+/// Whether `node` belongs to the active focus scope (`trap == NO_NODE` means
+/// the whole tree), stopping at nested `Overlay` boundaries to match
+/// `focus_child` and `focus_advance`.
+pub fn in_focus_scope(d: &slab.Decl, trap: u32, node: u32) -> bool {
+    if trap == slab.NO_NODE {
+        return true;
+    }
+    const n: u64 = d.len();
+    var cur: u32 = node;
+    var guard: u64 = 0;
+    while true {
+        if cur == slab.NO_NODE || cur as u64 >= n || guard >= slab.MAX_TREE_DEPTH {
+            return false;
+        }
+        if cur == trap {
+            return true;
+        }
+        if d.kind.get(cur as usize) == slab.NodeKind.Overlay {
+            return false;
+        }
+        cur = d.parent.get(cur as usize);
+        guard = guard + 1;
+    }
+}
+
+/// First root node at or after `from` (a node whose `parent` is `NO_NODE`),
+/// or `NO_NODE`.
+fn next_root(d: &slab.Decl, from: u64) -> u32 {
+    var i: u64 = from;
+    const n: u64 = d.len();
+    while i < n {
+        if d.parent.get(i as usize) == slab.NO_NODE {
+            return i as u32;
+        }
+        i = i + 1;
+    }
+    return slab.NO_NODE;
+}
+
+/// First traversable child of `cur`, skipping nested `Overlay` subtrees while
+/// trapped.
+fn focus_child(d: &slab.Decl, cur: u32, trap: u32) -> u32 {
+    if trap == slab.NO_NODE {
+        return d.first_child.get(cur as usize);
+    }
+    const limit: u64 = d.len();
+    var c: u32 = d.first_child.get(cur as usize);
+    var guard: u64 = 0;
+    while true {
+        if c == slab.NO_NODE || guard > limit {
+            return slab.NO_NODE;
+        }
+        if d.kind.get(c as usize) == slab.NodeKind.Overlay {
+            c = d.next_sibling.get(c as usize);
+            guard = guard + 1;
+        } else {
+            return c;
+        }
+    }
+}
+
+/// Depth of `node` within its enclosing overlay or root layer (matching
+/// `layout_measure`, where each `Overlay` starts a fresh layer at depth `0`).
+fn layer_depth(d: &slab.Decl, node: u32, trap: u32) -> u64 {
+    const limit: u64 = d.len();
+    var cur: u32 = d.parent.get(node as usize);
+    var hops: u64 = 0;
+    while true {
+        if cur == slab.NO_NODE || hops >= slab.MAX_TREE_DEPTH || hops > limit {
+            return hops;
+        }
+        const next_hops: u64 = hops + 1;
+        if cur == trap || d.kind.get(cur as usize) == slab.NodeKind.Overlay {
+            return next_hops;
+        }
+        cur = d.parent.get(cur as usize);
+        hops = next_hops;
+    }
+}
+
+/// Advances one pre-order step from `cur` at `depth`, honoring
+/// `MAX_TREE_DEPTH` and `trap`. Matches `layout_measure` by starting a fresh
+/// layer at depth `0` when descending into a non-trapping `Overlay`
+/// (`trap == NO_NODE`) and restoring the overlay's enclosing-layer depth on
+/// ascent so its siblings cannot bypass `MAX_TREE_DEPTH`.
+fn focus_advance(d: &slab.Decl, cur: u32, depth: u64, trap: u32) -> (u32, u64) {
+    const child: u32 = focus_child(d, cur, trap);
+    const eff_depth: u64 = if trap == slab.NO_NODE
+        && d.kind.get(cur as usize) == slab.NodeKind.Overlay
+    {
+        0
+    } else {
+        depth
+    };
+    if child != slab.NO_NODE && eff_depth + 1 < slab.MAX_TREE_DEPTH {
+        return (child, eff_depth + 1);
+    }
+    const limit: u64 = d.len();
+    var node: u32 = cur;
+    var dep: u64 = depth;
+    var guard: u64 = 0;
+    while true {
+        if guard > limit {
+            return (slab.NO_NODE, 0);
+        }
+        if trap != slab.NO_NODE && node == trap {
+            return (slab.NO_NODE, 0);
+        }
+        const ns: u32 = d.next_sibling.get(node as usize);
+        if trap != slab.NO_NODE && ns != slab.NO_NODE
+            && d.kind.get(ns as usize) == slab.NodeKind.Overlay
+        {
+            // Trapped: pass through an Overlay sibling laterally — the walk
+            // never descends into it (focus_child skips it) and the next
+            // iteration continues past it.
+            node = ns;
+            guard = guard + 1;
+            continue;
+        }
+        if ns != slab.NO_NODE {
+            return (ns, dep);
+        }
+        const par: u32 = d.parent.get(node as usize);
+        if par == slab.NO_NODE {
+            return (next_root(d, node as u64 + 1), 0);
+        }
+        const next_dep: u64 = if trap == slab.NO_NODE
+            && d.kind.get(par as usize) == slab.NodeKind.Overlay
+        {
+            layer_depth(d, par, trap)
+        } else if dep > 0 {
+            dep - 1
+        } else {
+            0
+        };
+        node = par;
+        dep = next_dep;
+        guard = guard + 1;
+    }
+}
+
+/// Starting node for a full traversal: `trap` when trapped, else the first
+/// tree root.
+fn focus_start(d: &slab.Decl, trap: u32) -> u32 {
+    if trap != slab.NO_NODE {
+        return trap;
+    }
+    return next_root(d, 0);
+}
+
+/// First focusable node in pre-order within scope, using `f.layout_collapsed`
+/// when `f.layout_synced` is set, or `Id.none()`. Callers must have refreshed
+/// `f.layout_synced` for `d` before calling.
+fn first_focusable(f: ^FocusState, d: &slab.Decl, trap: u32) -> nid.Id {
+    const limit: u64 = d.len();
+    const use_layout: bool = f.layout_synced;
+    var cur: u32 = focus_start(d, trap);
+    var depth: u64 = 0;
+    var guard: u64 = 0;
+    while true {
+        if cur == slab.NO_NODE || guard > limit {
+            return nid.Id.none();
+        }
+        if is_focusable_with(f, d, cur, use_layout) && in_focus_scope(d, trap, cur) {
+            return d.id.get(cur as usize);
+        }
+        const step: (u32, u64) = focus_advance(d, cur, depth, trap);
+        cur = step.0;
+        depth = step.1;
+        guard = guard + 1;
+    }
+}
+
+// ---- trap stack ----------------------------------------------------------------------
+
+/// Returns the index of `target` in `ids[0..len]`, if present.
+fn find_trap_id(ids: &vec.Vec(nid.Id), len: u64, target: nid.Id) -> Option(u64) {
+    var i: u64 = 0;
+    while i < len {
+        if ids.get(i as usize) == target {
+            return Option.Some(i);
+        }
+        i = i + 1;
+    }
+    return Option.None;
+}
+
+/// Synchronizes `f`'s overlay trap stack with `d`, returning the active trap
+/// node index. Prunes closed or duplicate frames anywhere in the stack so
+/// covered-overlay closes neither leak history nor hijack a later reopen; the
+/// oldest dropped frame's saved focus splices into the next surviving frame
+/// (or into `f.current` when the trailing top frame(s) closed).
+///
+/// `check_laid` replaces Upstream's `is_laid: u32 -> bool` callback: `true`
+/// (from `sync_with_layout`) applies the membership test
+/// `l.rect.len() < d.len() || is_laid_overlay(l, still)`; `false` (from
+/// `sync`) treats every discovered overlay as laid, matching Upstream's
+/// `{_ => true}` closure.
+fn sync_traps_with(
+    f: ^FocusState,
+    d: &slab.Decl,
+    trap: u32,
+    l: &slab.Laid,
+    check_laid: bool,
+) -> u32 {
+    const trap_id: nid.Id = if trap == slab.NO_NODE {
+        nid.Id.none()
+    } else {
+        d.id.get(trap as usize)
+    };
+    const n: u64 = if f.trap_ids.len() as u64 < f.saved.len() as u64 {
+        f.trap_ids.len() as u64
+    } else {
+        f.saved.len() as u64
+    };
+    var w: u64 = 0;
+    var carry: Option(nid.Id) = Option.None;
+    var i: u64 = 0;
+    while i < n {
+        const tid: nid.Id = f.trap_ids.get(i as usize);
+        const sv: nid.Id = f.saved.get(i as usize);
+        var alive: bool = false;
+        if trap != slab.NO_NODE {
+            if tid == trap_id {
+                alive = true;
+            } else if !nid.Id.is_none(tid) {
+                const still: u32 = d.find(tid);
+                if still != slab.NO_NODE
+                    && d.kind.get(still as usize) == slab.NodeKind.Overlay
+                    && (d.focus_flags.get(still as usize) & slab.FOCUS_TRAP) != 0
+                {
+                    alive = if check_laid {
+                        l.rect.len() as u64 < d.len() || is_laid_overlay(l, still)
+                    } else {
+                        true
+                    };
+                }
+            }
+        }
+        var dup: bool = false;
+        match find_trap_id(&f.trap_ids, w, tid) {
+            Some(_) => {
+                dup = true;
+            },
+            None => {},
+        }
+        if alive && !dup {
+            var eff_sv: nid.Id = sv;
+            match carry {
+                Some(c) => {
+                    eff_sv = c;
+                },
+                None => {},
+            }
+            carry = Option.None;
+            f.trap_ids.set(w as usize, tid);
+            f.saved.set(w as usize, eff_sv);
+            w = w + 1;
+        } else {
+            var carry_is_none: bool = true;
+            match carry {
+                None => {},
+                Some(_) => {
+                    carry_is_none = false;
+                },
+            }
+            if carry_is_none {
+                carry = Option.Some(sv);
+            }
+        }
+        i = i + 1;
+    }
+    f.trap_ids.truncate(w as usize);
+    f.saved.truncate(w as usize);
+    match carry {
+        Some(restored) => {
+            f.current = restored;
+        },
+        None => {},
+    }
+    if trap != slab.NO_NODE && (w == 0 || f.trap_ids.get((w - 1) as usize) != trap_id) {
+        var ti_opt: Option(u64) = Option.None;
+        match find_trap_id(&f.trap_ids, w, trap_id) {
+            Some(ti) => {
+                ti_opt = Option.Some(ti);
+            },
+            None => {},
+        }
+        match ti_opt {
+            Some(ti) => {
+                // Reordered live overlay brought to top: rotate it above
+                // still-live siblings while preserving the current top's focus
+                // for when this overlay closes again.
+                const restore: nid.Id = f.saved.get((ti + 1) as usize);
+                var j: u64 = ti;
+                while j < w - 1 {
+                    f.trap_ids.set(j as usize, f.trap_ids.get((j + 1) as usize));
+                    if j > ti {
+                        f.saved.set(j as usize, f.saved.get((j + 1) as usize));
+                    }
+                    j = j + 1;
+                }
+                f.trap_ids.set((w - 1) as usize, trap_id);
+                f.saved.set((w - 1) as usize, f.current);
+                f.current = restore;
+            },
+            None => {
+                f.saved.push(f.current);
+                f.trap_ids.push(trap_id);
+            },
+        }
+    }
+    f.in_trap = trap != slab.NO_NODE;
+    return trap;
+}
+
+// ---- fingerprint ---------------------------------------------------------------------
+
+const FP_FLAG_MASK: u8 =
+    slab.FOCUS_CAN | slab.FOCUS_DISABLED | slab.FOCUS_TRAP | slab.FOCUS_COLLAPSED;
+const FP_STYLE_MASK: u8 =
+    packed.SFLAG_WRAP | packed.SFLAG_CLIP | packed.SFLAG_OVERLAY | packed.SFLAG_BACKDROP;
+
+fn sizing_bits(s: sty.Sizing) -> u64 {
+    return match s {
+        sty.Sizing.Hug => {
+            0
+        },
+        sty.Sizing.Fixed(cells) => {
+            1 | ((cells as u64) << 3)
+        },
+        sty.Sizing.Fill => {
+            2 | (1 << 3)
+        },
+        sty.Sizing.FillWeight(weight) => {
+            2 | ((weight as u64) << 3)
+        },
+        sty.Sizing.Percent(percent) => {
+            3 | ((percent as u64) << 3)
+        },
+    };
+}
+
+fn kind_bits(k: slab.NodeKind) -> u64 {
+    return match k {
+        slab.NodeKind.Box => {
+            0
+        },
+        slab.NodeKind.Row => {
+            1
+        },
+        slab.NodeKind.Col => {
+            2
+        },
+        slab.NodeKind.Text => {
+            3
+        },
+        slab.NodeKind.RichText => {
+            4
+        },
+        slab.NodeKind.Spacer => {
+            5
+        },
+        slab.NodeKind.Divider => {
+            6
+        },
+        slab.NodeKind.Button => {
+            7
+        },
+        slab.NodeKind.Badge => {
+            8
+        },
+        slab.NodeKind.Progress => {
+            9
+        },
+        slab.NodeKind.Scroll => {
+            10
+        },
+        slab.NodeKind.Overlay => {
+            11
+        },
+        slab.NodeKind.Canvas => {
+            12
+        },
+        slab.NodeKind.Input => {
+            13
+        },
+        slab.NodeKind.DividerV => {
+            14
+        },
+    };
+}
+
+/// Structural and geometry fingerprint over `d`'s layout-affecting fields
+/// (node tree, kinds, sizes, min/max bounds, layout style flags/padding/
+/// border/gap/align, overlay/scroll slots, text/spans, and focus-relevant
+/// flags — excluding colors and transient `FOCUS_ACTIVE`/`FOCUS_HOVERED`/
+/// `FOCUS_SELECTED`/`FOCUS_PRIMARY` bits) so equal-length or resized rebuilt
+/// `Decl`s invalidate cached layout trap and collapsed state.
+pub fn decl_fingerprint(d: &slab.Decl) -> u64 {
+    const n: u64 = d.len();
+    var h: u64 = fnv_mix(FNV_BASIS, n);
+    h = fnv_mix(h, d.overlays.len() as u64);
+    h = fnv_mix(h, d.scrolls.len() as u64);
+    h = fnv_mix(h, d.inputs.len() as u64);
+    h = fnv_mix(h, d.spans.len() as u64);
+    h = fnv_mix(h, d.text.len() as u64);
+    h = fnv_mix(h, hash.hash_str(d.text.as_str()));
+    var i: u64 = 0;
+    while i < n {
+        const k: slab.NodeKind = d.kind.get(i as usize);
+        const kb: u64 = kind_bits(k);
+        const is_ov: u64 = if k == slab.NodeKind.Overlay { 1 } else { 0 };
+        const ff: u64 = (d.focus_flags.get(i as usize) & FP_FLAG_MASK) as u64;
+        h = fnv_mix(h, ((d.parent.get(i as usize) as u64) << 16) | (ff << 8) | kb);
+        h = fnv_mix(
+            h,
+            ((d.first_child.get(i as usize) as u64) << 32)
+                | d.next_sibling.get(i as usize) as u64,
+        );
+        h = fnv_mix(
+            h,
+            (sizing_bits(d.w.get(i as usize)) << 20) | sizing_bits(d.h.get(i as usize)),
+        );
+        h = fnv_mix(
+            h,
+            ((d.min_w.get(i as usize) as u64) << 48)
+                | ((d.max_w.get(i as usize) as u64) << 32)
+                | ((d.min_h.get(i as usize) as u64) << 16)
+                | d.max_h.get(i as usize) as u64,
+        );
+        const st: packed.TuiStyle = d.style.get(i as usize);
+        const sf: u64 = (st.flags & FP_STYLE_MASK) as u64;
+        const sp: u64 =
+            (st.border as u64) | ((st.gap as u64) << 8) | ((st.align as u64) << 16) | (sf << 24);
+        h = fnv_mix(h, sp);
+        h = fnv_mix(
+            h,
+            ((d.pad_sides.get(i as usize) as u64) << 32) | d.slot.get(i as usize) as u64,
+        );
+        h = fnv_mix(
+            h,
+            ((d.text_off.get(i as usize) as u64) << 32) | d.text_len.get(i as usize) as u64,
+        );
+        h = fnv_mix(
+            h,
+            ((d.span_off.get(i as usize) as u64) << 32) | d.span_len.get(i as usize) as u64,
+        );
+        if is_ov != 0 || ff != 0 {
+            h = fnv_mix(h, d.id.get(i as usize).bits);
+        }
+        i = i + 1;
+    }
+    var oi: usize = 0;
+    while oi < d.overlays.len() {
+        const ov: slab.OverlaySlot = d.overlays.get(oi);
+        h = fnv_mix(
+            h,
+            ((ov.node as u64) << 32) | ((ov.anchor as u64) << 24),
+        );
+        h = fnv_mix(
+            h,
+            (((ov.offset_x as i64) as u64 & 0xffff) << 16)
+                | (((ov.offset_y as i64) as u64 & 0xffff)),
+        );
+        oi = oi + 1;
+    }
+    var si: usize = 0;
+    while si < d.scrolls.len() {
+        const sc: slab.ScrollSlot = d.scrolls.get(si);
+        const sb: u64 = if sc.scrollbar { 1 } else { 0 };
+        h = fnv_mix(h, ((sc.node as u64) << 1) | sb);
+        h = fnv_mix(h, ((sc.offset_x as u64) << 32) | sc.offset_y as u64);
+        si = si + 1;
+    }
+    var ii: usize = 0;
+    while ii < d.inputs.len() {
+        const inp: slab.InputSlot = d.inputs.get(ii);
+        const ml: u64 = if inp.multiline { 1 } else { 0 };
+        h = fnv_mix(h, inp.node as u64);
+        h = fnv_mix(h, ((inp.scroll_y as u64) << 1) | ml);
+        ii = ii + 1;
+    }
+    var spi: usize = 0;
+    while spi < d.spans.len() {
+        const spn: slab.RichSpan = d.spans.get(spi);
+        h = fnv_mix(h, ((spn.off as u64) << 32) | spn.len as u64);
+        spi = spi + 1;
+    }
+    return h;
+}
+
+// ---- layout-cache-aware focusability -------------------------------------------------
+
+fn focus_in_sorted(xs: &vec.Vec(u32), target: u32) -> bool {
+    var lo: u64 = 0;
+    var hi: u64 = xs.len() as u64;
+    while lo < hi {
+        const mid: u64 = lo + (hi - lo) / 2;
+        const v: u32 = xs.get(mid as usize);
+        if v == target {
+            return true;
+        }
+        if v < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return false;
+}
+
+fn focus_layout_matches(f: ^FocusState, d: &slab.Decl) -> bool {
+    return f.layout_synced && d.len() == f.layout_len && decl_fingerprint(d) == f.layout_fp;
+}
+
+fn effective_trap_with(f: ^FocusState, d: &slab.Decl, use_layout: bool) -> u32 {
+    if use_layout {
+        if f.layout_trap == slab.NO_NODE {
+            return slab.NO_NODE;
+        }
+        const lu: u64 = f.layout_trap as u64;
+        if lu < d.len()
+            && d.kind.get(lu as usize) == slab.NodeKind.Overlay
+            && (d.focus_flags.get(lu as usize) & slab.FOCUS_TRAP) != 0
+            && d.id.get(lu as usize) == f.layout_trap_id
+        {
+            return f.layout_trap;
+        }
+    }
+    return active_trap(d);
+}
+
+fn is_focusable_with(f: ^FocusState, d: &slab.Decl, node: u32, use_layout: bool) -> bool {
+    if use_layout {
+        return (
+            has_focus_identity(d, node)
+                && !focus_in_sorted(&f.layout_collapsed, node)
+        );
+    }
+    return is_focusable(d, node);
+}
+
+// ---- sync entries --------------------------------------------------------------------
+
+/// Synchronizes `f` with the current frame's trap and focusable set. Callers
+/// with laid-out geometry should prefer `FocusState.sync_with_layout` so an
+/// already-focused node that is merely scrolled/clipped out of a non-empty
+/// `Scroll` viewport keeps focus.
+pub fn FocusState.sync(self: ^FocusState, d: &slab.Decl) {
+    self.layout_synced = false;
+    self.layout_trap = slab.NO_NODE;
+    self.layout_trap_id = nid.Id.none();
+    self.layout_len = 0;
+    self.layout_fp = 0;
+    self.layout_collapsed.clear();
+    self.layout_kept_scroll_clipped = nid.Id.none();
+    // Upstream passes an `{_ => true}` closure here; the empty Laid placeholder
+    // is never read because check_laid is false (and Laid.new(0) allocates).
+    var placeholder: slab.Laid = slab.Laid.new(0);
+    const trap: u32 = sync_traps_with(self, d, active_trap(d), &placeholder, false);
+    const idx: u32 = d.find(self.current);
+    if !(is_focusable(d, idx) && in_focus_scope(d, trap, idx)) {
+        self.current = first_focusable(self, d, trap);
+    }
+}
+
+/// Synchronizes `f` with the current frame's trap, focusable set, and
+/// laid-out geometry. Evaluates collapsedness directly from `l` without
+/// requiring a prior `sync_collapsed_focus` call, preserving existing focus
+/// when the node is only clipped out of a non-empty `Scroll` viewport while
+/// still moving focus off removed, disabled, out-of-scope, or genuinely
+/// collapsed nodes.
+pub fn FocusState.sync_with_layout(self: ^FocusState, d: &slab.Decl, l: &slab.Laid) {
+    const trap: u32 = sync_traps_with(self, d, active_trap_in_layout(d, l), l, true);
+    const n: u64 = d.len();
+    const has_layout: bool = l.rect.len() as u64 >= n;
+    self.layout_synced = has_layout;
+    self.layout_trap = trap;
+    self.layout_trap_id = if trap == slab.NO_NODE {
+        nid.Id.none()
+    } else {
+        d.id.get(trap as usize)
+    };
+    self.layout_len = n;
+    self.layout_fp = if has_layout { decl_fingerprint(d) } else { 0 };
+    self.layout_collapsed.clear();
+    if has_layout {
+        var i: u64 = 0;
+        while i < n {
+            if (d.focus_flags.get(i as usize) & slab.FOCUS_CAN) != 0
+                && tui_node_is_collapsed(d, l, i)
+            {
+                self.layout_collapsed.push(i as u32);
+            }
+            i = i + 1;
+        }
+    }
+    self.layout_kept_scroll_clipped = nid.Id.none();
+    const idx: u32 = d.find(self.current);
+    const has_id: bool = has_focus_identity(d, idx);
+    const collapsed: bool = has_id && is_collapsed_in_layout(d, l, idx as u64);
+    const scroll_clipped: bool = collapsed && tui_node_is_scroll_clipped(d, l, idx as u64);
+    const keep: bool = has_id && (!collapsed || scroll_clipped);
+    if keep && in_focus_scope(d, trap, idx) {
+        if has_layout && scroll_clipped {
+            self.layout_kept_scroll_clipped = self.current;
+        }
+    } else {
+        self.current = first_focusable(self, d, trap);
+    }
+}
+
+// ---- traversal steps -------------------------------------------------------------------
+
+enum FocusDir {
+    Next,
+    Prev,
+}
+
+fn focus_step(f: ^FocusState, d: &slab.Decl, dir: FocusDir) -> bool {
+    const use_layout: bool = focus_layout_matches(f, d);
+    const trap: u32 = effective_trap_with(f, d, use_layout);
+    const limit: u64 = d.len();
+    var cur: u32 = focus_start(d, trap);
+    var depth: u64 = 0;
+    var guard: u64 = 0;
+    var r_first: nid.Id = nid.Id.none();
+    var r_last: nid.Id = nid.Id.none();
+    var r_prev: nid.Id = nid.Id.none();
+    var r_next: nid.Id = nid.Id.none();
+    var r_saw: bool = false;
+    while cur != slab.NO_NODE && guard <= limit {
+        const can: bool = is_focusable_with(f, d, cur, use_layout);
+        const id: nid.Id = d.id.get(cur as usize);
+        const cur_match: bool = !nid.Id.is_none(id) && id == f.current;
+        const in_scope: bool = (can || cur_match) && in_focus_scope(d, trap, cur);
+        const is_hit: bool = can && in_scope;
+        const is_cur: bool = cur_match && in_scope;
+        if is_hit && nid.Id.is_none(r_first) {
+            r_first = id;
+        }
+        if is_hit {
+            r_last = id;
+        }
+        if is_hit && !r_saw && !is_cur {
+            r_prev = id;
+        }
+        if is_hit && r_saw && nid.Id.is_none(r_next) {
+            r_next = id;
+        }
+        const step: (u32, u64) = focus_advance(d, cur, depth, trap);
+        cur = step.0;
+        depth = step.1;
+        guard = guard + 1;
+        r_saw = r_saw || is_cur;
+    }
+    if nid.Id.is_none(r_first) {
+        if use_layout && r_saw && !nid.Id.is_none(f.current)
+            && f.current == f.layout_kept_scroll_clipped
+        {
+            return false;
+        }
+        const had: bool = !nid.Id.is_none(f.current);
+        f.current = nid.Id.none();
+        f.layout_kept_scroll_clipped = nid.Id.none();
+        return had;
+    }
+    const old: nid.Id = f.current;
+    var target: nid.Id = r_first;
+    if r_saw {
+        if dir == FocusDir.Next {
+            if !nid.Id.is_none(r_next) {
+                target = r_next;
+            }
+        } else {
+            if !nid.Id.is_none(r_prev) {
+                target = r_prev;
+            } else {
+                target = r_last;
+            }
+        }
+    }
+    f.current = target;
+    f.layout_kept_scroll_clipped = nid.Id.none();
+    return target != old;
+}
+
+/// Moves focus to the next focusable node in scope, wrapping around. Returns
+/// whether focus changed.
+pub fn FocusState.next(self: ^FocusState, d: &slab.Decl) -> bool {
+    return focus_step(self, d, FocusDir.Next);
+}
+
+/// Moves focus to the previous focusable node in scope, wrapping around.
+/// Returns whether focus changed.
+pub fn FocusState.prev(self: ^FocusState, d: &slab.Decl) -> bool {
+    return focus_step(self, d, FocusDir.Prev);
+}
+
+/// Sets focus to `target` when it is focusable and in scope. Returns whether
+/// focus changed.
+pub fn FocusState.set(self: ^FocusState, d: &slab.Decl, target: nid.Id) -> bool {
+    const use_layout: bool = focus_layout_matches(self, d);
+    const trap: u32 = effective_trap_with(self, d, use_layout);
+    const idx: u32 = d.find(target);
+    const ok: bool =
+        idx != slab.NO_NODE && is_focusable_with(self, d, idx, use_layout)
+            && in_focus_scope(d, trap, idx);
+    if !ok {
+        return false;
+    }
+    const old: nid.Id = self.current;
+    self.current = target;
+    self.layout_kept_scroll_clipped = nid.Id.none();
+    return old != target;
+}

@@ -1,0 +1,302 @@
+// p11_feedback.craft — P11.3 demo: kit feedback widgets.
+//
+// Builds the spinner glyph tables and the compact one-row toast from
+// examples/tui/src/kit/feedback.craft (the port of
+// the upstream tui/kit/feedback), dumps the resulting node trees, and
+// asserts the structure / ids / packed styles / leaf text / hazard stripping
+// against hand-computed expectations. Prints PASS and exits 0, or FAIL lines
+// and a non-zero status.
+
+use io = include(std/io.craft);
+use txt = include(std/str.craft);
+use view = include(../src/view.craft);
+use feedback = include(../src/kit/feedback.craft);
+use slab = include(../src/engine/slab.craft);
+use packed = include(../src/engine/packed.craft);
+use sty = include(../src/style.craft);
+use theme = include(../src/theme.craft);
+use nid = include(../src/id.craft);
+use color = include(../tokens/src/cell_bits.craft);
+
+pub enum Msg {
+    Tick,
+}
+
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn kind_name(k: slab.NodeKind) -> str(static) {
+    match k {
+        slab.NodeKind.Row => {
+            return "Row";
+        },
+        slab.NodeKind.Col => {
+            return "Col";
+        },
+        slab.NodeKind.Box => {
+            return "Box";
+        },
+        slab.NodeKind.Text => {
+            return "Text";
+        },
+        slab.NodeKind.RichText => {
+            return "RichText";
+        },
+        _ => {
+            return "Node";
+        },
+    }
+}
+
+fn dump(v: ^view.View(Msg), node: u32, depth: u32) {
+    var i: u32 = 0;
+    while i < depth {
+        io.print("  ");
+        i = i + 1;
+    }
+    io.print(kind_name(v.decl.kind.get(node as usize)));
+    io.print(" #");
+    io.println(node);
+    var c: u32 = v.decl.first_child.get(node as usize);
+    while c != slab.NO_NODE {
+        dump(v, c, depth + 1);
+        c = v.decl.next_sibling.get(c as usize);
+    }
+}
+
+fn fresh(cols: u16, rows: u16) -> view.View(Msg) {
+    return view.View(Msg).new(64, cols, rows, theme.Theme.dark(theme.ColorDepth.Truecolor));
+}
+
+// ---- spinner_glyph ----------------------------------------------------------------------------
+
+fn case_spinner() -> u32 {
+    var fails: u32 = 0;
+
+    // Braille: 10 frames, wrapping every 10. Frames 0..=11 spell out the two
+    // full cycles plus the first two frames of the third.
+    var braille: txt.String = txt.String.new();
+    var ascii: txt.String = txt.String.new();
+    var i: u64 = 0;
+    while i < 12 {
+        braille.push_str(feedback.spinner_glyph(i, feedback.SpinnerStyle.Braille));
+        i = i + 1;
+    }
+    i = 0;
+    while i < 6 {
+        ascii.push_str(feedback.spinner_glyph(i, feedback.SpinnerStyle.Ascii));
+        i = i + 1;
+    }
+    io.println("-- spinner_glyph sequences:");
+    io.println("  braille[0..12] = ", braille.as_str());
+    io.println("  ascii[0..6]    = ", ascii.as_str());
+    fails = fails + check(
+        braille.as_str() == "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠋⠙",
+        "spinner: braille sequence"
+    );
+    fails = fails + check(ascii.as_str() == "|/-\\|/", "spinner: ascii sequence");
+
+    // The Upstream default style (Braille) matches the explicit form, and a large
+    // frame index wraps by modulus: 1_000_000_007 % 10 == 7 and % 4 == 3.
+    var wrap_ok: bool = true;
+    var f: u64 = 0;
+    while f < 10 {
+        wrap_ok = wrap_ok && feedback.spinner_glyph_braille(f)
+            == feedback.spinner_glyph(f, feedback.SpinnerStyle.Braille);
+        f = f + 1;
+    }
+    fails = fails + check(wrap_ok, "spinner: braille default style matches explicit");
+    fails = fails + check(
+        feedback.spinner_glyph(1_000_000_007, feedback.SpinnerStyle.Braille) == "⠧",
+        "spinner: braille wraps mod 10"
+    );
+    fails = fails + check(
+        feedback.spinner_glyph(1_000_000_007, feedback.SpinnerStyle.Ascii) == "\\",
+        "spinner: ascii wraps mod 4"
+    );
+    // The two glyph sets are disjoint in length and content.
+    fails = fails + check(feedback.ASCII_SPINNER.len == 4, "spinner: 4 ascii frames");
+    fails = fails + check(feedback.BRAILLE_SPINNER.len == 10, "spinner: 10 braille frames");
+    return fails;
+}
+
+// ---- toast_pen ------------------------------------------------------------------------------
+
+fn case_toast_pen() -> u32 {
+    var fails: u32 = 0;
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    fails = fails + check(
+        feedback.toast_pen(feedback.ToastKind.Info, th).foreground.raw == th.link.foreground.raw,
+        "toast_pen: Info is the link pen"
+    );
+    fails = fails + check(
+        feedback.toast_pen(feedback.ToastKind.Ok, th).foreground.raw == th.ok.foreground.raw,
+        "toast_pen: Ok is the ok pen"
+    );
+    fails = fails + check(
+        feedback.toast_pen(feedback.ToastKind.Warn, th).attributes == th.warn.attributes,
+        "toast_pen: Warn carries the warn attributes"
+    );
+    fails = fails + check(
+        feedback.toast_pen(feedback.ToastKind.Danger, th).foreground.raw
+            == th.danger.foreground.raw,
+        "toast_pen: Danger is the danger pen"
+    );
+    return fails;
+}
+
+// ---- toast ----------------------------------------------------------------------------------
+
+fn case_toast() -> u32 {
+    var fails: u32 = 0;
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+
+    // Info toast: Row { Text } keyed under the root scope.
+    var v: view.View(Msg) = fresh(80, 24);
+    const ie: view.ViewErr = feedback.toast(Msg, ^v, "t-info", feedback.ToastKind.Info, "Saved");
+    fails = fails + check(ie == view.ViewErr.Done, "toast: closes cleanly");
+    fails = fails + check(v.decl.kind.len() == 2, "toast: two nodes");
+    fails = fails + check(v.decl.kind.get(0) == slab.NodeKind.Row, "toast: root is Row");
+    fails = fails + check(v.decl.kind.get(1) == slab.NodeKind.Text, "toast: child is Text");
+    fails = fails + check(
+        v.decl.id.get(0) == nid.Id.child(nid.Id.root(), "t-info"),
+        "toast: keyed id"
+    );
+    // Row box: fill width, one row tall, raised surface, horizontal padding 1.
+    fails = fails + check(v.decl.w.get(0) == sty.Sizing.Fill, "toast: fill width");
+    fails = fails + check(v.decl.h.get(0) == sty.Sizing.Fixed(1), "toast: one row tall");
+    fails = fails + check(v.decl.style.get(0).bg == th.raised.raw, "toast: raised background");
+    fails = fails + check(
+        v.decl.pad_sides.get(0) == packed.pack_insets(sty.Insets.x(1)),
+        "toast: x(1) padding"
+    );
+    fails = fails + check(v.decl.style.get(0).gap == 0, "toast: no gap");
+    // Text leaf: the Info ink on the raised surface, bold.
+    const t_st: packed.TuiStyle = v.decl.style.get(1);
+    fails = fails + check(t_st.fg == th.link.foreground.raw, "toast: info ink");
+    fails = fails + check(t_st.bg == th.raised.raw, "toast: leaf background raised");
+    fails = fails + check((t_st.attr & color.ATTR_BOLD) != 0, "toast: bold text");
+    fails = fails + check(v.decl.text.as_str() == "Saved", "toast: leaf text");
+    fails = fails + check(v.decl.text_off.get(1) == 0 && v.decl.text_len.get(1) == 5, "toast: text slice");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "toast: finish_build");
+
+    io.println("-- toast (Info):");
+    dump(^v, 0, 0);
+
+    // The other three severities paint with their own pens.
+    const kinds: [4]feedback.ToastKind = [
+        feedback.ToastKind.Info,
+        feedback.ToastKind.Ok,
+        feedback.ToastKind.Warn,
+        feedback.ToastKind.Danger,
+    ];
+    var k: usize = 0;
+    while k < 4 {
+        var w: view.View(Msg) = fresh(40, 6);
+        const kind: feedback.ToastKind = kinds[k];
+        const pen: sty.InkPen = feedback.toast_pen(kind, th);
+        const ke: view.ViewErr = feedback.toast(Msg, ^w, "t", kind, "hi");
+        fails = fails + check(ke == view.ViewErr.Done, "toast: kind closes cleanly");
+        fails = fails + check(
+            w.decl.style.get(1).fg == pen.foreground.raw,
+            "toast: severity ink on the leaf"
+        );
+        fails = fails + check(
+            (w.decl.style.get(1).attr & pen.attributes) == pen.attributes,
+            "toast: severity attributes on the leaf"
+        );
+        k = k + 1;
+    }
+    return fails;
+}
+
+// ---- toast: hazard-stripped text ------------------------------------------------------------
+
+fn case_toast_hazard() -> u32 {
+    // "saved" ESC "[31m" "!" — the SGR sequence is consumed, the rest kept.
+    var hostile: txt.String = txt.String.new();
+    hostile.push_str("saved");
+    hostile.push_byte(0x1b);
+    hostile.push_str("[31m");
+    hostile.push_str("!");
+    var v: view.View(Msg) = fresh(40, 6);
+    const he: view.ViewErr = feedback.toast(
+        Msg, ^v, "hz", feedback.ToastKind.Ok, hostile.as_str()
+    );
+    var fails: u32 = 0;
+    fails = fails + check(he == view.ViewErr.Done, "hazard: closes cleanly");
+    io.println("-- toast (hazard-stripped):");
+    io.println("  input  = ", hostile.as_str());
+    io.println("  output = ", v.decl.text.as_str());
+    fails = fails + check(v.decl.text.as_str() == "saved!", "hazard: SGR sequence dropped");
+    var esc_seen: bool = false;
+    var oi: usize = 0;
+    const out: str = v.decl.text.as_str();
+    while oi < out.len {
+        esc_seen = esc_seen || out[oi] == 0x1b;
+        oi = oi + 1;
+    }
+    fails = fails + check(!esc_seen, "hazard: no ESC survives");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "hazard: finish_build");
+    return fails;
+}
+
+// ---- several toasts stacked ----------------------------------------------------------------------
+
+fn stack_body(v: ^view.View(Msg)) {
+    const a: view.ViewErr = feedback.toast(Msg, v, "one", feedback.ToastKind.Info, "saved");
+    const b: view.ViewErr = feedback.toast(Msg, ^v, "two", feedback.ToastKind.Danger, "failed");
+    // Both closes must succeed; the block-form errors are surfaced by the
+    // caller's finish_build.
+    const _sa: view.ViewErr = a;
+    const _sb: view.ViewErr = b;
+}
+
+fn case_stack() -> u32 {
+    var fails: u32 = 0;
+    var v: view.View(Msg) = fresh(40, 12);
+    const col: view.Group = v.open_col(sty.Box.hug());
+    stack_body(^v);
+    const ce: view.ViewErr = v.end(col);
+    fails = fails + check(ce == view.ViewErr.Done, "stack: column closes");
+    // Col { Row { Text }, Row { Text } }
+    fails = fails + check(v.decl.kind.len() == 5, "stack: five nodes");
+    fails = fails + check(v.decl.kind.get(0) == slab.NodeKind.Col, "stack: root is Col");
+    fails = fails + check(v.decl.kind.get(1) == slab.NodeKind.Row, "stack: first toast is a Row");
+    fails = fails + check(v.decl.kind.get(1 + 1 + 1) == slab.NodeKind.Row, "stack: second toast is a Row");
+    fails = fails + check(
+        v.decl.id.get(1) == nid.Id.child(nid.Id.root(), "one"),
+        "stack: first toast id"
+    );
+    fails = fails + check(
+        v.decl.id.get(3) == nid.Id.child(nid.Id.root(), "two"),
+        "stack: second toast id"
+    );
+    fails = fails + check(v.decl.text.as_str() == "savedfailed", "stack: leaf text");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "stack: finish_build");
+
+    io.println("-- two stacked toasts:");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+pub fn main() -> i32 {
+    var fails: u32 = 0;
+    fails = fails + case_spinner();
+    fails = fails + case_toast_pen();
+    fails = fails + case_toast();
+    fails = fails + case_toast_hazard();
+    fails = fails + case_stack();
+
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

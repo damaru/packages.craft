@@ -1,0 +1,403 @@
+// p11_dialog.craft — P11.2 demo: kit dialog widgets.
+//
+// Builds the modal and confirm_dialog from examples/tui/src/kit/dialog.craft
+// (the port of the upstream tui/kit/dialog), dumps the resulting node
+// trees, and asserts the structure / ids / packed styles / messages / leaf
+// text against hand-computed expectations (the dialog layout arithmetic in
+// Upstream's confirm_dialog is replicated by hand in the comments below). Prints
+// PASS and exits 0, or FAIL lines and a non-zero status.
+
+use io = include(std/io.craft);
+use view = include(../src/view.craft);
+use leaves = include(../src/leaves.craft);
+use dialog = include(../src/kit/dialog.craft);
+use slab = include(../src/engine/slab.craft);
+use packed = include(../src/engine/packed.craft);
+use sty = include(../src/style.craft);
+use theme = include(../src/theme.craft);
+use nid = include(../src/id.craft);
+use color = include(../tokens/src/cell_bits.craft);
+
+pub enum Msg {
+    Ok,
+    Cancel,
+}
+
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn kind_name(k: slab.NodeKind) -> str(static) {
+    match k {
+        slab.NodeKind.Box => {
+            return "Box";
+        },
+        slab.NodeKind.Row => {
+            return "Row";
+        },
+        slab.NodeKind.Col => {
+            return "Col";
+        },
+        slab.NodeKind.Text => {
+            return "Text";
+        },
+        slab.NodeKind.Divider => {
+            return "Divider";
+        },
+        slab.NodeKind.Button => {
+            return "Button";
+        },
+        slab.NodeKind.Overlay => {
+            return "Overlay";
+        },
+        _ => {
+            return "Node";
+        },
+    }
+}
+
+fn dump(v: ^view.View(Msg), node: u32, depth: u32) {
+    var i: u32 = 0;
+    while i < depth {
+        io.print("  ");
+        i = i + 1;
+    }
+    io.print(kind_name(v.decl.kind.get(node as usize)));
+    io.print(" #");
+    io.println(node);
+    var c: u32 = v.decl.first_child.get(node as usize);
+    while c != slab.NO_NODE {
+        dump(v, c, depth + 1);
+        c = v.decl.next_sibling.get(c as usize);
+    }
+}
+
+fn fresh(cols: u16, rows: u16) -> view.View(Msg) {
+    return view.View(Msg).new(64, cols, rows, theme.Theme.dark(theme.ColorDepth.Truecolor));
+}
+
+// ---- resolve_modal_overlay -------------------------------------------------------------------
+
+fn case_resolve() -> u32 {
+    var fails: u32 = 0;
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+
+    // All-defaults overlay gets every modal default applied.
+    const r: sty.Overlay = dialog.resolve_modal_overlay(sty.Overlay.default(), th);
+    fails = fails + check(r.background.raw == th.overlay.raw, "resolve: overlay bg");
+    fails = fails + check(r.border == sty.Border.Rounded, "resolve: rounded border");
+    fails = fails + check(r.border_color.raw == th.border_focus.raw, "resolve: focus border colour");
+    fails = fails + check(r.padding == sty.Insets.x(1), "resolve: x(1) padding");
+
+    // Explicit fields survive (Upstream's `..overlay` spread semantics).
+    var explicit: sty.Overlay = sty.Overlay.default();
+    explicit.background = color.PackedColor.rgb(10, 20, 30);
+    explicit.border = sty.Border.Single;
+    explicit.border_color = color.PackedColor.rgb(40, 50, 60);
+    explicit.padding = sty.Insets.all(2);
+    const e: sty.Overlay = dialog.resolve_modal_overlay(explicit, th);
+    fails = fails + check(e.background.raw == color.PackedColor.rgb(10, 20, 30).raw, "resolve: explicit bg kept");
+    fails = fails + check(e.border == sty.Border.Single, "resolve: explicit border kept");
+    fails = fails + check(e.border_color.raw == color.PackedColor.rgb(40, 50, 60).raw, "resolve: explicit border colour kept");
+    fails = fails + check(e.padding == sty.Insets.all(2), "resolve: explicit padding kept");
+    return fails;
+}
+
+// ---- modal ----------------------------------------------------------------------------------
+
+fn modal_body(v: ^view.View(Msg)) {
+    leaves.text(Msg, v, "modal-body", leaves.text_options());
+}
+
+fn case_modal() -> u32 {
+    var fails: u32 = 0;
+    var v: view.View(Msg) = fresh(80, 24);
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+
+    const err: view.ViewErr = dialog.modal(Msg, ^v, "md", "Title", sty.Overlay.default(), modal_body);
+    fails = fails + check(err == view.ViewErr.Done, "modal: closes cleanly");
+    // Overlay { Text("Title"), Divider, Text("modal-body") }
+    fails = fails + check(v.decl.kind.len() == 4, "modal: four nodes");
+    fails = fails + check(v.decl.kind.get(0) == slab.NodeKind.Overlay, "modal: root is Overlay");
+    fails = fails + check(v.decl.kind.get(1) == slab.NodeKind.Text, "modal: title is Text");
+    fails = fails + check(v.decl.kind.get(2) == slab.NodeKind.Divider, "modal: divider");
+    fails = fails + check(v.decl.kind.get(3) == slab.NodeKind.Text, "modal: body is Text");
+    fails = fails + check(v.decl.id.get(0) == nid.Id.child(nid.Id.root(), "md"), "modal: keyed id");
+    // resolve_modal_overlay defaults on the overlay node.
+    const st: packed.TuiStyle = v.decl.style.get(0);
+    fails = fails + check(st.bg == th.overlay.raw, "modal: overlay background");
+    fails = fails + check(st.border == packed.BORDER_ROUNDED, "modal: rounded border");
+    fails = fails + check(v.decl.aux_color.get(0) == th.border_focus.raw, "modal: focus border colour");
+    fails = fails + check(v.decl.pad_sides.get(0) == packed.pack_insets(sty.Insets.x(1)), "modal: x(1) padding");
+    fails = fails + check((st.flags & packed.SFLAG_OVERLAY) != 0, "modal: overlay flag");
+    fails = fails + check((st.flags & packed.SFLAG_BACKDROP) != 0, "modal: backdrop flag");
+    fails = fails + check((v.decl.focus_flags.get(0) & slab.FOCUS_TRAP) != 0, "modal: focus trap");
+    fails = fails + check(v.decl.w.get(0) == sty.Sizing.Hug, "modal: hug width");
+    // Title text uses the title pen, bold; divider uses the border colour.
+    const t_st: packed.TuiStyle = v.decl.style.get(1);
+    fails = fails + check(t_st.fg == th.title.foreground.raw, "modal: title fg");
+    fails = fails + check((t_st.attr & color.ATTR_BOLD) != 0, "modal: title bold");
+    const d_st: packed.TuiStyle = v.decl.style.get(2);
+    fails = fails + check(d_st.fg == th.border.raw, "modal: divider fg");
+    fails = fails + check(v.decl.text.as_str() == "Titlemodal-body", "modal: leaf text");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "modal: finish_build");
+
+    io.println("-- modal:");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+// ---- confirm_dialog (roomy) ----------------------------------------------------------------
+
+fn case_confirm_roomy() -> u32 {
+    var fails: u32 = 0;
+    var v: view.View(Msg) = fresh(80, 24);
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+
+    // Hand-computed geometry (Upstream's confirm_dialog arithmetic):
+    //   labels "Cancel"(6)/"OK"(2), first graphemes 1/1.
+    //   width Fixed(44) -> target_w 44; height Hug -> vh 24.
+    //   dlg_w 44, dlg_h 24; pad_x 1 (44 > 8, 2 <= 40); chrome_x 4; avail 40.
+    //   stack_actions false (2 <= 40); pad_y 1; gap 1.
+    //   cascade: 6+2+6 = 14 <= 40 -> gap 2, default paddings.
+    const err: view.ViewErr = dialog.confirm_dialog(
+        Msg, ^v, "confirm", "Delete?", "Really delete everything?", Msg.Ok, Msg.Cancel, dialog.confirm_options()
+    );
+    fails = fails + check(err == view.ViewErr.Done, "roomy: closes cleanly");
+    // Overlay { Text, Divider, Box { Text }, Row { Button, Button } }
+    fails = fails + check(v.decl.kind.len() == 8, "roomy: eight nodes");
+    fails = fails + check(v.decl.kind.get(0) == slab.NodeKind.Overlay, "roomy: root is Overlay");
+    fails = fails + check(v.decl.kind.get(1) == slab.NodeKind.Text, "roomy: title Text");
+    fails = fails + check(v.decl.kind.get(2) == slab.NodeKind.Divider, "roomy: divider");
+    fails = fails + check(v.decl.kind.get(3) == slab.NodeKind.Box, "roomy: prompt Box");
+    fails = fails + check(v.decl.kind.get(4) == slab.NodeKind.Text, "roomy: prompt Text");
+    fails = fails + check(v.decl.kind.get(5) == slab.NodeKind.Row, "roomy: actions Row");
+    fails = fails + check(v.decl.kind.get(6) == slab.NodeKind.Button, "roomy: cancel Button");
+    fails = fails + check(v.decl.kind.get(7) == slab.NodeKind.Button, "roomy: ok Button");
+    // Id scoping: overlay keys "confirm"; prompt/actions key under it; buttons
+    // under the actions row.
+    const oid: nid.Id = nid.Id.child(nid.Id.root(), "confirm");
+    fails = fails + check(v.decl.id.get(0) == oid, "roomy: overlay id");
+    fails = fails + check(v.decl.id.get(3) == nid.Id.child(oid, "prompt"), "roomy: prompt id");
+    fails = fails + check(v.decl.id.get(5) == nid.Id.child(oid, "actions"), "roomy: actions id");
+    fails = fails + check(v.decl.id.get(6) == nid.Id.child(nid.Id.child(oid, "actions"), "cancel"), "roomy: cancel id");
+    fails = fails + check(v.decl.id.get(7) == nid.Id.child(nid.Id.child(oid, "actions"), "ok"), "roomy: ok id");
+    // Overlay box: Fixed(44) wide, options.height (Hug), overlay bg, focus
+    // border, xy(1,1) padding, gap 1, backdrop + trap flags.
+    const st: packed.TuiStyle = v.decl.style.get(0);
+    fails = fails + check(st.bg == th.overlay.raw, "roomy: overlay bg");
+    fails = fails + check(st.border == packed.BORDER_ROUNDED, "roomy: rounded border");
+    fails = fails + check(v.decl.aux_color.get(0) == th.border_focus.raw, "roomy: border colour");
+    fails = fails + check(v.decl.pad_sides.get(0) == packed.pack_insets(sty.Insets.xy(1, 1)), "roomy: xy(1,1) padding");
+    fails = fails + check(st.gap == 1, "roomy: gap 1");
+    fails = fails + check(v.decl.w.get(0) == sty.Sizing.Fixed(44), "roomy: fixed 44 width");
+    fails = fails + check(v.decl.h.get(0) == sty.Sizing.Hug, "roomy: hug height option");
+    fails = fails + check((st.flags & packed.SFLAG_OVERLAY) != 0, "roomy: overlay flag");
+    fails = fails + check((st.flags & packed.SFLAG_BACKDROP) != 0, "roomy: backdrop flag");
+    fails = fails + check((v.decl.focus_flags.get(0) & slab.FOCUS_TRAP) != 0, "roomy: focus trap");
+    // Prompt box: fill width, hug height, clipped.
+    fails = fails + check(v.decl.w.get(3) == sty.Sizing.Fill, "roomy: prompt fill width");
+    fails = fails + check(v.decl.h.get(3) == sty.Sizing.Hug, "roomy: prompt hug height");
+    fails = fails + check((v.decl.style.get(3).flags & packed.SFLAG_CLIP) != 0, "roomy: prompt clips");
+    // Prompt text: fill width, wrap flag.
+    fails = fails + check(v.decl.w.get(4) == sty.Sizing.Fill, "roomy: prompt text fill");
+    fails = fails + check((v.decl.style.get(4).flags & packed.SFLAG_WRAP) != 0, "roomy: prompt text wraps");
+    // Actions row: fill width, min height 1, gap 2, justified end.
+    fails = fails + check(v.decl.w.get(5) == sty.Sizing.Fill, "roomy: actions fill width");
+    fails = fails + check(v.decl.min_h.get(5) == 1, "roomy: actions min height 1");
+    fails = fails + check(v.decl.style.get(5).gap == 2, "roomy: actions gap 2");
+    fails = fails + check((v.decl.style.get(5).align & 0xf0) == packed.JUSTIFY_END, "roomy: actions justify end");
+    // Buttons: hug width, x(1) padding, one row tall; ok is primary.
+    fails = fails + check(v.decl.w.get(6) == sty.Sizing.Hug, "roomy: cancel hug width");
+    fails = fails + check(v.decl.pad_sides.get(6) == packed.pack_insets(sty.Insets.x(1)), "roomy: cancel x(1) padding");
+    fails = fails + check(v.decl.h.get(6) == sty.Sizing.Fixed(1), "roomy: cancel one row");
+    fails = fails + check(v.decl.w.get(7) == sty.Sizing.Hug, "roomy: ok hug width");
+    fails = fails + check((v.decl.focus_flags.get(6) & slab.FOCUS_CAN) != 0, "roomy: cancel focusable");
+    fails = fails + check((v.decl.focus_flags.get(7) & slab.FOCUS_PRIMARY) != 0, "roomy: ok primary");
+    // Messages: cancel pushed first, then ok.
+    fails = fails + check(v.msgs.len() == 2, "roomy: two messages");
+    fails = fails + check(v.msgs.get(0) == Msg.Cancel, "roomy: msgs[0] is cancel");
+    fails = fails + check(v.msgs.get(1) == Msg.Ok, "roomy: msgs[1] is ok");
+    fails = fails + check(v.decl.msg_idx.get(6) == 0, "roomy: cancel msg index");
+    fails = fails + check(v.decl.msg_idx.get(7) == 1, "roomy: ok msg index");
+    // Concatenated leaf text.
+    fails = fails + check(v.decl.text.as_str() == "Delete?Really delete everything?CancelOK", "roomy: leaf text");
+    fails = fails + check(v.decl.text.as_str()[0..7] == "Delete?", "roomy: title slice");
+    fails = fails + check(v.decl.text_off.get(4) == 7 && v.decl.text_len.get(4) == 25, "roomy: prompt slice bounds");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "roomy: finish_build");
+
+    io.println("-- confirm_dialog (roomy 80x24):");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+fn case_confirm_hug() -> u32 {
+    var fails: u32 = 0;
+    var v: view.View(Msg) = fresh(80, 24);
+    // Hug width: max(title 7, cancel+ok+6 = 14, prompt lines 20 and 10) = 20,
+    // +4 padding = 24 <= 80 -> Fixed(24). Cascade branch 1 (14 <= avail 20).
+    var opts: dialog.ConfirmOptions = dialog.confirm_options();
+    opts.width = sty.Sizing.Hug;
+    const err: view.ViewErr = dialog.confirm_dialog(
+        Msg, ^v, "hug", "Delete?", "Confirm? This cannot\nbe undone.", Msg.Ok, Msg.Cancel, opts
+    );
+    fails = fails + check(err == view.ViewErr.Done, "hug: closes cleanly");
+    fails = fails + check(v.decl.w.get(0) == sty.Sizing.Fixed(24), "hug: width 24");
+    fails = fails + check(v.decl.kind.len() == 8, "hug: eight nodes");
+    fails = fails + check(v.decl.style.get(5).gap == 2, "hug: action gap 2");
+    fails = fails + check(v.decl.pad_sides.get(6) == packed.pack_insets(sty.Insets.x(1)), "hug: cancel default padding");
+    fails = fails + check(
+        v.decl.text.as_str() == "Delete?Confirm? This cannot\nbe undone.CancelOK",
+        "hug: leaf text"
+    );
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "hug: finish_build");
+
+    io.println("-- confirm_dialog (hug width):");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+// ---- confirm_dialog: hug overflow sheds to exact widths ------------------------------------
+
+fn case_confirm_hug_overflow() -> u32 {
+    var fails: u32 = 0;
+    // vw 12: hug total 24 > 12 -> target = vw = 12. pad_x 1, chrome_x 4,
+    // avail 8. Cascade lands on `c_txt + o_txt <= avail` (8 <= 8): gap 0,
+    // exact label widths with tight padding.
+    var v: view.View(Msg) = fresh(12, 24);
+    var opts: dialog.ConfirmOptions = dialog.confirm_options();
+    opts.width = sty.Sizing.Hug;
+    const err: view.ViewErr = dialog.confirm_dialog(
+        Msg, ^v, "ov", "Delete?", "Confirm? This cannot\nbe undone.", Msg.Ok, Msg.Cancel, opts
+    );
+    fails = fails + check(err == view.ViewErr.Done, "hug-overflow: closes cleanly");
+    fails = fails + check(v.decl.w.get(0) == sty.Sizing.Fixed(12), "hug-overflow: width clamped to viewport");
+    fails = fails + check(v.decl.style.get(5).gap == 0, "hug-overflow: action gap 0");
+    fails = fails + check(v.decl.w.get(6) == sty.Sizing.Fixed(6), "hug-overflow: cancel width 6");
+    fails = fails + check(v.decl.w.get(7) == sty.Sizing.Fixed(2), "hug-overflow: ok width 2");
+    fails = fails + check(v.decl.pad_sides.get(6) == 0, "hug-overflow: cancel tight padding");
+    fails = fails + check(v.decl.pad_sides.get(7) == 0, "hug-overflow: ok tight padding");
+    fails = fails + check(v.decl.text.as_str() == "Delete?Confirm? This cannot\nbe undone.CancelOK", "hug-overflow: labels intact");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "hug-overflow: finish_build");
+    return fails;
+}
+
+// ---- confirm_dialog: stacked actions ----------------------------------------------------------------
+
+fn case_confirm_stacked() -> u32 {
+    var fails: u32 = 0;
+    // 3x8: dlg_w 3 -> pad_x 0, chrome_x 2, avail 1; labels' first graphemes
+    // sum to 2 > 1 and dlg_h 8 >= 4 -> stacked column.
+    var v: view.View(Msg) = fresh(3, 8);
+    const err: view.ViewErr = dialog.confirm_dialog(
+        Msg, ^v, "st", "T", "P", Msg.Ok, Msg.Cancel, dialog.confirm_options()
+    );
+    fails = fails + check(err == view.ViewErr.Done, "stacked: closes cleanly");
+    // Overlay { Text, Divider, Box { Text }, Col { Button, Button } }
+    fails = fails + check(v.decl.kind.len() == 8, "stacked: eight nodes");
+    fails = fails + check(v.decl.kind.get(5) == slab.NodeKind.Col, "stacked: actions are a Col");
+    fails = fails + check(v.decl.w.get(5) == sty.Sizing.Fill, "stacked: col fill width");
+    fails = fails + check(v.decl.min_h.get(5) == 2, "stacked: col min height 2");
+    fails = fails + check(v.decl.id.get(5) == nid.Id.child(nid.Id.child(nid.Id.root(), "st"), "actions"), "stacked: actions id");
+    // Buttons stack: fill width, tight padding; avail 1 fits both first
+    // graphemes so the full labels stay.
+    fails = fails + check(v.decl.w.get(6) == sty.Sizing.Fill, "stacked: cancel fill width");
+    fails = fails + check(v.decl.w.get(7) == sty.Sizing.Fill, "stacked: ok fill width");
+    fails = fails + check(v.decl.pad_sides.get(6) == packed.pack_insets(sty.Insets.zero()), "stacked: cancel tight padding");
+    fails = fails + check(v.decl.text.as_str() == "TPCancelOK", "stacked: leaf text");
+    fails = fails + check(v.decl.style.get(0).gap == 0, "stacked: gap 0 (stack && dlg_h <= 8)");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "stacked: finish_build");
+
+    io.println("-- confirm_dialog (stacked 3x8):");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+// ---- confirm_dialog: tiny viewport falls back to N/Y labels ---------------------------------
+
+fn case_confirm_tiny() -> u32 {
+    var fails: u32 = 0;
+    // 2x8: avail 0 -> the `avail < 2` branch: fill-width tight buttons, and
+    // both first graphemes cannot fit -> "N"/"Y" fallback labels.
+    var v: view.View(Msg) = fresh(2, 8);
+    const err: view.ViewErr = dialog.confirm_dialog(
+        Msg, ^v, "tiny", "T", "P", Msg.Ok, Msg.Cancel, dialog.confirm_options()
+    );
+    fails = fails + check(err == view.ViewErr.Done, "tiny: closes cleanly");
+    fails = fails + check(v.decl.kind.len() == 8, "tiny: eight nodes");
+    fails = fails + check(v.decl.kind.get(5) == slab.NodeKind.Row, "tiny: actions is a row");
+    fails = fails + check(v.decl.style.get(5).gap == 0, "tiny: row gap 0");
+    fails = fails + check(v.decl.w.get(6) == sty.Sizing.Fill, "tiny: cancel fill width");
+    fails = fails + check(v.decl.w.get(7) == sty.Sizing.Fill, "tiny: ok fill width");
+    fails = fails + check(v.decl.text.as_str() == "TPNY", "tiny: N/Y fallback labels");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "tiny: finish_build");
+    return fails;
+}
+
+// ---- confirm_dialog: budget-sharing branch (avail 7) ----------------------------------------
+
+fn case_confirm_budget() -> u32 {
+    var fails: u32 = 0;
+    // 11 wide: pad_x 1, chrome_x 4, avail 7. Cascade falls through to the
+    // budget split: bgap 1, budget 6, first graphemes (1+1), then
+    // cancel += rem/2 = 2 -> 3, ok += 1 -> 2, top-up cancel += 1 -> 4.
+    var v: view.View(Msg) = fresh(11, 12);
+    const err: view.ViewErr = dialog.confirm_dialog(
+        Msg, ^v, "bg", "T", "P", Msg.Ok, Msg.Cancel, dialog.confirm_options()
+    );
+    fails = fails + check(err == view.ViewErr.Done, "budget: closes cleanly");
+    fails = fails + check(v.decl.w.get(0) == sty.Sizing.Fixed(11), "budget: width 11");
+    fails = fails + check(v.decl.style.get(5).gap == 1, "budget: row gap 1 (bgap)");
+    fails = fails + check(v.decl.w.get(6) == sty.Sizing.Fixed(4), "budget: cancel width 4");
+    fails = fails + check(v.decl.w.get(7) == sty.Sizing.Fixed(2), "budget: ok width 2");
+    fails = fails + check(v.decl.text.as_str() == "TPCancelOK", "budget: labels kept (no fallback)");
+    fails = fails + check(v.decl.pad_sides.get(6) == 0 && v.decl.pad_sides.get(7) == 0, "budget: tight padding");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "budget: finish_build");
+    return fails;
+}
+
+// ---- percent width + fixed height ---------------------------------------------------------------
+
+fn case_confirm_percent() -> u32 {
+    var fails: u32 = 0;
+    // 80x24, width Percent(50) -> 40; height Fixed(6) -> dlg_h 6, so gap 0
+    // (dlg_h <= 6) and pad_y 1; the title still fits (dlg_h >= 4).
+    var v: view.View(Msg) = fresh(80, 24);
+    var opts: dialog.ConfirmOptions = dialog.confirm_options();
+    opts.width = sty.Sizing.Percent(50);
+    opts.height = sty.Sizing.Fixed(6);
+    const err: view.ViewErr = dialog.confirm_dialog(Msg, ^v, "pc", "T", "P", Msg.Ok, Msg.Cancel, opts);
+    fails = fails + check(err == view.ViewErr.Done, "percent: closes cleanly");
+    fails = fails + check(v.decl.w.get(0) == sty.Sizing.Fixed(40), "percent: width 40");
+    fails = fails + check(v.decl.h.get(0) == sty.Sizing.Fixed(6), "percent: height Fixed(6)");
+    fails = fails + check(v.decl.style.get(0).gap == 0, "percent: gap 0 (dlg_h <= 6)");
+    fails = fails + check(v.decl.kind.len() == 8, "percent: title still emitted");
+    fails = fails + check(v.decl.kind.get(1) == slab.NodeKind.Text, "percent: title node present");
+    fails = fails + check(v.decl.text.as_str() == "TPCancelOK", "percent: leaf text");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "percent: finish_build");
+    return fails;
+}
+
+pub fn main() -> i32 {
+    var fails: u32 = 0;
+    fails = fails + case_resolve();
+    fails = fails + case_modal();
+    fails = fails + case_confirm_roomy();
+    fails = fails + case_confirm_hug();
+    fails = fails + case_confirm_hug_overflow();
+    fails = fails + case_confirm_stacked();
+    fails = fails + case_confirm_tiny();
+    fails = fails + case_confirm_budget();
+    fails = fails + case_confirm_percent();
+
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

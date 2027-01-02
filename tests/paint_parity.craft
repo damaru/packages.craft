@@ -1,0 +1,473 @@
+// paint_parity.craft — P13.4: key cases ported from
+// the upstream tui/paint_tests (2805 lines) as Craft tests.
+//
+// These exercise the ported paint surfaces:
+//   - packages/terminal/src/cell.craft   the two-lane cell model (glyph/attr/
+//     width/flags + fg/bg), Color/Attr/Style packing round-trips.
+//   - packages/tokens/src/measure.craft the width model (Unicode vs Wcwidth).
+//   - src/engine/text.craft             the printable-ASCII fast path
+//     (`ascii_run_end`) that keeps combining marks attached.
+//   - src/engine/surface.craft + raster/widgets/text — the paint pipeline,
+//     driven through `surface.paint` over hand-placed `slab.Laid` rects
+//     (Upstream's `paint_place` pattern): text truncation/wrap, dividers +
+//     border ASCII fallback, progress bars, button focus states, and input
+//     cursor placement.
+//
+// Every ported case asserts the same expectations Upstream asserts
+// (hand-computed or Upstream-derived). Upstream's `paint_cells(g, row, col0, n)`
+// becomes the local `row_str(g, row, col0, n)` over `Grid.cell_text`.
+//
+// ---- Ported cases -------------------------------------------------------------
+//  1. cell lane pack/unpack round-trips     <- the cell/width/style model lanes
+//     (packages/terminal/src/cell.craft: lanes a/b, Color/Attr algebra,
+//     blank cell, style bundle)
+//  2. width model Unicode vs Wcwidth        <- the width model
+//     (packages/tokens/src/measure.craft str_width_with)
+//  3. ascii run end + printable ASCII       <- "tpnt_ascii_run_end and rich ASCII
+//     fast path preserve combining marks, clipping, and alignment" (unit half)
+//  4. text truncation and wrap              <- "tui paint text truncation wrap and
+//     rich spans" (plain-text half)
+//  5. right-aligned plain text              <- "right-aligned row 2 placed 'ok' at
+//     columns 4..6" (from case 3's render half)
+//  6. dividers and ascii border fallback    <- "tui paint dividers and ascii border
+//     fallback"
+//  7. progress unicode and ascii            <- "tui paint progress unicode and ascii"
+//  8. button focus mono reverse + primary   <- "tui paint button focus mono reverse
+//     and primary contrast"
+//  9. input cursor placement and scrolling  <- "tui paint input cursor placement and
+//     scrolling"
+// ---- Skipped Upstream cases and why -------------------------------------------------
+// - The rich-span render halves of "tpnt_ascii_run_end ..." and "tui paint text
+//   truncation wrap and rich spans" (per-span fg/bold, the cross-span combining
+//   mark at column 3): they need the RichText span pipeline (Decl.spans +
+//   put_rich_range), which the P13.2/P13.3 parity passes do not cover; the
+//   plain-text truncation/wrap/alignment paths asserted here (cases 4/5) are the
+//   same rasterizer entry points minus span styling.
+// - "tui paint scroll offset clip and scrollbar": the Scroll container slot +
+//   content_h + scrollbar glyph lanes; scroll layout/clip math is P13.2
+//   (layout_parity cases 14/18) and the scrollbar raster is covered by the
+//   P5.3 widget demo.
+// - "tui paint overlay on top and canvas_area lookup": overlay list + canvas
+//   lookup (canvas_area/canvas_area_by_tag); overlay anchoring is P13.2 case
+//   15, canvas buckets are P5.5/P9 scope.
+// - "tui paint warm zero allocations": `@budget(max_heap_allocs: 0)`; Craft has
+//   no allocation-budget annotation (layout_parity.craft precedent).
+// - "tui paint per side borders on parent bg and ascii fallback" and "tui paint
+//   asymmetric padding overlay anchors backdrop dim and Color.tint": per-side
+//   border styles + backdrop dim maths; the border/ASCII lanes are covered by
+//   case 6 here and the P5.4/P5.5 demos.
+// - The r-series regression tests (lines 430-2805: low-color selection,
+//   bg-clean, scrolled wide spans, ZWJ input spans, i64.MAX guards, ...):
+//   stateful rasterizer regressions exercised by the P5/P9/P12 demo suites;
+//   porting all ~2400 lines is outside a key-case parity pass. The
+//   cell/width/style model lanes they lean on are covered by cases 1/2.
+
+use a = include(std/assert.craft);
+use text = include(std/str.craft);
+use theme = include(../src/theme.craft);
+use sty = include(../src/style.craft);
+use slab = include(../src/engine/slab.craft);
+use packed = include(../src/engine/packed.craft);
+use surface = include(../src/engine/surface.craft);
+use etext = include(../src/engine/text.craft);
+use met = include(../src/engine/metrics.craft);
+use nid = include(../src/id.craft);
+use area = include(../tokens/src/area.craft);
+use meas = include(../tokens/src/measure.craft);
+use cm = include(../terminal/src/cell.craft);
+use sc = include(../terminal/src/subcell.craft);
+use grid = include(../terminal/src/grid.craft);
+
+// ---- Decl/Laid helpers (same shape as demos/p5_surface.craft) -------------------
+
+fn push_node(d: ^slab.Decl, kind: slab.NodeKind, w: sty.Sizing, h: sty.Sizing) -> u32 {
+    d.id.push(nid.Id.none());
+    d.kind.push(kind);
+    d.parent.push(slab.NO_NODE);
+    d.first_child.push(slab.NO_NODE);
+    d.last_child.push(slab.NO_NODE);
+    d.next_sibling.push(slab.NO_NODE);
+    d.style.push(packed.TuiStyle.zero());
+    d.w.push(w);
+    d.h.push(h);
+    d.min_w.push(0);
+    d.max_w.push(65535);
+    d.min_h.push(0);
+    d.max_h.push(65535);
+    d.text_off.push(0);
+    d.text_len.push(0);
+    d.span_off.push(0);
+    d.span_len.push(0);
+    d.aux_color.push(0);
+    d.slot.push(0);
+    d.msg_idx.push(slab.NO_MSG);
+    d.hover_msg_idx.push(slab.NO_MSG);
+    d.pad_sides.push(0);
+    d.focus_flags.push(0);
+    return d.kind.len() as u32 - 1;
+}
+
+fn set_text(d: ^slab.Decl, i: u32, s: str) {
+    const off: u32 = d.text.len() as u32;
+    d.text.push_str(s);
+    d.text_off.set(i as usize, off);
+    d.text_len.set(i as usize, s.len as u32);
+}
+
+// A Laid with default entries for `n` nodes (Upstream's `Laid.new` + paint_place).
+fn fresh_laid(n: u32) -> slab.Laid {
+    var l: slab.Laid = slab.Laid.new(n as u64);
+    var i: u32 = 0;
+    while i < n {
+        l.rect.push(area.Area { x: 0, y: 0, w: 0, h: 0 });
+        l.inner.push(area.Area { x: 0, y: 0, w: 0, h: 0 });
+        l.pos_x.push(0);
+        l.pos_y.push(0);
+        l.in_x.push(0);
+        l.in_y.push(0);
+        i = i + 1;
+    }
+    return l;
+}
+
+// Upstream's `paint_place`: rect == inner at (x, y) with size (w, h).
+fn place(l: ^slab.Laid, i: u32, x: u32, y: u32, w: u32, h: u32) {
+    const ar: area.Area = area.Area { x: x as u16, y: y as u16, w: w as u16, h: h as u16 };
+    l.rect.set(i as usize, ar);
+    l.inner.set(i as usize, ar);
+    l.pos_x.set(i as usize, x as i64);
+    l.pos_y.set(i as usize, y as i64);
+    l.in_x.set(i as usize, x as i64);
+    l.in_y.set(i as usize, y as i64);
+}
+
+// Upstream's `paint_cells(g, row, col0, n)`: row `col0..col0+n` as one string.
+fn row_str(g: ^grid.Grid, row: u32, col0: u32, n: u32) -> text.String {
+    var out: text.String = text.String.new();
+    var k: u32 = 0;
+    while k < n {
+        const s: text.String = g.cell_text(col0 + k, row);
+        out.push_str(s.as_str());
+        k = k + 1;
+    }
+    return out;
+}
+
+// ---- case 1: cell lane round-trips -------------------------------------------------
+
+test "paint: cell lane pack unpack round-trips" {
+    // Lane a: glyph | attr | width | flags.
+    const a1: u64 = cm.pack_cell_a(128512, cm.ATTR_BOLD, 2);
+    a.assert(cm.unpack_glyph(a1) == 128512);
+    a.assert(cm.unpack_attr(a1).bits == cm.ATTR_BOLD.bits);
+    a.assert(cm.unpack_width(a1) == 2);
+    // Width clamps to 0..=2 (the sentinel 3 cannot be encoded).
+    const a2: u64 = cm.pack_cell_a(65, cm.ATTR_NONE, 5);
+    a.assert(cm.unpack_glyph(a2) == 65);
+    a.assert(cm.unpack_width(a2) == 2);
+    // The flags lane round-trips through the 14-bit link field.
+    const a3: u64 = cm.pack_cell_a_flags(66, cm.ATTR_NONE, 1, 8192);
+    a.assert(cm.unpack_glyph(a3) == 66);
+    a.assert(cm.unpack_flags(a3) == 8192);
+    // Lane b: fg/bg pack + unpack.
+    const b1: u64 = cm.pack_cell_b(cm.rgb(10, 20, 30), cm.ansi(4));
+    a.assert(cm.unpack_fg(b1) == cm.rgb(10, 20, 30));
+    a.assert(cm.unpack_bg(b1) == cm.ansi(4));
+    // Raw colour words round-trip through pack/unpack.
+    a.assert(cm.unpack_color(cm.pack_color(cm.rgb(1, 2, 3))) == cm.rgb(1, 2, 3));
+    a.assert(cm.unpack_color(cm.pack_color(cm.Color.Default)) == cm.Color.Default);
+    a.assert(cm.unpack_color(cm.pack_color(cm.palette(200))) == cm.palette(200));
+    // The whole-cell bundle.
+    const st: cm.Style = cm.unpack_style(a1, b1);
+    a.assert(st.fg == cm.rgb(10, 20, 30));
+    a.assert(st.bg == cm.ansi(4));
+    a.assert(st.attr.bits == cm.ATTR_BOLD.bits);
+    // Attribute algebra.
+    const at: cm.Attr = cm.attr_with(cm.ATTR_BOLD, cm.ATTR_UNDERLINE);
+    a.assert(cm.attr_has(at, cm.ATTR_BOLD) && cm.attr_has(at, cm.ATTR_UNDERLINE));
+    const at2: cm.Attr = cm.attr_without(at, cm.ATTR_BOLD);
+    a.assert(!cm.attr_has(at2, cm.ATTR_BOLD) && cm.attr_has(at2, cm.ATTR_UNDERLINE));
+    // The blank cell: space glyph, width 1, default colours.
+    const blank: cm.Cell = cm.blank_cell();
+    a.assert(cm.unpack_glyph(blank.a) == 32);
+    a.assert(cm.unpack_width(blank.a) == 1);
+    a.assert(cm.unpack_fg(blank.b) == cm.Color.Default);
+    a.assert(cm.unpack_bg(blank.b) == cm.Color.Default);
+}
+
+// ---- case 2: width model -------------------------------------------------------------------
+
+test "paint: width model unicode vs wcwidth" {
+    a.assert(meas.str_width_with("abc", meas.WidthMethod.Unicode) == 3);
+    a.assert(meas.str_width_with("中", meas.WidthMethod.Unicode) == 2);
+    a.assert(meas.str_width_with("中文字", meas.WidthMethod.Unicode) == 6);
+    // A combining mark adds no cells.
+    var comb: text.String = text.String.new();
+    comb.push_str("e");
+    comb.push_byte(0xCC);
+    comb.push_byte(0x81);
+    a.assert(meas.str_width_with(comb.as_str(), meas.WidthMethod.Unicode) == 1);
+    // The ZWJ family cluster: 2 cells under Unicode, 8 scalars under Wcwidth.
+    const fam: str = "👨‍👩‍👧‍👦";
+    a.assert(meas.str_width_with(fam, meas.WidthMethod.Unicode) == 2);
+    a.assert(meas.str_width_with(fam, meas.WidthMethod.Wcwidth) == 8);
+}
+
+// ---- case 3: ascii run end + printable ASCII -------------------------------------------------
+
+test "paint: ascii run end respects combining marks and limits" {
+    // "hi a" + U+0301 + "z" (7 bytes).
+    var s1: text.String = text.String.new();
+    s1.push_str("hi a");
+    s1.push_byte(0xCC);
+    s1.push_byte(0x81);
+    s1.push_str("z");
+    const b1: str = s1.as_str();
+    a.assert(etext.ascii_run_end(b1, 0, 7, 7) == 3);
+    a.assert(etext.ascii_run_end(b1, 3, 7, 7) == 3);
+    a.assert(etext.ascii_run_end(b1, 6, 7, 7) == 7);
+    // Cross-span combining mark: span ends at 4 ("hi a"), accent starts at 4.
+    a.assert(etext.ascii_run_end(b1, 0, 4, 7) == 3);
+    a.assert(etext.ascii_run_end(b1, 3, 4, 7) == 3);
+    // Truncated right before the combining mark (lim=4): 'a' is standalone.
+    a.assert(etext.ascii_run_end(b1, 0, 4, 4) == 4);
+    // Span end beyond lim is clamped to lim.
+    a.assert(etext.ascii_run_end(b1, 0, 7, 2) == 2);
+    // Control bytes and DEL stop the printable-ASCII run without backing up.
+    var s2: text.String = text.String.new();
+    s2.push_str("ab");
+    s2.push_byte(9);
+    s2.push_str("cd");
+    s2.push_byte(127);
+    const b2: str = s2.as_str();
+    a.assert(etext.ascii_run_end(b2, 0, 6, 6) == 2);
+    a.assert(etext.ascii_run_end(b2, 2, 6, 6) == 2);
+    a.assert(!met.tui_is_printable_ascii(b2, 0, 3));
+    a.assert(met.tui_is_printable_ascii(b2, 0, 2));
+}
+
+// ---- case 4: text truncation and wrap ---------------------------------------------------------
+
+test "paint: text truncation and wrap" {
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    var d: slab.Decl = slab.Decl.new(3);
+    const n0: u32 = push_node(^d, slab.NodeKind.Text, sty.Sizing.Fixed(5), sty.Sizing.Fixed(1));
+    set_text(^d, n0, "Hello");
+    const n1: u32 = push_node(^d, slab.NodeKind.Text, sty.Sizing.Fixed(5), sty.Sizing.Fixed(1));
+    set_text(^d, n1, "abcdefghij");
+    const n2: u32 = push_node(^d, slab.NodeKind.Text, sty.Sizing.Fixed(4), sty.Sizing.Fixed(2));
+    var st2: packed.TuiStyle = packed.TuiStyle.zero();
+    st2.flags = packed.SFLAG_WRAP;
+    d.style.set(n2 as usize, st2);
+    set_text(^d, n2, "aaaa bbbb");
+
+    var l: slab.Laid = fresh_laid(3);
+    place(^l, n0, 1, 0, 5, 1);
+    place(^l, n1, 0, 1, 5, 1);
+    place(^l, n2, 0, 2, 4, 2);
+
+    var g: grid.Grid = grid.Grid.new(20, 8);
+    surface.paint(&d, &l, th, ^g);
+    a.assert(row_str(^g, 0, 1, 5).as_str() == "Hello");
+    a.assert(row_str(^g, 1, 0, 5).as_str() == "abcd…");
+    a.assert(row_str(^g, 2, 0, 4).as_str() == "aaaa");
+    a.assert(row_str(^g, 3, 0, 4).as_str() == "bbbb");
+}
+
+// ---- case 5: right-aligned plain text ----------------------------------------------------------
+
+test "paint: right aligned text lands at the line end" {
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    var d: slab.Decl = slab.Decl.new(1);
+    const n0: u32 = push_node(^d, slab.NodeKind.Text, sty.Sizing.Fixed(6), sty.Sizing.Fixed(1));
+    var st: packed.TuiStyle = packed.TuiStyle.zero();
+    st.flags = packed.SFLAG_TEXT_RIGHT;
+    d.style.set(n0 as usize, st);
+    set_text(^d, n0, "ok");
+    var l: slab.Laid = fresh_laid(1);
+    place(^l, n0, 0, 0, 6, 1);
+    var g: grid.Grid = grid.Grid.new(12, 3);
+    surface.paint(&d, &l, th, ^g);
+    // "ok" right-aligned in 6 cells lands at columns 4..6.
+    a.assert(row_str(^g, 0, 4, 2).as_str() == "ok");
+    a.assert(row_str(^g, 0, 0, 4).as_str() == "    ");
+}
+
+// ---- case 6: dividers and ascii border fallback ------------------------------------------------
+
+test "paint: dividers and ascii border fallback" {
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    var d: slab.Decl = slab.Decl.new(4);
+    const n_div: u32 = push_node(^d, slab.NodeKind.Divider, sty.Sizing.Fixed(6), sty.Sizing.Fixed(1));
+    const n_vdiv: u32 = push_node(^d, slab.NodeKind.DividerV, sty.Sizing.Fixed(1), sty.Sizing.Fixed(3));
+    const n_box: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.Fixed(8), sty.Sizing.Fixed(4));
+    var st_box: packed.TuiStyle = packed.TuiStyle.zero();
+    st_box.border = packed.BORDER_SINGLE;
+    d.style.set(n_box as usize, st_box);
+    const n_txt: u32 = push_node(^d, slab.NodeKind.Text, sty.Sizing.Fixed(2), sty.Sizing.Fixed(1));
+    set_text(^d, n_txt, "hi");
+
+    var l: slab.Laid = fresh_laid(4);
+    place(^l, n_div, 1, 0, 6, 1);
+    place(^l, n_vdiv, 0, 1, 1, 3);
+    // The box rect plus its inset inner; the text sits at the inner origin.
+    l.rect.set(n_box as usize, area.Area { x: 2, y: 1, w: 8, h: 4 });
+    l.inner.set(n_box as usize, area.Area { x: 3, y: 2, w: 6, h: 2 });
+    l.pos_x.set(n_box as usize, 2);
+    l.pos_y.set(n_box as usize, 1);
+    l.in_x.set(n_box as usize, 3);
+    l.in_y.set(n_box as usize, 2);
+    place(^l, n_txt, 3, 2, 2, 1);
+
+    // Unicode glyphs.
+    var gu: grid.Grid = grid.Grid.new(12, 6);
+    surface.paint(&d, &l, th, ^gu);
+    a.assert(row_str(^gu, 0, 1, 6).as_str() == "──────");
+    a.assert(gu.cell_text(0, 1).as_str() == "│");
+    a.assert(gu.cell_text(0, 2).as_str() == "│");
+    a.assert(gu.cell_text(0, 3).as_str() == "│");
+    a.assert(gu.cell_text(2, 1).as_str() == "┌");
+    a.assert(gu.cell_text(3, 1).as_str() == "─");
+    a.assert(gu.cell_text(2, 2).as_str() == "│");
+    a.assert(gu.cell_text(9, 4).as_str() == "┘");
+    a.assert(row_str(^gu, 2, 3, 2).as_str() == "hi");
+
+    // ASCII fallback.
+    var ga: grid.Grid = grid.Grid.new(12, 6);
+    ga.set_glyph_mode(sc.Glyphs.Ascii);
+    surface.paint(&d, &l, th, ^ga);
+    a.assert(row_str(^ga, 0, 1, 6).as_str() == "------");
+    a.assert(ga.cell_text(0, 1).as_str() == "|");
+    a.assert(ga.cell_text(2, 1).as_str() == "+");
+    a.assert(ga.cell_text(3, 1).as_str() == "-");
+    a.assert(ga.cell_text(2, 2).as_str() == "|");
+    a.assert(ga.cell_text(9, 4).as_str() == "+");
+    a.assert(row_str(^ga, 2, 3, 2).as_str() == "hi");
+}
+
+// ---- case 6: progress unicode and ascii --------------------------------------------------------
+
+test "paint: progress unicode and ascii" {
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    var d: slab.Decl = slab.Decl.new(3);
+    const p0: u32 = push_node(^d, slab.NodeKind.Progress, sty.Sizing.Fixed(10), sty.Sizing.Fixed(1));
+    const p5: u32 = push_node(^d, slab.NodeKind.Progress, sty.Sizing.Fixed(10), sty.Sizing.Fixed(1));
+    const p10: u32 = push_node(^d, slab.NodeKind.Progress, sty.Sizing.Fixed(10), sty.Sizing.Fixed(1));
+    d.slot.set(p5 as usize, 500);
+    d.slot.set(p10 as usize, 1000);
+
+    var l: slab.Laid = fresh_laid(3);
+    place(^l, p0, 0, 0, 10, 1);
+    place(^l, p5, 0, 1, 10, 1);
+    place(^l, p10, 0, 2, 10, 1);
+
+    var g: grid.Grid = grid.Grid.new(12, 3);
+    surface.paint(&d, &l, th, ^g);
+    a.assert(row_str(^g, 0, 0, 10).as_str() == "░░░░░░░░░░");
+    a.assert(row_str(^g, 1, 0, 5).as_str() == "█████");
+    a.assert(row_str(^g, 1, 5, 5).as_str() == "░░░░░");
+    a.assert(row_str(^g, 2, 0, 10).as_str() == "██████████");
+
+    // ASCII fallback: 500 permille of 4 cells -> "##--".
+    var d2: slab.Decl = slab.Decl.new(1);
+    const q: u32 = push_node(^d2, slab.NodeKind.Progress, sty.Sizing.Fixed(4), sty.Sizing.Fixed(1));
+    d2.slot.set(q as usize, 500);
+    var l2: slab.Laid = fresh_laid(1);
+    place(^l2, q, 0, 0, 4, 1);
+    var ga: grid.Grid = grid.Grid.new(6, 1);
+    ga.set_glyph_mode(sc.Glyphs.Ascii);
+    surface.paint(&d2, &l2, th, ^ga);
+    a.assert(row_str(^ga, 0, 0, 4).as_str() == "##--");
+}
+
+// ---- case 8: button focus states -----------------------------------------------------------------
+
+test "paint: button focus mono reverse and primary contrast" {
+    // Mono + active + primary: bold, underline, reverse.
+    const mono: theme.Theme = theme.Theme.dark(theme.ColorDepth.Mono);
+    var d: slab.Decl = slab.Decl.new(2);
+    const b: u32 = push_node(^d, slab.NodeKind.Button, sty.Sizing.Fixed(5), sty.Sizing.Fixed(1));
+    set_text(^d, b, "Run");
+    d.focus_flags.set(b as usize, slab.FOCUS_ACTIVE | slab.FOCUS_PRIMARY);
+    var l: slab.Laid = fresh_laid(1);
+    place(^l, b, 0, 0, 5, 1);
+    var gm: grid.Grid = grid.Grid.new(12, 3);
+    surface.paint(&d, &l, mono, ^gm);
+    a.assert(row_str(^gm, 0, 1, 3).as_str() == "Run");
+    const st_m: cm.Style = gm.cell_style(1, 0);
+    a.assert(cm.attr_has(st_m.attr, cm.ATTR_BOLD));
+    a.assert(cm.attr_has(st_m.attr, cm.ATTR_UNDERLINE));
+    a.assert(cm.attr_has(st_m.attr, cm.ATTR_REVERSE));
+
+    // Truecolor primary: fg = base, bg = accent, no reverse.
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    var d2: slab.Decl = slab.Decl.new(2);
+    const b2: u32 = push_node(^d2, slab.NodeKind.Button, sty.Sizing.Fixed(5), sty.Sizing.Fixed(1));
+    set_text(^d2, b2, "Run");
+    d2.focus_flags.set(b2 as usize, slab.FOCUS_PRIMARY);
+    var l2: slab.Laid = fresh_laid(1);
+    place(^l2, b2, 0, 0, 5, 1);
+    var gt: grid.Grid = grid.Grid.new(12, 3);
+    surface.paint(&d2, &l2, th, ^gt);
+    a.assert(row_str(^gt, 0, 1, 3).as_str() == "Run");
+    const st_t: cm.Style = gt.cell_style(1, 0);
+    a.assert(st_t.fg == cm.unpack_color(th.base.raw));
+    a.assert(st_t.bg == cm.unpack_color(th.accent.foreground.raw));
+    a.assert(!cm.attr_has(st_t.attr, cm.ATTR_REVERSE));
+}
+
+// ---- case 9: input cursor placement and scrolling ------------------------------------------------
+
+test "paint: input cursor placement and scrolling" {
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    // Single line: "hello world" scrolled by 2 in a 6-wide window, cursor col 4.
+    var d: slab.Decl = slab.Decl.new(2);
+    const i0: u32 = push_node(^d, slab.NodeKind.Input, sty.Sizing.Fixed(6), sty.Sizing.Fixed(1));
+    set_text(^d, i0, "hello world");
+    d.slot.set(i0 as usize, 0);
+    d.inputs.push(slab.InputSlot {
+        id: nid.Id.none(),
+        node: i0,
+        cursor_col: 4,
+        cursor_row: 0,
+        scroll_x: 2,
+        scroll_y: 0,
+        multiline: false,
+        is_placeholder: false,
+    });
+    d.focus_flags.set(i0 as usize, slab.FOCUS_ACTIVE);
+    var l: slab.Laid = fresh_laid(1);
+    place(^l, i0, 0, 0, 6, 1);
+    var g: grid.Grid = grid.Grid.new(10, 3);
+    surface.paint(&d, &l, th, ^g);
+    a.assert(row_str(^g, 0, 0, 6).as_str() == "llo wo");
+    const cur: (u64, u64, bool) = g.cursor();
+    a.assert(cur.2);
+    a.assert(cur.0 == 2 && cur.1 == 0);
+
+    // Multiline: scroll_y 1 shows lines 1-2; cursor_row 2 -> grid row 1.
+    var d2: slab.Decl = slab.Decl.new(2);
+    const m: u32 = push_node(^d2, slab.NodeKind.Input, sty.Sizing.Fixed(5), sty.Sizing.Fixed(2));
+    set_text(^d2, m, "one\ntwo\nthree");
+    d2.slot.set(m as usize, 0);
+    d2.inputs.push(slab.InputSlot {
+        id: nid.Id.none(),
+        node: m,
+        cursor_col: 1,
+        cursor_row: 2,
+        scroll_x: 0,
+        scroll_y: 1,
+        multiline: true,
+        is_placeholder: false,
+    });
+    d2.focus_flags.set(m as usize, slab.FOCUS_ACTIVE);
+    var l2: slab.Laid = fresh_laid(1);
+    place(^l2, m, 0, 0, 5, 2);
+    var g2: grid.Grid = grid.Grid.new(10, 4);
+    surface.paint(&d2, &l2, th, ^g2);
+    a.assert(row_str(^g2, 0, 0, 3).as_str() == "two");
+    a.assert(row_str(^g2, 1, 0, 5).as_str() == "three");
+    const cur2: (u64, u64, bool) = g2.cursor();
+    a.assert(cur2.2);
+    a.assert(cur2.0 == 1 && cur2.1 == 1);
+}

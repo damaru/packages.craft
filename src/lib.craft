@@ -1,0 +1,1248 @@
+// lib.craft — root of the Craft port of the Upstream `pkg/tui` core type vocabulary.
+//
+// This package ports the foundational, self-contained layer of upstream tui:
+//
+//   - color.craft : `PackedColor` + the SGR `ATTR_*` bits (from pkg/ui/tokens cell_bits)
+//   - id.craft    : hierarchical SplitMix64 node identity (`Id`, `NO_ID`, `ROOT_ID`)
+//   - style.craft : the typed layout/style vocabulary (`Sizing`, `Insets`, `Style`,
+//                   `Box`, `Scroll`, `Overlay`, and the leaf `*Options`)
+//   - theme.craft : the semantic `Theme` with pre-resolved pens per color depth
+//   - view.craft  : the Phase-8 declarative `View<Msg>` builder core (node tree,
+//                   `Group` / `RichGroup` / `IdScope` open-close tokens)
+
+// The full Upstream library additionally provides the declarative `View<Msg>` builder,
+// the `Runtime`/`run` loop, text input, `VList`, the command palette, the test
+// harness, the `tui.kit` widgets, and the `tui.engine` slab/layout/rasterizer. Those
+// depend on `pkg/terminal`, `pkg/ui/doc`, and `pkg/fuzzy` and are deliberately out of
+// scope for this port (see examples/tui/README.md).
+//
+// Consumers import a submodule directly, e.g.:
+//     use tui_color = include(tui/src/color.craft);
+// or, within this package, the modules are reachable as `color`, `id`, `style`,
+// and `theme`.
+
+use color = include(../tokens/src/cell_bits.craft);
+use id = include(./id.craft);
+use style = include(./style.craft);
+
+use theme = include(./theme.craft);
+use view = include(./view.craft);
+use leaves = include(./leaves.craft);
+use tokens_theme = include(../tokens/src/theme.craft);
+use hl = include(./engine/hostloop.craft);
+use sc = include(../terminal/src/subcell.craft);
+use runtime = include(./runtime.craft);
+use text = include(std/str.craft);
+use keys = include(../tokens/src/keys.craft);
+use slab = include(./engine/slab.craft);
+use input = include(./input.craft);
+use commands = include(./commands.craft);
+use vlist = include(./vlist.craft);
+use chrome = include(./kit/chrome.craft);
+use dialog = include(./kit/dialog.craft);
+use feedback = include(./kit/feedback.craft);
+use esc = include(../terminal/src/escape.craft);
+use table = include(./kit/table.craft);
+use forms = include(./kit/forms.craft);
+use tree = include(./kit/tree.craft);
+use markdown = include(./kit/markdown.craft);
+use filepicker = include(./kit/filepicker.craft);
+use pty_ffi = include(./kit/pty_ffi.craft);
+use fs = include(std/fs.craft);
+use vec = include(std/vec.craft);
+use a = include(std/assert.craft);
+
+// ---- smoke tests -------------------------------------------------------------
+
+test "id: child derivation is deterministic and domain-separated" {
+    const root: id.Id = id.Id.root();
+    const b1: id.Id = id.Id.child(root, "button");
+    const b2: id.Id = id.Id.child(root, "button");
+    const lab: id.Id = id.Id.child(root, "label");
+    const i1: id.Id = id.Id.index(root, 3);
+    a.assert(b1.bits == b2.bits);
+    a.assert(b1.bits != lab.bits);
+    a.assert(b1.bits != i1.bits);
+    a.assert(b1.bits != 0);
+    a.assert(id.Id.is_none(id.Id.none()));
+    a.assert(!id.Id.is_none(root));
+}
+
+test "color: packing tags and default color" {
+    const d: color.PackedColor = color.PackedColor.default();
+    a.assert(d.is_default());
+    a.assert(d.raw == 0);
+    const rgb: color.PackedColor = color.PackedColor.rgb(255, 200, 0);
+    a.assert(rgb.tag() == color.COLOR_TAG_RGB);
+    const ans: color.PackedColor = color.PackedColor.ansi(20);
+    a.assert(ans.tag() == color.COLOR_TAG_ANSI);
+    a.assert(ans.raw == (color.COLOR_TAG_ANSI << 24) | 4);
+}
+
+test "style: sizing, resolved attributes, and box defaults" {
+    var s: style.Style = style.Style.plain();
+    s.bold = true;
+    a.assert(style.Style.resolved_attributes(s) == color.ATTR_BOLD);
+
+    var s2: style.Style = style.Style.plain();
+    s2.attributes = color.ATTR_BOLD;
+    a.assert(style.Style.equal(s, s2));
+
+    const b: style.Box = style.Box.hug();
+    a.assert(b.width == style.Sizing.Hug);
+    a.assert(b.max_width == 65535);
+    a.assert(b.align == style.Align.Stretch);
+
+    const f: style.Box = style.Box.fill();
+    a.assert(f.width == style.Sizing.Fill);
+    a.assert(f.height == style.Sizing.Fill);
+
+    const fixed: style.Box = style.Box.fixed(10, 4);
+    a.assert(fixed.width == style.Sizing.Fixed(10));
+
+    const ins: style.Insets = style.Insets.xy(2, 1);
+    a.assert(ins.left == 2 && ins.right == 2 && ins.top == 1 && ins.bottom == 1);
+
+    const bd: style.Border = style.Border.Rounded;
+    a.assert(!style.Border.is_partial(bd));
+    a.assert(style.Border.is_partial(style.Border.LeftThick));
+}
+
+test "theme: dark truecolor resolves tokens tables, c16 folds to ansi pens" {
+    const tc: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    a.assert(tc.base.raw == (color.COLOR_TAG_RGB << 24) | 0x0f1216);
+    a.assert(tc.text.foreground.raw == (color.COLOR_TAG_RGB << 24) | 0xdee2e7);
+    a.assert(tc.text.attributes == 0);
+    a.assert(tc.title.attributes == color.ATTR_BOLD);
+    a.assert(tc.border.raw == tc.faint.foreground.raw);
+    a.assert(tc.border_focus.raw == tc.accent.foreground.raw);
+    a.assert(tc.depth == theme.ColorDepth.Truecolor);
+    a.assert(tc.mode == tokens_theme.Theme.Dark);
+
+    const c16: theme.Theme = theme.Theme.dark(theme.ColorDepth.C16);
+    a.assert(c16.base.raw == 0);
+    a.assert(c16.quiet.attributes == color.ATTR_DIM);
+    a.assert(c16.ok.foreground.raw == (color.COLOR_TAG_ANSI << 24) | 2);
+    a.assert(c16.ok.attributes == color.ATTR_BOLD);
+
+    const kw: style.InkPen = theme.Theme.ink(tc, tokens_theme.Ink.Code(tokens_theme.Tok.Keyword));
+    a.assert(kw.foreground.raw == tc.link.foreground.raw);
+    a.assert(kw.attributes == color.ATTR_BOLD);
+    a.assert(theme.Theme.tone(tc, tokens_theme.Tone.Inherit).raw == 0);
+}
+test "view: open/end nesting wires the decl tree and rejects bad close order" {
+    var v: view.View(id.Id) = view.View(id.Id).new(16, 40, 10, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const g_col: view.Group = v.open_col(style.Box.hug());
+    const g_row: view.Group = v.open_row(style.Box.hug());
+    // Out-of-order close is reported, not trapped.
+    const bad: view.ViewErr = v.end(g_col);
+    const ok1: view.ViewErr = v.end(g_row);
+    const ok2: view.ViewErr = v.end(g_col);
+    const fin: view.ViewErr = v.finish_build();
+    a.assert(bad == view.ViewErr.NotInnermost);
+    a.assert(ok1 == view.ViewErr.Done);
+    a.assert(ok2 == view.ViewErr.Done);
+    a.assert(fin == view.ViewErr.Done);
+    a.assert(v.decl.kind.len() == 2);
+    a.assert(v.decl.parent.get(1) == 0);
+    a.assert(v.decl.first_child.get(0) == 1);
+    // A token from before a reset is stale.
+    const g2: view.Group = v.open_box(style.Box.hug());
+    v.reset(40, 10, 0, id.Id.none(), id.Id.none(), theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const stale: view.ViewErr = v.end(g2);
+    a.assert(stale == view.ViewErr.StaleFrame);
+}
+
+// Part-2 (P8.2) body helper: emits a focusable box (auto-Id) and a keyed box
+// inside the enclosing container block.
+fn p8_part2_body(v: ^view.View(id.Id)) -> void {
+    var fb: style.Box = style.Box.hug();
+    fb.focusable = true;
+    const g1: view.Group = v.open_box(fb);
+    const e1: view.ViewErr = v.end(g1);
+    const g2: view.Group = v.open_box_keyed("kb", style.Box.hug());
+    const e2: view.ViewErr = v.end(g2);
+}
+
+test "view: part-2 block builders wire containers, auto-Ids and keyed children" {
+    var v: view.View(id.Id) = view.View(id.Id).new(16, 40, 10, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const r: view.ViewErr = v.col(style.Box.hug(), p8_part2_body);
+    const fin: view.ViewErr = v.finish_build();
+    a.assert(r == view.ViewErr.Done);
+    a.assert(fin == view.ViewErr.Done);
+    // col(0) is unkeyed -> no id; focusable box(1) gets the scope's first auto id;
+    // keyed box(1) carries its child id under the root scope.
+    a.assert(v.decl.kind.len() == 3);
+    a.assert(id.Id.is_none(v.decl.id.get(0)));
+    a.assert(v.decl.id.get(1) == id.auto_id(id.Id.root(), 0));
+    a.assert(v.decl.id.get(2) == id.Id.child(id.Id.root(), "kb"));
+    a.assert(v.decl.parent.get(1) == 0);
+    a.assert(v.decl.parent.get(2) == 0);
+}
+
+test "leaves: text, rich spans and event attachments land in the decl" {
+    var v: view.View(id.Id) = view.View(id.Id).new(16, 40, 10, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    leaves.text(id.Id, ^v, "hi", leaves.text_options());
+    a.assert(v.decl.kind.len() == 1);
+    a.assert(v.decl.text_off.get(0) == 0);
+    a.assert(v.decl.text_len.get(0) == 2);
+    // A click on the leaf records a message index.
+    leaves.on_click(id.Id, ^v, id.Id.none());
+    a.assert(v.decl.msg_idx.get(0) == 0);
+    a.assert(v.msgs.len() == 1);
+}
+
+test "runtime: retained runtime constructs, queues, and reports state" {
+    var cfg: runtime.RunConfig = runtime.RunConfig.new();
+    var caps: hl.Caps = hl.Caps {
+        color: theme.ColorDepth.Truecolor,
+        glyphs: sc.Glyphs.Octant,
+        bce: false,
+        rep: false,
+        explicit_cursor_pos: false,
+        kitty_keyboard: true,
+    };
+    var rt: runtime.Runtime(id.Id) = runtime.Runtime(id.Id).new(
+        20, 6, tokens_theme.Theme.Dark, caps, cfg
+    );
+    a.assert(rt.host.cols == 20);
+    a.assert(rt.host.rows == 6);
+    a.assert(rt.is_dirty());
+    a.assert(rt.host.modes.mouse);
+    a.assert(rt.host.modes.kitty == 31);
+    a.assert(rt.node_count() == 0);
+    a.assert(rt.queue_len() == 0);
+    a.assert(rt.last_len() == 0);
+    a.assert(rt.theme().depth == theme.ColorDepth.Truecolor);
+    rt.enqueue(id.Id.none());
+    a.assert(rt.queue_len() == 1);
+    a.assert(rt.node_count() == 0);
+}
+
+test "input: text state edits, moves and undoes on the document" {
+    var st: input.TextInputState = input.TextInputState.single_line();
+    a.assert(st.is_empty());
+    a.assert(st.insert("hello"));
+    const t: text.String = st.text();
+    a.assert(t.as_str() == "hello");
+    a.assert(st.caret() == 5);
+    a.assert(st.rev() == 1);
+    // Home, insert, undo.
+    st.handle_key(input.KeyEvent.new(keys.KEY_HOME));
+    a.assert(st.caret() == 0);
+    a.assert(st.insert("X"));
+    const t2: text.String = st.text();
+    a.assert(t2.as_str() == "Xhello");
+    a.assert(st.handle_key(input.KeyEvent.key(122, keys.MOD_CTRL, 1)) == input.InputAction.Changed); // Ctrl+Z
+    const t3: text.String = st.text();
+    a.assert(t3.as_str() == "hello");
+    // A single line folds a pasted break into a space.
+    st.set_text("a\nb");
+    const t4: text.String = st.text();
+    a.assert(t4.as_str() == "a b");
+    // Multi-line keeps it and counts lines.
+    var ml: input.TextInputState = input.TextInputState.multiline();
+    ml.set_text("a\nb");
+    const t5: text.String = ml.text();
+    a.assert(t5.as_str() == "a\nb");
+    a.assert(ml.line_count() == 2);
+}
+
+test "input: the View builders emit an Input leaf" {
+    var v: view.View(id.Id) = view.View(id.Id).new(16, 40, 10, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    var st: input.TextInputState = input.TextInputState.single_line();
+    st.insert("hi");
+    const node: u32 = input.text_input(id.Id, ^v, "name", ^st, "ph", input.TextInputOptions.default());
+    a.assert(v.decl.kind.get(node as usize) == slab.NodeKind.Input);
+    a.assert(v.decl.inputs.len() == 1);
+    const fin: view.ViewErr = v.finish_build();
+    a.assert(fin == view.ViewErr.Done);
+}
+
+test "commands: chord matching and palette ranking" {
+    // An unmodified lowercase letter matches only an exact, unmodified press.
+    const kc: commands.KeyChord = commands.chord(107, 0); // 'k'
+    a.assert(commands.matches_chord_fields(kc, 107, 0, 1, 107)); // press 'k'
+    a.assert(!commands.matches_chord_fields(kc, 107, 0, 3, 107));  // release never matches
+    a.assert(!commands.matches_chord_fields(kc, 75, 0, 1, 75));    // 'K' != unmodified 'k'
+    // A Ctrl+letter chord matches case-insensitively on the typed code.
+    const cc: commands.KeyChord = commands.chord(107, keys.MOD_CTRL);
+    a.assert(commands.matches_chord_fields(cc, 107, keys.MOD_CTRL, 1, 107)); // Ctrl+k
+    a.assert(commands.matches_chord_fields(cc, 75, keys.MOD_CTRL, 1, 75)); // Ctrl+K folds case
+    // A small palette ranks a title subsequence above a non-match.
+    var cmds: vec.Vec(commands.CommandSpec) = vec.Vec(commands.CommandSpec).new();
+    cmds.push(commands.CommandSpec { id: 0, title: "Open file", hint: "", shortcut: "", group: "file" });
+    cmds.push(commands.CommandSpec { id: 1, title: "Quit", hint: "", shortcut: "", group: "file" });
+    var out: vec.Vec(u64) = vec.Vec(u64).new();
+    commands.filter_commands(&cmds, "of", ^out);
+    a.assert(out.len() == 1);
+    a.assert(out.get(0) == 0);
+    // An empty query keeps every command in declaration order.
+    var all: vec.Vec(u64) = vec.Vec(u64).new();
+    commands.filter_commands(&cmds, "", ^all);
+    a.assert(all.len() == 2);
+    a.assert(all.get(0) == 0);
+    a.assert(all.get(1) == 1);
+}
+
+test "vlist: fenwick push/prepend/seek/set_height row offsets" {
+    var l: vlist.VList = vlist.VList.new(16);
+    a.assert(l.push(1));
+    a.assert(l.push(2));
+    a.assert(l.push(3));
+    a.assert(l.len() == 3);
+    a.assert(l.total_rows() == 6);
+    a.assert(l.height(2) == 3);
+    a.assert(l.top(1) == 1);
+    a.assert(l.top(2) == 3);
+    a.assert(l.top(3) == 6);
+    const s: vlist.Seek = l.seek(3);
+    a.assert(s.row == 2);
+    a.assert(s.top == 3);
+    // set_height grows the total; top(1) tracks the new row-0 height.
+    a.assert(l.set_height(0, 6));
+    a.assert(l.total_rows() == 11);
+    a.assert(l.top(1) == 6);
+    // prepend shifts every top by the new row height.
+    a.assert(l.prepend(4));
+    a.assert(l.len() == 4);
+    a.assert(l.total_rows() == 15);
+    a.assert(l.height(2) == 2);
+    a.assert(l.top(1) == 4);
+    // scroll_to clamps to 0..=total-viewport and pins tail following there.
+    l.scroll_to(100, 4);
+    a.assert(l.offset() == 11);
+    l.set_follow_tail(true, 4);
+    a.assert(l.offset() == 11);
+    a.assert(l.is_following_tail());
+    const vr: vlist.VisibleRange = l.visible_range(4, 0);
+    a.assert(vr.offset_y == 11);
+    a.assert(vr.total_rows == 15);
+    a.assert(vr.at_bottom);
+}
+
+// ---- kit/chrome (P11.1) ------------------------------------------------------------------
+
+fn chrome_smoke_body(v: ^view.View(id.Id)) {
+    leaves.text(id.Id, v, "body", leaves.text_options());
+}
+
+test "chrome: panel, status_bar, key_hints and tabs build clean trees" {
+    // panel(title) -> Col { title Text, Divider, body Text }
+    var v: view.View(id.Id) = view.View(id.Id).new(16, 40, 10, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const pe: view.ViewErr = chrome.panel(id.Id, ^v, "panel", "Title", style.Box.hug(), chrome_smoke_body);
+    a.assert(pe == view.ViewErr.Done);
+    a.assert(v.decl.kind.len() == 4);
+    a.assert(v.decl.kind.get(0) == slab.NodeKind.Col);
+    a.assert(v.decl.kind.get(1) == slab.NodeKind.Text);
+    a.assert(v.decl.kind.get(2) == slab.NodeKind.Divider);
+    a.assert(v.decl.kind.get(3) == slab.NodeKind.Text);
+    a.assert(v.finish_build() == view.ViewErr.Done);
+
+    // status_bar -> Row { left Text, Spacer, right Text }
+    var v2: view.View(id.Id) = view.View(id.Id).new(16, 40, 10, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const se: view.ViewErr = chrome.status_bar(id.Id, ^v2, "status", "L", "R");
+    a.assert(se == view.ViewErr.Done);
+    a.assert(v2.decl.kind.len() == 4);
+    a.assert(v2.decl.kind.get(0) == slab.NodeKind.Row);
+    a.assert(v2.decl.kind.get(1) == slab.NodeKind.Text);
+    a.assert(v2.decl.kind.get(2) == slab.NodeKind.Spacer);
+    a.assert(v2.decl.kind.get(3) == slab.NodeKind.Text);
+    a.assert(v2.finish_build() == view.ViewErr.Done);
+
+    // key_hints -> Row with one RichText leaf per hint
+    var hints: vec.Vec(chrome.KeyHint) = vec.Vec(chrome.KeyHint).new();
+    hints.push(chrome.KeyHint { key: "q", label: "quit" });
+    hints.push(chrome.KeyHint { key: "s", label: "save" });
+    var v3: view.View(id.Id) = view.View(id.Id).new(16, 40, 10, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const ke: view.ViewErr = chrome.key_hints(id.Id, ^v3, "hints", &hints);
+    a.assert(ke == view.ViewErr.Done);
+    a.assert(v3.decl.kind.len() == 3);
+    a.assert(v3.decl.kind.get(0) == slab.NodeKind.Row);
+    a.assert(v3.decl.kind.get(1) == slab.NodeKind.RichText);
+    a.assert(v3.decl.kind.get(2) == slab.NodeKind.RichText);
+    a.assert(v3.decl.span_len.get(1) == 3);
+    a.assert(v3.finish_build() == view.ViewErr.Done);
+
+    // tabs -> Row with one Badge per item; the active index is highlighted
+    var items: vec.Vec(chrome.TabItem) = vec.Vec(chrome.TabItem).new();
+    items.push(chrome.TabItem { label: "One" });
+    items.push(chrome.TabItem { label: "Two" });
+    var v4: view.View(id.Id) = view.View(id.Id).new(16, 40, 10, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const te: view.ViewErr = chrome.tabs(id.Id, ^v4, "tabs", &items, 1);
+    a.assert(te == view.ViewErr.Done);
+    a.assert(v4.decl.kind.len() == 3);
+    a.assert(v4.decl.kind.get(0) == slab.NodeKind.Row);
+    a.assert(v4.decl.kind.get(1) == slab.NodeKind.Badge);
+    a.assert(v4.decl.kind.get(2) == slab.NodeKind.Badge);
+    a.assert(v4.finish_build() == view.ViewErr.Done);
+}
+
+// ---- kit/dialog (P11.2) -------------------------------------------------------------------
+
+fn dialog_smoke_body(v: ^view.View(id.Id)) {
+    leaves.text(id.Id, v, "body", leaves.text_options());
+}
+
+test "dialog: modal and confirm_dialog build clean trees" {
+    // modal -> Overlay { title Text, Divider, body Text }
+    var v: view.View(id.Id) = view.View(id.Id).new(16, 40, 10, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const me: view.ViewErr = dialog.modal(id.Id, ^v, "md", "Title", style.Overlay.default(), dialog_smoke_body);
+    a.assert(me == view.ViewErr.Done);
+    a.assert(v.decl.kind.len() == 4);
+    a.assert(v.decl.kind.get(0) == slab.NodeKind.Overlay);
+    a.assert(v.decl.kind.get(1) == slab.NodeKind.Text);
+    a.assert(v.decl.kind.get(2) == slab.NodeKind.Divider);
+    a.assert(v.decl.kind.get(3) == slab.NodeKind.Text);
+    a.assert(v.decl.id.get(0) == id.Id.child(id.Id.root(), "md"));
+    a.assert(v.finish_build() == view.ViewErr.Done);
+
+    // confirm_dialog -> Overlay { Text, Divider, Box(prompt) { Text }, Row(actions) { Button, Button } }
+    var v2: view.View(id.Id) = view.View(id.Id).new(16, 40, 10, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const ce: view.ViewErr = dialog.confirm_dialog(
+        id.Id, ^v2, "confirm", "Delete?", "Sure?", id.Id.none(), id.Id.none(), dialog.confirm_options()
+    );
+    a.assert(ce == view.ViewErr.Done);
+    a.assert(v2.decl.kind.len() == 8);
+    a.assert(v2.decl.kind.get(0) == slab.NodeKind.Overlay);
+    a.assert(v2.decl.kind.get(3) == slab.NodeKind.Box);
+    a.assert(v2.decl.kind.get(5) == slab.NodeKind.Row);
+    a.assert(v2.decl.kind.get(6) == slab.NodeKind.Button);
+    a.assert(v2.decl.kind.get(7) == slab.NodeKind.Button);
+    a.assert(v2.msgs.len() == 2);
+    a.assert(v2.finish_build() == view.ViewErr.Done);
+}
+
+// ---- kit/feedback (P11.3) ------------------------------------------------------------------------
+
+test "feedback: spinner frames cycle and toasts build a keyed one-row tree" {
+    // Spinner glyphs: 10 Braille / 4 ASCII frames, wrapping by frame index.
+    a.assert(feedback.spinner_glyph(0, feedback.SpinnerStyle.Braille) == "⠋");
+    a.assert(feedback.spinner_glyph(9, feedback.SpinnerStyle.Braille) == "⠏");
+    a.assert(feedback.spinner_glyph(10, feedback.SpinnerStyle.Braille)
+        == feedback.spinner_glyph(0, feedback.SpinnerStyle.Braille));
+    a.assert(feedback.spinner_glyph(1234, feedback.SpinnerStyle.Braille)
+        == feedback.spinner_glyph(4, feedback.SpinnerStyle.Braille));
+    a.assert(feedback.spinner_glyph_braille(7)
+        == feedback.spinner_glyph(7, feedback.SpinnerStyle.Braille));
+    a.assert(feedback.spinner_glyph(0, feedback.SpinnerStyle.Ascii) == "|");
+    a.assert(feedback.spinner_glyph(2, feedback.SpinnerStyle.Ascii) == "-");
+    a.assert(feedback.spinner_glyph(5, feedback.SpinnerStyle.Ascii)
+        == feedback.spinner_glyph(1, feedback.SpinnerStyle.Ascii));
+
+    // toast -> Row { Text }: keyed under the root scope, a one-row raised band.
+    var v: view.View(id.Id) = view.View(id.Id).new(16, 40, 10, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const te: view.ViewErr = feedback.toast(id.Id, ^v, "toast", feedback.ToastKind.Warn, "careful");
+    a.assert(te == view.ViewErr.Done);
+    a.assert(v.decl.kind.len() == 2);
+    a.assert(v.decl.kind.get(0) == slab.NodeKind.Row);
+    a.assert(v.decl.kind.get(1) == slab.NodeKind.Text);
+    a.assert(v.decl.id.get(0) == id.Id.child(id.Id.root(), "toast"));
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    a.assert(v.decl.style.get(0).bg == th.raised.raw);
+    a.assert(v.decl.w.get(0) == style.Sizing.Fill);
+    a.assert(v.decl.h.get(0) == style.Sizing.Fixed(1));
+    a.assert(v.decl.text.as_str() == "careful");
+    a.assert(v.decl.style.get(1).fg == th.warn.foreground.raw);
+    a.assert(v.decl.style.get(1).bg == th.raised.raw);
+    a.assert(v.finish_build() == view.ViewErr.Done);
+}
+
+// ---- kit/table (P11.4) ------------------------------------------------------------------------
+
+fn table_smoke_body(v: ^view.View(id.Id)) {
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    const col0: table.TableCol = table.table_col("PID", style.Sizing.Fixed(6));
+    table.table_cell(id.Id, v, "42", col0, th.text.foreground, 0);
+    var col1: table.TableCol = table.table_col("Name", style.Sizing.Fill);
+    col1.align = style.TextAlign.End;
+    table.table_cell(id.Id, v, "cell", col1, th.text.foreground, 0);
+}
+
+test "table: clamp/select/move, sort, bounds, keys and builder trees" {
+    // clamp/select/move_by mirror the upstream table_tests clamp_select_and_move.
+    var st: table.TableState = table.TableState.new();
+    a.assert(st.selected == 0 && st.offset == 0);
+    st.clamp(0, 5);
+    a.assert(st.selected == 0 && st.offset == 0);
+    st.select(99, 10, 4);
+    a.assert(st.selected == 9 && st.offset == 6);
+    a.assert(!st.move_by(1, 10, 4));
+    a.assert(st.move_by(0 - 3, 10, 4));
+    a.assert(st.selected == 6 && st.offset == 6);
+    a.assert(st.move_by(0 - 100, 10, 4));
+    a.assert(st.selected == 0 && st.offset == 0);
+    a.assert(!st.move_by(0 - 1, 10, 4));
+    st.select(4, 10, 4);
+    a.assert(st.selected == 4 && st.offset == 1);
+    st.select(7, 10, 4);
+    a.assert(st.selected == 7 && st.offset == 4);
+    st.select(8, 10, 4);
+    a.assert(st.selected == 8 && st.offset == 5);
+
+    // toggle_sort: out-of-bounds and non-sortable columns are rejected; the
+    // first press is descending; pressing the same column flips direction.
+    var cols: vec.Vec(table.TableCol) = vec.Vec(table.TableCol).new();
+    cols.push(table.table_col("PID", style.Sizing.Fixed(6)));
+    var name_col: table.TableCol = table.table_col("Name", style.Sizing.Fill);
+    name_col.align = style.TextAlign.End;
+    cols.push(name_col);
+    var cpu: table.TableCol = table.table_col("CPU", style.Sizing.Fixed(5));
+    cpu.sortable = false;
+    cols.push(cpu);
+    var st2: table.TableState = table.TableState.new();
+    a.assert(!st2.toggle_sort(&cols, 2));
+    a.assert(!st2.toggle_sort(&cols, 9));
+    a.assert(st2.toggle_sort(&cols, 1));
+    a.assert(st2.toggle_sort(&cols, 1));
+    match st2.sort {
+        Some(s) => {
+            a.assert(s.col == 1 && !s.desc);
+        },
+        None => {
+            a.assert(false);
+        },
+    }
+
+    // visible_bounds clamps the offset and respects view_rows.
+    var st3: table.TableState = table.TableState.new();
+    const b0: (u64, u64) = st3.visible_bounds(0, 5);
+    a.assert(b0.0 == 0 && b0.1 == 0);
+    const bz: (u64, u64) = st3.visible_bounds(5, 0);
+    a.assert(bz.0 == 0 && bz.1 == 0);
+    st3.select(7, 10, 4);
+    a.assert(st3.offset == 4);
+    const b1: (u64, u64) = st3.visible_bounds(10, 4);
+    a.assert(b1.0 == 4 && b1.1 == 8);
+
+    // handle_key: j moves down, G jumps to the last row, releases never match.
+    const ev_j: esc.Event = esc.Event.Key(106, 0, esc.KEY_PRESS, 106, Option.None);
+    const ev_g: esc.Event = esc.Event.Key(71, 0, esc.KEY_PRESS, 103, Option.None);
+    const ev_rel: esc.Event = esc.Event.Key(106, 0, esc.KEY_RELEASE, 106, Option.None);
+    var st3b: table.TableState = table.TableState.new();
+    a.assert(st3b.handle_key(ev_g, 10, 4));
+    a.assert(st3b.selected == 9 && st3b.offset == 6);
+    a.assert(st3b.handle_key(ev_g, 10, 4) == false);
+    a.assert(!st3b.handle_key(ev_rel, 10, 4));
+    a.assert(st3b.selected == 9);
+    a.assert(!st3b.handle_key(ev_j, 10, 4));
+    a.assert(st3b.selected == 9 && st3b.offset == 6);
+}
+
+test "table: header, row and cell builders emit the Upstream tree" {
+    // cols: PID fixed(6), Name Fill/End, CPU fixed(5)/End, not sortable.
+    var cols: vec.Vec(table.TableCol) = vec.Vec(table.TableCol).new();
+    cols.push(table.table_col("PID", style.Sizing.Fixed(6)));
+    var name_col: table.TableCol = table.table_col("Name", style.Sizing.Fill);
+    name_col.align = style.TextAlign.End;
+    cols.push(name_col);
+    var cpu: table.TableCol = table.table_col("CPU", style.Sizing.Fixed(5));
+    cpu.align = style.TextAlign.End;
+    cpu.sortable = false;
+    cols.push(cpu);
+
+    var st: table.TableState = table.TableState.new();
+    a.assert(st.toggle_sort(&cols, 1));
+
+    // header: Row { PID Text, Name Row { Text, Text, Box { Text } }, CPU Text }
+    var v: view.View(id.Id) = view.View(id.Id).new(16, 40, 10, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const he: view.ViewErr = table.table_header(id.Id, ^v, "hdr", &cols, st, 1);
+    a.assert(he == view.ViewErr.Done);
+    a.assert(v.decl.kind.len() == 8);
+    a.assert(v.decl.kind.get(0) == slab.NodeKind.Row);
+    a.assert(v.decl.kind.get(2) == slab.NodeKind.Row);
+    a.assert(v.decl.kind.get(5) == slab.NodeKind.Box);
+    a.assert(v.decl.min_w.get(5) == 1);
+    a.assert(v.decl.text.as_str() == "PIDName ↓CPU");
+    a.assert(v.decl.text.as_str() == "PIDName ↓CPU");
+    a.assert(v.finish_build() == view.ViewErr.Done);
+
+    // row: Row { cell, cell } with focus/selection flags and aligned cells.
+    var v2: view.View(id.Id) = view.View(id.Id).new(16, 40, 10, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const re: view.ViewErr = table.table_row(id.Id, ^v2, 0, true, 1, table_smoke_body);
+    a.assert(re == view.ViewErr.Done);
+    a.assert(v2.decl.kind.len() == 3);
+    a.assert(v2.decl.kind.get(0) == slab.NodeKind.Row);
+    a.assert(v2.decl.id.get(0) == id.Id.child(id.Id.index(id.Id.root(), 0), "tr"));
+    a.assert(v2.decl.focus_flags.get(0) & slab.FOCUS_CAN != 0);
+    a.assert(v2.decl.focus_flags.get(0) & slab.FOCUS_SELECTED != 0);
+    a.assert(v2.decl.style.get(0).gap == 1);
+    a.assert(v2.decl.w.get(1) == style.Sizing.Fixed(6));
+    a.assert(v2.decl.w.get(2) == style.Sizing.Fill);
+    a.assert((v2.decl.style.get(2).flags & 128) != 0); // SFLAG_TEXT_RIGHT
+    a.assert(v2.decl.text.as_str() == "42cell");
+    a.assert(v2.finish_build() == view.ViewErr.Done);
+}
+
+// ---- kit/forms (P14.1) ----------------------------------------------------------------------
+
+fn forms_key_space() -> esc.Event {
+    return esc.Event.Key(32, 0, esc.KEY_PRESS, 32, Option.None);
+}
+
+fn forms_key_enter() -> esc.Event {
+    return esc.Event.Key(13, 0, esc.KEY_PRESS, 13, Option.None);
+}
+
+fn forms_key_k() -> esc.Event {
+    return esc.Event.Key(107, 0, esc.KEY_PRESS, 107, Option.None);
+}
+
+fn forms_key_j() -> esc.Event {
+    return esc.Event.Key(106, 0, esc.KEY_PRESS, 106, Option.None);
+}
+
+fn forms_key_up() -> esc.Event {
+    return esc.Event.Key(57352, 0, esc.KEY_PRESS, 57352, Option.None);
+}
+
+fn forms_key_down() -> esc.Event {
+    return esc.Event.Key(57353, 0, esc.KEY_PRESS, 57353, Option.None);
+}
+
+fn forms_key_left() -> esc.Event {
+    return esc.Event.Key(57350, 0, esc.KEY_PRESS, 57350, Option.None);
+}
+
+fn forms_key_right() -> esc.Event {
+    return esc.Event.Key(57351, 0, esc.KEY_PRESS, 57351, Option.None);
+}
+
+fn forms_smoke_options() -> vec.Vec(forms.Radio) {
+    var opts: vec.Vec(forms.Radio) = vec.Vec(forms.Radio).new();
+    opts.push(forms.radio("Small"));
+    opts.push(forms.radio_value("Medium", "medium"));
+    opts.push(forms.radio("Large"));
+    return opts;
+}
+
+test "forms: checkbox flips on space/enter and a disabled box never moves" {
+    var c: forms.Checkbox = forms.checkbox("Notify");
+    a.assert(!c.checked && !c.focused && !c.disabled);
+    a.assert(forms.checkbox_mark(false) == "[ ] ");
+    a.assert(forms.checkbox_mark(true) == "[x] ");
+    // toggle reports the new state; a disabled box keeps its state (cb_update).
+    a.assert(c.toggle());
+    a.assert(c.checked);
+    a.assert(!c.toggle());
+    a.assert(!c.checked);
+    c.disabled = true;
+    a.assert(c.toggle() == c.checked);
+    a.assert(!c.checked);
+    a.assert(!c.handle(forms_key_space()));
+    a.assert(!c.checked);
+    c.disabled = false;
+    a.assert(c.handle(forms_key_space()));
+    a.assert(c.checked);
+    a.assert(c.handle(forms_key_enter()));
+    a.assert(!c.checked);
+    // An unrelated key leaves the box alone.
+    a.assert(!c.handle(forms_key_j()));
+    a.assert(!c.checked);
+}
+
+test "forms: radio options select once and a disabled option never selects" {
+    var r: forms.Radio = forms.radio("Small");
+    a.assert(r.label == "Small" && r.value == "Small");
+    var m: forms.Radio = forms.radio_value("Medium", "medium");
+    a.assert(m.label == "Medium" && m.value == "medium");
+    a.assert(forms.radio_mark(false) == "( ) ");
+    a.assert(forms.radio_mark(true) == "(*) ");
+    a.assert(r.select());
+    a.assert(r.selected);
+    a.assert(!r.select());
+    var lock: forms.Radio = forms.radio("Locked");
+    lock.disabled = true;
+    a.assert(!lock.select());
+    match lock.handle(forms_key_space()) {
+        None => {
+        },
+        Some(fresh) => {
+            a.assert(!fresh);
+        },
+    }
+    // Space on an already-selected option fires but reports no change.
+    match r.handle(forms_key_space()) {
+        Some(fresh) => {
+            a.assert(!fresh);
+        },
+        None => {
+            a.assert(false);
+        },
+    }
+    // Any other key is not a selection event.
+    match r.handle(esc.Event.Key(106, 0, esc.KEY_PRESS, 106, Option.None)) {
+        None => {
+        },
+        Some(fresh) => {
+            a.assert(false);
+        },
+    }
+}
+
+test "forms: radio group cursor, key routing and selection" {
+    const opts: vec.Vec(forms.Radio) = forms_smoke_options();
+    // tea clamps `sel` into range at init: index 9 lands on the last option.
+    var g: forms.RadioGroup = forms.RadioGroup.new(&opts, 9);
+    a.assert(g.options.len() == 3 && g.selected == 2);
+    a.assert(g.move_by(0 - 1) && g.selected == 1);
+    a.assert(g.move_by(0 - 1) && g.selected == 0);
+    a.assert(!g.move_by(0 - 1));
+    a.assert(g.goto(7) && g.selected == 2);
+    a.assert(!g.goto(2));
+    a.assert(g.goto(1) && g.value() == "medium" && g.label() == "Medium");
+    // Space and Enter confirm the cursor (tea's radio_selected payload).
+    match g.handle_select(forms_key_space()) {
+        Some(i) => {
+            a.assert(i == 1);
+        },
+        None => {
+            a.assert(false);
+        },
+    }
+    // Key routing: `k`/Up and `j`/Down step, clamped at both ends.
+    a.assert(g.handle_move(forms_key_k()) && g.selected == 0);
+    a.assert(!g.handle_move(forms_key_up()));
+    a.assert(g.handle_move(forms_key_j()) && g.selected == 1);
+    a.assert(g.handle_move(forms_key_down()) && g.selected == 2);
+    a.assert(!g.handle_move(forms_key_down()));
+    // A disabled group ignores every key.
+    g.disabled = true;
+    a.assert(!g.handle_move(forms_key_down()));
+    match g.handle_select(forms_key_enter()) {
+        None => {
+        },
+        Some(i) => {
+            a.assert(false);
+        },
+    }
+    g.disabled = false;
+    // An empty option list falls back to tea's two placeholders.
+    var none: vec.Vec(forms.Radio) = vec.Vec(forms.Radio).new();
+    var eg: forms.RadioGroup = forms.RadioGroup.new(&none, 7);
+    a.assert(eg.options.len() == 2);
+    // tea clamps `sel` to the last option too, so the cursor lands on Option 2.
+    a.assert(eg.value() == "2" && eg.label() == "Option 2");
+    a.assert(eg.handle_move(forms_key_up()) && eg.selected == 0);
+    // The placeholders are selectable like any other option.
+    match eg.handle_select(forms_key_space()) {
+        Some(i) => {
+            a.assert(i == 0);
+        },
+        None => {
+            a.assert(false);
+        },
+    }
+}
+
+test "forms: paginator pages, clamps, labels and keys" {
+    var p: forms.Paginator = forms.paginator(3, 10);
+    a.assert(p.pages() == 4);
+    a.assert(p.items_on_page() == 3);
+    a.assert(p.next() == 1);
+    a.assert(p.text().as_str() == "page 2 of 4");
+    a.assert(p.goto(9) == 3);
+    a.assert(p.items_on_page() == 1);
+    a.assert(p.next() == 3);
+    a.assert(p.prev() == 2);
+    a.assert(p.goto(0) == 0);
+    a.assert(p.text().as_str() == "page 1 of 4");
+    // Left/`h` and Right/`l` step pages; other keys do nothing.
+    a.assert(!p.handle(forms_key_left()));
+    a.assert(p.handle(forms_key_right()));
+    a.assert(p.page == 1);
+    a.assert(!p.handle(forms_key_j()));
+    p.arabic = true;
+    a.assert(p.fraction().as_str() == "2/4");
+    a.assert(p.text().as_str() == "2/4");
+    // per_page below 1 is raised to 1; total 0 still yields one page.
+    var z: forms.Paginator = forms.paginator(0, 5);
+    a.assert(z.per_page == 1 && z.pages() == 5);
+    var empty: forms.Paginator = forms.paginator(3, 0);
+    a.assert(empty.pages() == 1 && empty.items_on_page() == 0);
+}
+
+test "forms: checkbox, radio group and paginator builders emit leaf trees" {
+    var c: forms.Checkbox = forms.checkbox("Notify");
+    var v: view.View(id.Id) = view.View(id.Id).new(8, 40, 10, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const ce: view.ViewErr = forms.checkbox_row(id.Id, ^v, "notify", &c);
+    a.assert(ce == view.ViewErr.Done);
+    a.assert(v.decl.kind.len() == 2);
+    a.assert(v.decl.kind.get(0) == slab.NodeKind.Row);
+    a.assert(v.decl.kind.get(1) == slab.NodeKind.Text);
+    a.assert(v.decl.id.get(0) == id.Id.child(id.Id.root(), "notify"));
+    a.assert(v.decl.text.as_str() == "[ ] Notify");
+    a.assert(v.finish_build() == view.ViewErr.Done);
+
+    // radio group: Col { Row { Text } x options }; the cursor row carries (*).
+    const opts: vec.Vec(forms.Radio) = forms_smoke_options();
+    var g: forms.RadioGroup = forms.RadioGroup.new(&opts, 1);
+    g.focused = true;
+    var v2: view.View(id.Id) = view.View(id.Id).new(12, 40, 10, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const ge: view.ViewErr = forms.radio_group_row(id.Id, ^v2, "size", &g);
+    a.assert(ge == view.ViewErr.Done);
+    a.assert(v2.decl.kind.len() == 7);
+    a.assert(v2.decl.kind.get(0) == slab.NodeKind.Col);
+    a.assert(v2.decl.kind.get(1) == slab.NodeKind.Row);
+    a.assert(v2.decl.kind.get(2) == slab.NodeKind.Text);
+    a.assert(v2.decl.text.as_str() == "( ) Small(*) Medium( ) Large");
+    a.assert(v2.finish_build() == view.ViewErr.Done);
+
+    // paginator: Row { Text "page 1 of 4" }.
+    var p: forms.Paginator = forms.paginator(3, 10);
+    var v3: view.View(id.Id) = view.View(id.Id).new(8, 40, 10, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const pe: view.ViewErr = forms.paginator_row(id.Id, ^v3, "pager", &p);
+    a.assert(pe == view.ViewErr.Done);
+    a.assert(v3.decl.kind.len() == 2);
+    a.assert(v3.decl.kind.get(0) == slab.NodeKind.Row);
+    a.assert(v3.decl.kind.get(1) == slab.NodeKind.Text);
+    a.assert(v3.decl.text.as_str() == "page 1 of 4");
+    a.assert(v3.decl.id.get(0) == id.Id.child(id.Id.root(), "pager"));
+    a.assert(v3.finish_build() == view.ViewErr.Done);
+}
+
+// ---- kit/tree (P14.2) ----------------------------------------------------------------------
+
+fn tree_key(code: u32) -> esc.Event {
+    return esc.Event.Key(code, 0, esc.KEY_PRESS, code, Option.None);
+}
+
+fn tree_key_rel(code: u32) -> esc.Event {
+    return esc.Event.Key(code, 0, esc.KEY_RELEASE, code, Option.None);
+}
+
+/// The smoke tree: root > {alpha > alpha1, beta > {beta1, beta2}, gamma}, with
+/// root and beta expanded. Node ids in insertion order: root=0, alpha=1,
+/// alpha1=2, beta=3, beta1=4, beta2=5, gamma=6; the flat list is
+/// [root, alpha, beta, beta1, beta2, gamma] (alpha collapsed hides alpha1).
+fn tree_smoke() -> tree.Tree {
+    var t: tree.Tree = tree.tree();
+    const root: u64 = t.add(tree.NO_PARENT, "root");
+    const alpha: u64 = t.add(root, "alpha");
+    const _alpha1: u64 = t.add(alpha, "alpha1");
+    const beta: u64 = t.add(root, "beta");
+    const _beta1: u64 = t.add(beta, "beta1");
+    const _beta2: u64 = t.add(beta, "beta2");
+    const _gamma: u64 = t.add(root, "gamma");
+    const _e1: bool = t.expand(root);
+    const _e2: bool = t.expand(beta);
+    return t;
+}
+
+fn tree_msg_kind(m: tree.TreeMsg) -> u32 {
+    match m {
+        tree.TreeMsg.None => {
+            return 0;
+        },
+        tree.TreeMsg.Moved => {
+            return 1;
+        },
+        tree.TreeMsg.Expanded(_) => {
+            return 2;
+        },
+        tree.TreeMsg.Collapsed(_) => {
+            return 3;
+        },
+        tree.TreeMsg.Activated(_) => {
+            return 4;
+        },
+    }
+}
+
+fn tree_leaf_text(v: ^view.View(id.Id), node: u32) -> str {
+    const off: usize = v.decl.text_off.get(node as usize) as usize;
+    const len: usize = v.decl.text_len.get(node as usize) as usize;
+    return v.decl.text.as_str()[off..off + len];
+}
+
+test "tree: flattened rows, expand/collapse and clear" {
+    var t: tree.Tree = tree_smoke();
+    // root+beta expanded: [root, alpha, beta, beta1, beta2, gamma].
+    a.assert(t.row_count() == 6);
+    a.assert(t.flat.len() == 6);
+    a.assert(t.rows.len() == 6);
+    a.assert(t.rows.total_rows() == 6);
+    // unit row heights: top(i) == i.
+    a.assert(t.rows.top(0) == 0);
+    a.assert(t.rows.top(3) == 3);
+    // collapsing beta drops beta1/beta2 from the flat list.
+    a.assert(t.collapse(3));
+    a.assert(t.row_count() == 4);
+    a.assert(t.flat.get(3) == 6);
+    // the cursor-row open/close/toggle methods match tea's.
+    t.cursor = 2;
+    a.assert(t.open());
+    a.assert(t.row_count() == 6);
+    a.assert(!t.open());
+    a.assert(t.close());
+    a.assert(t.row_count() == 4);
+    a.assert(t.toggle());
+    a.assert(t.row_count() == 6);
+    // clear resets the forest and the derived state.
+    t.clear();
+    a.assert(t.nodes.len() == 0 && t.flat.len() == 0);
+    a.assert(t.rows.len() == 0 && t.rows.total_rows() == 0);
+    a.assert(t.cursor == 0 && t.selected == 0 && t.offset == 0);
+    // a bad parent is rejected; NO_PARENT attaches at the top level.
+    var t2: tree.Tree = tree.tree();
+    a.assert(t2.add(99, "x") == tree.NO_PARENT);
+    const r: u64 = t2.add(tree.NO_PARENT, "root");
+    const k: u64 = t2.add(r, "kid");
+    a.assert(k == 1);
+    a.assert(t2.nodes.get_ref(1).parent == r);
+    a.assert(t2.nodes.get_ref(1).depth == 1);
+    a.assert(t2.nodes.get_ref(0).children.len() == 1);
+    // an empty tree refuses to move.
+    var t3: tree.Tree = tree.tree();
+    a.assert(!t3.move(1) && !t3.goto_first() && !t3.goto_last());
+    a.assert(!t3.move_to(0) && !t3.select(0));
+    match t3.activate() {
+        tree.TreeMsg.None => {
+        },
+        _ => {
+            a.assert(false);
+        },
+    }
+}
+
+test "tree: cursor moves over visible rows and windows the Fenwick list" {
+    var t: tree.Tree = tree_smoke();
+    // flat = [root, alpha, beta, beta1, beta2, gamma]; cursor 0 = root.
+    a.assert(t.move(1) && t.cursor == 1);
+    a.assert(t.move(1) && t.cursor == 2);
+    a.assert(t.move(1) && t.cursor == 3);
+    // clamps at both ends; zero never moves.
+    a.assert(t.move(100) && t.cursor == 5);
+    a.assert(!t.move(1));
+    a.assert(t.move(0 - 100) && t.cursor == 0);
+    a.assert(!t.move(0));
+    // goto_first/last jump to the focusable ends.
+    t.cursor = 3;
+    a.assert(t.goto_last() && t.cursor == 5);
+    a.assert(t.goto_first() && t.cursor == 0);
+    a.assert(!t.goto_first());
+    // move_to places without the focusable gate and clamps.
+    a.assert(t.move_to(99) && t.cursor == 5);
+    a.assert(!t.move_to(5));
+    // viewport: height 4 with the help line -> 3 rows; offset follows the
+    // cursor (tea's tree_rebuild fixups).
+    const cur2: u64 = t.set_size(40, 4);
+    a.assert(cur2 == 5);
+    a.assert(t.viewport_rows() == 3);
+    var win: (u64, u64) = t.window();
+    a.assert(win.0 == 3 && win.1 == 6);
+    // stepping up a viewport re-windows around the cursor.
+    a.assert(t.move(0 - 3) && t.cursor == 2);
+    win = t.window();
+    a.assert(win.0 == 2 && win.1 == 5);
+    a.assert(t.move(3) && t.cursor == 5);
+    win = t.window();
+    a.assert(win.0 == 3 && win.1 == 6);
+    // home/end re-window at the ends.
+    a.assert(t.goto_first() && t.cursor == 0);
+    win = t.window();
+    a.assert(win.0 == 0 && win.1 == 3);
+    a.assert(t.goto_last() && t.cursor == 5);
+    win = t.window();
+    a.assert(win.0 == 3 && win.1 == 6);
+    // the focusable gate: beta2 (node 5, row 4) off — Down from beta1 steps
+    // over it to gamma, and Up steps back over it.
+    const bm: mut(_, tree.TreeNode) = t.nodes.get_mut(5);
+    bm.focusable = false;
+    t.cursor = 3;
+    t.rebuild();
+    a.assert(t.move(1) && t.cursor == 5);
+    a.assert(t.move(0 - 1) && t.cursor == 3);
+    // Enter commits the cursor row as selected; select clamps.
+    t.cursor = 2;
+    match t.activate() {
+        tree.TreeMsg.Activated(sel) => {
+            a.assert(sel == 3 && t.selected == 2);
+        },
+        _ => {
+            a.assert(false);
+        },
+    }
+    a.assert(t.select(4) && t.selected == 4);
+    a.assert(!t.select(4));
+    a.assert(t.select(99) && t.selected == 5);
+    a.assert(!t.select(5));
+}
+test "tree: key routing moves, expands, collapses and activates" {
+    var t: tree.Tree = tree_smoke();
+    // flat = [root, alpha, beta, beta1, beta2, gamma]; cursor 0 = root.
+    // Down/`j` and Up/`k` step one visible row.
+    a.assert(tree_msg_kind(t.handle_key(tree_key(57353))) == 1);
+    a.assert(t.cursor == 1);
+    a.assert(tree_msg_kind(t.handle_key(tree_key(106))) == 1);
+    a.assert(t.cursor == 2);
+    a.assert(tree_msg_kind(t.handle_key(tree_key(57352))) == 1);
+    a.assert(t.cursor == 1);
+    a.assert(tree_msg_kind(t.handle_key(tree_key(107))) == 1);
+    a.assert(t.cursor == 0);
+    // Right on the expanded root changes nothing; on alpha it expands.
+    a.assert(tree_msg_kind(t.handle_key(tree_key(57351))) == 0);
+    a.assert(t.cursor == 0);
+    a.assert(t.row_count() == 6);
+    t.cursor = 1;
+    a.assert(tree_msg_kind(t.handle_key(tree_key(57351))) == 2);
+    a.assert(t.row_count() == 7);
+    a.assert(t.cursor == 1);
+    // Left collapses it back.
+    a.assert(tree_msg_kind(t.handle_key(tree_key(57350))) == 3);
+    a.assert(t.row_count() == 6);
+    // l/h step the same way.
+    a.assert(tree_msg_kind(t.handle_key(tree_key(108))) == 2);
+    a.assert(t.row_count() == 7);
+    a.assert(tree_msg_kind(t.handle_key(tree_key(104))) == 3);
+    a.assert(t.row_count() == 6);
+    // Leaves: right/left do nothing.
+    t.cursor = 3;
+    a.assert(tree_msg_kind(t.handle_key(tree_key(57351))) == 0);
+    a.assert(tree_msg_kind(t.handle_key(tree_key(57350))) == 0);
+    // Enter activates the cursor node and commits the selection.
+    t.cursor = 2;
+    match t.handle_key(tree_key(13)) {
+        tree.TreeMsg.Activated(sel) => {
+            a.assert(sel == 3 && t.selected == 2);
+        },
+        _ => {
+            a.assert(false);
+        },
+    }
+    // Home/`g` and End/`G` jump; the second press is a no-op.
+    a.assert(tree_msg_kind(t.handle_key(tree_key(57356))) == 1);
+    a.assert(t.cursor == 0);
+    a.assert(tree_msg_kind(t.handle_key(tree_key(103))) == 0);
+    a.assert(tree_msg_kind(t.handle_key(tree_key(57357))) == 1);
+    a.assert(t.cursor == 5);
+    a.assert(tree_msg_kind(t.handle_key(tree_key(71))) == 0);
+    // Page keys step a viewport (11 rows here, so they clamp to the ends).
+    a.assert(tree_msg_kind(t.handle_key(tree_key(57355))) == 0);
+    t.cursor = 0;
+    a.assert(tree_msg_kind(t.handle_key(tree_key(102))) == 1);
+    a.assert(t.cursor == 5);
+    a.assert(tree_msg_kind(t.handle_key(tree_key(32))) == 0);
+    a.assert(tree_msg_kind(t.handle_key(tree_key(98))) == 1);
+    a.assert(t.cursor == 0);
+    // Releases and unrelated keys are ignored.
+    a.assert(tree_msg_kind(t.handle_key(tree_key_rel(57353))) == 0);
+    a.assert(tree_msg_kind(t.handle_key(tree_key(120))) == 0);
+    a.assert(t.cursor == 0);
+}
+
+test "tree: builder emits indented row leaves with glyphs and pens" {
+    var t: tree.Tree = tree_smoke();
+    t.cursor = 2;
+    t.focused = true;
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    var v: view.View(id.Id) = view.View(id.Id).new(16, 40, 12, th);
+    const ce: view.ViewErr = tree.tree_rows(id.Id, ^v, "files", &t);
+    a.assert(ce == view.ViewErr.Done);
+    a.assert(v.finish_build() == view.ViewErr.Done);
+    // Col + one Row and one Text leaf per visible row (6 rows).
+    a.assert(v.decl.kind.len() == 13);
+    a.assert(v.decl.kind.get(0) == slab.NodeKind.Col);
+    a.assert(v.decl.kind.get(1) == slab.NodeKind.Row);
+    a.assert(v.decl.kind.get(2) == slab.NodeKind.Text);
+    const col_id: id.Id = id.Id.child(id.Id.root(), "files");
+    a.assert(v.decl.id.get(0) == col_id);
+    a.assert(v.decl.id.get(1) == id.Id.child(id.Id.index(col_id, 0), "row"));
+    a.assert(v.decl.id.get(11) == id.Id.child(id.Id.index(col_id, 5), "row"));
+    // Leaf texts: two-space prefix, per-depth indent, expander glyph.
+    a.assert(tree_leaf_text(^v, 2) == "  ▼ root");
+    a.assert(tree_leaf_text(^v, 4) == "    ▶ alpha");
+    a.assert(tree_leaf_text(^v, 6) == "→   ▼ beta");
+    a.assert(tree_leaf_text(^v, 8) == "        beta1");
+    a.assert(tree_leaf_text(^v, 10) == "        beta2");
+    a.assert(tree_leaf_text(^v, 12) == "      gamma");
+    // The focused column and the cursor row are focusable; the rest are not.
+    a.assert((v.decl.focus_flags.get(0) & slab.FOCUS_CAN) != 0);
+    a.assert((v.decl.focus_flags.get(5) & slab.FOCUS_CAN) != 0);
+    a.assert((v.decl.focus_flags.get(1) & slab.FOCUS_CAN) == 0);
+    a.assert((v.decl.focus_flags.get(11) & slab.FOCUS_CAN) == 0);
+    // Root and cursor leaves take the accent ink, the rest stay quiet.
+    a.assert(v.decl.style.get(2).fg == th.accent.foreground.raw);
+    a.assert(v.decl.style.get(6).fg == th.accent.foreground.raw);
+    a.assert(v.decl.style.get(4).fg == th.quiet.foreground.raw);
+    a.assert(v.decl.style.get(12).fg == th.quiet.foreground.raw);
+}
+test "markdown: parse builds the block/item tree and render emits leaves" {
+    const doc: markdown.MdDoc = markdown.parse("# T\n\n- a\n- b\n  - c\n");
+    // two top-level blocks (heading + list); the arena also holds the items.
+    a.assert(doc.top.len() == 2);
+    a.assert(doc.nodes.len() == 5);
+    const h: ref(markdown.MdNode) = doc.nodes.get_ref(doc.top.get(0) as usize);
+    a.assert(h.kind == markdown.MdKind.Heading);
+    a.assert(h.level == 1);
+    const list: ref(markdown.MdNode) = doc.nodes.get_ref(doc.top.get(1) as usize);
+    a.assert(list.kind == markdown.MdKind.List);
+    a.assert(list.children.len() == 2);
+    // the second item ("b") nests one child ("c").
+    const b: ref(markdown.MdNode) = doc.nodes.get_ref(doc.top.get(1) as usize);
+    a.assert(b.kind == markdown.MdKind.List);
+    const b_item: ref(markdown.MdNode) = doc.nodes.get_ref(b.children.get(1) as usize);
+    a.assert(b_item.kind == markdown.MdKind.Item);
+    a.assert(b_item.children.len() == 1);
+    // render: Col + heading + three item leaves.
+    var v: view.View(id.Id) = view.View(id.Id).new(16, 40, 12, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const re: view.ViewErr = markdown.render(id.Id, ^v, "doc", &doc);
+    a.assert(re == view.ViewErr.Done);
+    a.assert(v.finish_build() == view.ViewErr.Done);
+    a.assert(v.decl.kind.len() == 5);
+    a.assert(v.decl.kind.get(0) == slab.NodeKind.Col);
+    a.assert(v.decl.kind.get(1) == slab.NodeKind.RichText);
+    a.assert(v.decl.kind.get(4) == slab.NodeKind.RichText);
+}
+
+test "filepicker: sorts dirs first case-insensitively and moves the cursor" {
+    var fp: filepicker.FilePicker = filepicker.blank();
+    fp.dir = text.String.from_str("p14_missing_dir_xyz");
+    fp.push_entry("gamma.md", false, 100);
+    fp.push_entry("Beta.txt", false, 2048);
+    fp.push_entry("zz_dir", true, 0);
+    fp.push_entry("alpha_dir", true, 0);
+    fp.push_entry(".hidden", false, 5);
+    a.assert(fp.entries.len() == 5);
+    // dirs first (alpha_dir, zz_dir), then case-insensitive files.
+    a.assert(text.equal(fp.entries.get_ref(0).name.as_str(), "alpha_dir"));
+    a.assert(text.equal(fp.entries.get_ref(1).name.as_str(), "zz_dir"));
+    a.assert(text.equal(fp.entries.get_ref(2).name.as_str(), ".hidden"));
+    a.assert(text.equal(fp.entries.get_ref(3).name.as_str(), "Beta.txt"));
+    a.assert(text.equal(fp.entries.get_ref(4).name.as_str(), "gamma.md"));
+    a.assert(fp.cursor == 0);
+    a.assert(fp.handle_key("down") == filepicker.FpMsg.Moved);
+    a.assert(fp.cursor == 1);
+    fp.handle_key("j");
+    a.assert(fp.cursor == 2);
+    fp.handle_key("G");
+    a.assert(fp.cursor == 4);
+    const s2k: text.String = filepicker.fmt_size(2048);
+    a.assert(text.equal(s2k.as_str(), "2K"));
+    const s512: text.String = filepicker.fmt_size(512);
+    a.assert(text.equal(s512.as_str(), "512B"));
+    // select Beta.txt (row 3): dirs are not selectable by default.
+    a.assert(!fp.can_select(0));
+    a.assert(fp.can_select(3));
+    fp.handle_key("up");
+    a.assert(fp.cursor == 3);
+    const m: filepicker.FpMsg = fp.handle_key("enter");
+    a.assert(m == filepicker.FpMsg.Selected);
+    a.assert(fp.did_select());
+    a.assert(text.equal(fp.selected.as_str(), "Beta.txt"));
+    a.assert(text.equal(fp.path.as_str(), "p14_missing_dir_xyz/Beta.txt"));
+    fp.clear_selection();
+    a.assert(!fp.did_select());
+}
+
+test "filepicker: descends, parents and lists a real directory" {
+    const _m1 = fs.mkdir_all("p14_fp_lib_tmp");
+    const _m2 = fs.mkdir_all("p14_fp_lib_tmp/sub");
+    const _w1 = fs.write_str("p14_fp_lib_tmp/inner.txt", "hello");
+    const _m3 = fs.mkdir_all("p14_fp_lib_tmp/sub");
+    const _w2 = fs.write_str("p14_fp_lib_tmp/sub/deep.txt", "x");
+    var fp: filepicker.FilePicker = filepicker.filepicker("p14_fp_lib_tmp");
+    a.assert(fp.error.len == 0);
+    a.assert(fp.entries.len() == 2);
+    a.assert(text.equal(fp.entries.get_ref(0).name.as_str(), "sub"));
+    a.assert(fp.entries.get_ref(0).dir);
+    a.assert(text.equal(fp.entries.get_ref(1).name.as_str(), "inner.txt"));
+    // descend into the dir; the cursor is kept (tea read_dir semantics).
+    fp.handle_key("enter");
+    a.assert(fp.entries.len() == 1);
+    a.assert(text.equal(fp.entries.get_ref(0).name.as_str(), "deep.txt"));
+    // parent via left; back at the root listing.
+    fp.handle_key("left");
+    a.assert(fp.entries.len() == 2);
+    // select inner.txt (row 1 after the dir).
+    fp.handle_key("down");
+    const m: filepicker.FpMsg = fp.handle_key("enter");
+    a.assert(m == filepicker.FpMsg.Selected);
+    a.assert(fp.did_select());
+    a.assert(text.equal(fp.selected.as_str(), "inner.txt"));
+    const _rm = fs.remove_dir_all("p14_fp_lib_tmp");
+}
+
+test "filepicker: builder emits prefix rows with pens" {
+    var fp: filepicker.FilePicker = filepicker.blank();
+    fp.dir = text.String.from_str("p14_missing_dir_xyz");
+    fp.push_entry("alpha", true, 0);
+    fp.cursor = 0;
+    fp.focused = true;
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    var v: view.View(id.Id) = view.View(id.Id).new(16, 40, 12, th);
+    const ce: view.ViewErr = filepicker.filepicker_rows(id.Id, ^v, "fp", &fp);
+    a.assert(ce == view.ViewErr.Done);
+    a.assert(v.finish_build() == view.ViewErr.Done);
+    // Col + one Row + one Text leaf.
+    a.assert(v.decl.kind.len() == 3);
+    a.assert(v.decl.kind.get(0) == slab.NodeKind.Col);
+    a.assert(v.decl.kind.get(1) == slab.NodeKind.Row);
+    a.assert(v.decl.kind.get(2) == slab.NodeKind.Text);
+    // cursor row: "> alpha/" in the accent ink.
+    a.assert(tree_leaf_text(^v, 2) == "> alpha/");
+    a.assert(v.decl.style.get(2).fg == th.accent.foreground.raw);
+}
+
+// ---- kit/pty_ffi (P14.6) ------------------------------------------------------------------
+
+// True when `needle` occurs in `out` as a byte sequence.
+fn pty_test_contains(out: ^vec.Vec(u8), needle: str) -> bool {
+    if needle.len == 0 || out.len() < needle.len {
+        return false;
+    }
+    var i: usize = 0;
+    while i + needle.len <= out.len() {
+        var ok: bool = true;
+        var j: usize = 0;
+        while j < needle.len && out.get(i + j) == needle[j] {
+            j = j + 1;
+        }
+        if j == needle.len {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+test "pty_ffi: spawn /bin/echo, read its output, stop it, no zombie" {
+    var args: vec.Vec(str) = vec.Vec(str).new();
+    args.push("hello");
+    const pid: i32 = pty_ffi.pty_spawn("/bin/echo", &args, 24, 80);
+    a.assert(pid > 0);
+    var out: vec.Vec(u8) = vec.Vec(u8).new();
+    var got: bool = false;
+    var guard: u32 = 0;
+    while !got && guard < 100 {
+        if pty_ffi.pty_read(pid, ^out, 256) > 0 {
+            got = pty_test_contains(^out, "hello");
+        }
+        guard = guard + 1;
+    }
+    a.assert(got);
+    a.assert(pty_ffi.pty_stop(pid) == 0);
+    a.assert(!pty_ffi.pty_alive(pid));
+}
+
+test "pty_ffi: resize, write and read back through a cat child" {
+    var args: vec.Vec(str) = vec.Vec(str).new();
+    const pid: i32 = pty_ffi.pty_spawn("/bin/cat", &args, 24, 80);
+    a.assert(pid > 0);
+    a.assert(pty_ffi.pty_alive(pid));
+    a.assert(pty_ffi.pty_resize(pid, 40, 120) == 0);
+    a.assert(pty_ffi.pty_write(pid, "ping") == 4);
+    var out: vec.Vec(u8) = vec.Vec(u8).new();
+    var found: bool = false;
+    var guard: u32 = 0;
+    while !found && guard < 100 {
+        const n: i32 = pty_ffi.pty_read(pid, ^out, 256);
+        if n > 0 && pty_test_contains(^out, "ping") {
+            found = true;
+        }
+        guard = guard + 1;
+    }
+    a.assert(found);
+    a.assert(pty_ffi.pty_stop(pid) == 0);
+    a.assert(!pty_ffi.pty_alive(pid));
+}

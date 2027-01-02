@@ -1,0 +1,643 @@
+// runtime.craft — retained headless `Runtime<Msg>` for the Craft port of
+// the upstream tui/runtime (task P9.2), plus the headless message
+// queue and update cycle that Upstream spreads across the upstream engine/settle's
+// `run` / `drain_rx_batch` / `dispatch_events` (the full event-routing loop
+// stays P9.3).
+//
+// The runtime retains one `View`, layout, focus, terminal grid, input stream
+// and host output buffers, all reused across frames. It embeds the P9.1
+// `engine/hostloop.craft` `Host` (grid, caps, theme, modes, output/flush state,
+// Rx provenance, resize/ground/capability sync) rather than re-deriving those
+// fields, per the P9.1 hand-off note.
+//
+// Port notes (Upstream -> Craft), deviations:
+//   * Upstream's by-value `mut rt: Runtime<Msg>` in-out params are `self: ^Runtime`
+//     methods / `rt: ^Runtime(M)` params (Craft has no mut value params; P5.4
+//     precedent).
+//   * Upstream's `terminal.Encoder` / `look_from_caps` / `encoder_follow` /
+//     `encoder_inline` are stateless in this port (the frame encoder carries no
+//     state; P12.3 swaps in the diff encoder), so `set_mode`'s encoder re-look
+//     and `Runtime.new`'s encoder setup reduce to the `Host`'s `applied`/
+//     `inline_on`/`inline_area` fields set by `Host.new`.
+//   * Upstream's `ground.heard(...)` OKLCH stepping (the upstream color_caps, P12.4) is
+//     not ported: the ported `th.Ground` carries no `rgb`, so `set_mode` keeps
+//     the current ground and rebuilds the theme via `Theme.from_ground`
+//     (theme.craft P1.2 note, hostloop apply_background precedent).
+//   * Upstream's `caps.width_method` -> `view.width_method` / `laid.width_method`
+//     propagation is dropped: the ported `hl.Caps` deliberately carries no
+//     `width_method` (P2.2/P5.2/P9.1 — the grid fixes cluster segmentation to
+//     Unicode), so view/laid keep their default `.Unicode` method. P12.4 adds
+//     the caps field and can wire it here.
+//   * Upstream's `Runtime.out`/`rx` are `std.bytes.Bytes` with an eager
+//     `INIT_OUT_CAP` preallocation; the port's `Host.out`/`rx` are `text.String`
+//     grown on demand (no eager cap). `last_len` reports `Host.out.len()`.
+//   * Upstream's `canvas: CanvasScratch` (the upstream settle's layered-canvas bucket
+//     sort) is deferred to P9.3; the P5.6 canvas.craft paint protocols are the
+//     seam that will consume it. `Runtime` carries no canvas scratch yet.
+//   * The message queue is a `vec.Vec(M)` drained FIFO from the front, the
+//     headless stand-in for Upstream's `std.sync.Channel<Msg>` `rx_ch`; `cycle`
+//     mirrors `drain_rx_batch` + the render-if-dirty step of `run`. The full
+//     event-routing loop (`route_event` -> `msg_idx` -> `on`/`on_event`, settle
+//     passes, interactive flush) is P9.3.
+//   * `capture_row`/`capture_text` return an owned `text.String` where Upstream
+//     returns a growable `str` (P3.2 precedent: owned-borrow returns into
+//     caller buffers are not modelled).
+//   * `msg_at` carries a `where Copy(M)` bound: Upstream's `get_cloned` needs
+//     `Msg: Clone`, and Craft's `Vec.get` needs `Copy(M)` to hand back a value.
+
+use text = include(std/str.craft);
+use vec = include(std/vec.craft);
+use hl = include(./engine/hostloop.craft);
+use slab = include(./engine/slab.craft);
+use vw = include(./view.craft);
+use foc = include(./engine/focus.craft);
+use hit = include(./engine/hit.craft);
+use place = include(./engine/place.craft);
+use surface = include(./engine/surface.craft);
+use nid = include(./id.craft);
+use th = include(./theme.craft);
+use tok = include(../tokens/src/theme.craft);
+use area = include(../tokens/src/area.craft);
+
+// ---- Action ---------------------------------------------------------------------------------
+
+/// What an application update asks the runtime to do after handling a message.
+/// Upstream: `tui.Action` (`@derive(Eq, Show, Copy)`); a unit enum gets structural
+/// `Eq`/`PartialEq` for free, and value types are already Copy.
+pub enum Action {
+    None,
+    Redraw,
+    Quit,
+}
+
+// ---- RunConfig ------------------------------------------------------------------------------
+
+/// Entry options for a `Runtime` and its host. Upstream's `RunConfig` field
+/// defaults become `RunConfig.new()` (Craft structs have no field defaults).
+pub struct RunConfig {
+    pub alt_screen: bool,
+    pub inline_rows: u16,
+    /// Enables mouse tracking (disabled automatically in inline mode, when
+    /// `alt_screen: false`).
+    pub mouse: bool,
+    pub kitty: bool,
+    pub probes: bool,
+    pub tick_ms: u64,
+    pub title: text.String,
+    pub init_cap: u64,
+}
+
+/// The Upstream-default `RunConfig`: alt screen, no inline rows, mouse/kitty/probes
+/// on, no tick, empty title, 256-node init capacity.
+pub fn RunConfig.new() -> RunConfig {
+    return RunConfig {
+        alt_screen: true,
+        inline_rows: 0,
+        mouse: true,
+        kitty: true,
+        probes: true,
+        tick_ms: 0,
+        title: text.String.new(),
+        init_cap: 256,
+    };
+}
+
+// ---- Runtime -----------------------------------------------------------------------------------
+
+/// Retained TUI runtime: one `View`, layout, focus, terminal grid, input stream
+/// and host output buffers, all reused across frames. Upstream: `tui.Runtime<Msg>`.
+///
+/// The host-facing half (grid, caps, theme, modes, output/flush state, Rx
+/// provenance, resize/ground/capability sync) lives in the embedded `Host`
+/// (P9.1); the frame-facing half (view tree, layout, focus, message queue,
+/// hover chain) lives here.
+pub struct Runtime(M: type) {
+    /// The P9.1 host-loop state (grid, caps, theme, modes, out/rx, flush, ...).
+    pub host: hl.Host,
+    /// The declared view tree + message table for the current frame.
+    pub view: vw.View(M),
+    /// Layout output for the current frame.
+    pub laid: slab.Laid,
+    /// Focus / hover state.
+    pub focus: foc.FocusState,
+    /// Pending application messages (headless stand-in for Upstream's `rx_ch`).
+    pub queue: vec.Vec(M),
+    /// Ancestor hover chain, outermost first.
+    pub hover_chain: vec.Vec(nid.Id),
+    /// Previous frame's hover chain (settle diffing; P9.3).
+    pub prev_hover_chain: vec.Vec(nid.Id),
+    /// The hover message id last applied (settle diffing; P9.3).
+    pub last_hover_msg_id: nid.Id,
+    /// The hover owner node id last applied (settle diffing; P9.3).
+    pub last_hover_owner_id: u64,
+    /// Whether the focused window is this runtime's (Upstream `focused_win`).
+    pub focused_win: bool,
+}
+
+/// Clears the retained `FOCUS_ACTIVE` flag on `old_id`'s node and sets it on
+/// `new_id`'s node. Upstream: `settle` (upstream)'s private `patch_focus_flags`.
+fn patch_focus_flags(d: ^slab.Decl, old_id: nid.Id, new_id: nid.Id) -> void {
+    const old_node: u32 = d.find(old_id);
+    if old_node != slab.NO_NODE {
+        const i: usize = old_node as usize;
+        d.focus_flags.set(i, d.focus_flags.get(i) & ((0xff as u8) ^ slab.FOCUS_ACTIVE));
+    }
+    const new_node: u32 = d.find(new_id);
+    if new_node != slab.NO_NODE {
+        const j: usize = new_node as usize;
+        d.focus_flags.set(j, d.focus_flags.get(j) | slab.FOCUS_ACTIVE);
+    }
+}
+
+/// Creates a runtime for a terminal with `caps`, clamped to terminal bounds.
+/// Upstream: `Runtime.new`.
+pub fn Runtime(M: type).new(
+    cols: u16,
+    rows: u16,
+    mode: tok.Theme,
+    caps: hl.Caps,
+    config: RunConfig,
+) -> Runtime(M) {
+    // Host.new clamps cols/rows, resolves the inline limit, builds the grid
+    // (glyph mode from caps) and the theme from (mode, caps.color).
+    var h: hl.Host = hl.Host.new(cols, rows, config.alt_screen, config.inline_rows, caps, mode);
+    // Upstream's RunConfig-driven mode flags (Host.new leaves Modes default).
+    const inline: bool = !config.alt_screen;
+    h.modes.mouse = config.mouse && config.alt_screen;
+    var kitty_byte: u8 = 0;
+    if config.kitty && caps.kitty_keyboard {
+        if inline {
+            h.modes.kitty = 7;
+        } else {
+            h.modes.kitty = 31;
+        }
+    }
+    // Title: retained on the host, flagged dirty for the next encoded frame.
+    const has_title: bool = config.title.len() > 0;
+    if has_title {
+        h.title = config.title.clone();
+        h.meta_dirty = hl.META_TITLE;
+        h.host.host_meta_dirty = hl.META_TITLE;
+    }
+    const theme: th.Theme = h.theme;
+    return Runtime(M) {
+        host: h,
+        view: vw.View(M).new(config.init_cap, h.cols, h.rows, theme),
+        laid: slab.Laid.new(config.init_cap),
+        focus: foc.FocusState.new(),
+        queue: vec.Vec(M).new(),
+        hover_chain: vec.Vec(nid.Id).with_capacity(16),
+        prev_hover_chain: vec.Vec(nid.Id).with_capacity(16),
+        last_hover_msg_id: nid.Id.none(),
+        last_hover_owner_id: 0,
+        focused_win: true,
+    };
+}
+
+// ---- resize / theme / ground -------------------------------------------------------------------
+
+/// Resizes the runtime grid and invalidates the frame for a full redraw.
+/// Upstream: `Runtime.resize` -> `host_resize`.
+pub fn Runtime(M: type).resize(self: ^Runtime(M), cols: u16, rows: u16) -> void {
+    self.host.host_resize(cols, rows);
+}
+
+/// Switches the semantic color mode and rebuilds the theme. Upstream:
+/// `Runtime.set_mode`. The encoder re-look is a no-op (stateless ported
+/// encoder) and the `ground.heard` OKLCH step is P12.4, so the ground is kept
+/// as-is and the theme rebuilds from it via `Theme.from_ground`.
+pub fn Runtime(M: type).set_mode(self: ^Runtime(M), mode: tok.Theme) -> void {
+    self.host.host_set_custom_palette(false);
+    self.host.mode = mode;
+    self.host.theme = th.Theme.from_ground(mode, self.host.caps.color, self.host.ground);
+    self.host.dirty = true;
+    self.host.layout_dirty = true;
+}
+
+/// Enables or disables tracking terminal background reports. Upstream:
+/// `Runtime.set_ground_follow` -> `host_set_ground_follow`.
+pub fn Runtime(M: type).set_ground_follow(self: ^Runtime(M), follow: bool) -> void {
+    self.host.host_set_ground_follow(follow);
+}
+
+/// Replaces the active semantic theme and marks the runtime dirty. Upstream:
+/// `Runtime.set_theme`.
+pub fn Runtime(M: type).set_theme(self: ^Runtime(M), theme: th.Theme) -> void {
+    self.host.host_set_custom_palette(true);
+    self.host.theme = theme;
+    self.host.mode = theme.mode;
+    self.host.dirty = true;
+    self.host.layout_dirty = true;
+}
+
+/// Returns the active semantic theme. Upstream: `Runtime.theme`.
+pub fn Runtime(M: type).theme(self: ref(Runtime(M))) -> th.Theme {
+    return self.host.theme;
+}
+
+// ---- hover / hit ------------------------------------------------------------------------------
+
+/// Deepest named node currently hovered, or `Id.none()`. Upstream:
+/// `Runtime.hovered_id`.
+pub fn Runtime(M: type).hovered_id(self: ref(Runtime(M))) -> nid.Id {
+    return self.focus.hovered;
+}
+
+/// Whether `id` (or any ancestor in the hover chain) is currently hovered.
+/// Upstream: `Runtime.hovered_contains`.
+pub fn Runtime(M: type).hovered_contains(self: ref(Runtime(M)), id: nid.Id) -> bool {
+    if nid.Id.is_none(id) {
+        return false;
+    }
+    const n: usize = self.hover_chain.len();
+    var i: usize = 0;
+    while i < n {
+        if self.hover_chain.get(i) == id {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Overlay-aware hit test against the laid-out frame at cell `(col, row)`.
+/// Upstream: `Runtime.hit_node_at`.
+pub fn Runtime(M: type).hit_node_at(self: ref(Runtime(M)), col: u16, row: u16) -> Option(slab.Hit) {
+    return hit.hit_test(&self.view.decl, &self.laid, col, row);
+}
+
+/// Whether `id` equals the hit node at `(col, row)` or an ancestor up to the
+/// enclosing overlay. Upstream: `Runtime.hit_chain_contains`.
+pub fn Runtime(M: type).hit_chain_contains(self: ref(Runtime(M)), col: u16, row: u16, id: nid.Id) -> bool {
+    if nid.Id.is_none(id) {
+        return false;
+    }
+    match hit.hit_test(&self.view.decl, &self.laid, col, row) {
+        Option.None => {
+            return false;
+        }
+        Option.Some(h) => {
+            const n: u64 = self.view.decl.len();
+            var cur: u32 = h.node;
+            var guard: u64 = 0;
+            while cur != slab.NO_NODE && (cur as u64) < n && guard < slab.MAX_TREE_DEPTH {
+                const ci: usize = cur as usize;
+                if self.view.decl.id.get(ci) == id {
+                    return true;
+                }
+                if self.view.decl.kind.get(ci) == slab.NodeKind.Overlay {
+                    break;
+                }
+                cur = self.view.decl.parent.get(ci);
+                guard = guard + 1;
+            }
+            return false;
+        }
+    }
+}
+
+/// Clears hover state, resets pointer coordinates to `-1`, and marks dirty if
+/// anything was hovered. Upstream: `Runtime.clear_hover` -> `reset_hover`
+/// (the upstream settle priv).
+pub fn Runtime(M: type).clear_hover(self: ^Runtime(M)) -> void {
+    const had_hover: bool = !nid.Id.is_none(self.focus.hovered)
+        || self.hover_chain.len() > 0
+        || self.prev_hover_chain.len() > 0;
+    self.focus.hovered = nid.Id.none();
+    self.hover_chain.clear();
+    self.prev_hover_chain.clear();
+    self.last_hover_msg_id = nid.Id.none();
+    self.last_hover_owner_id = 0;
+    self.host.mouse_col = -1;
+    self.host.mouse_row = -1;
+    if had_hover {
+        self.host.dirty = true;
+        self.host.layout_dirty = true;
+    }
+}
+
+// ---- node queries -----------------------------------------------------------------------------
+
+/// Laid-out outer rectangle of the node matching `id`, if present. Upstream:
+/// `Runtime.node_rect`.
+pub fn Runtime(M: type).node_rect(self: ref(Runtime(M)), id: nid.Id) -> Option(area.Area) {
+    const node: u32 = self.view.decl.find(id);
+    if node != slab.NO_NODE && (node as u64) < self.laid.rect.len() as u64 {
+        return Option.Some(self.laid.rect.get(node as usize));
+    }
+    return Option.None;
+}
+
+/// Laid-out inner rectangle of the node matching `id`, if present. Upstream:
+/// `Runtime.node_inner_rect`.
+pub fn Runtime(M: type).node_inner_rect(self: ref(Runtime(M)), id: nid.Id) -> Option(area.Area) {
+    const node: u32 = self.view.decl.find(id);
+    if node != slab.NO_NODE && (node as u64) < self.laid.inner.len() as u64 {
+        return Option.Some(self.laid.inner.get(node as usize));
+    }
+    return Option.None;
+}
+
+/// Laid-out outer rectangle of node index `node`, if in bounds. Upstream:
+/// `Runtime.node_rect_at`.
+pub fn Runtime(M: type).node_rect_at(self: ref(Runtime(M)), node: u32) -> Option(area.Area) {
+    const i: u64 = node as u64;
+    if i < self.view.decl.len() && i < self.laid.rect.len() as u64 {
+        return Option.Some(self.laid.rect.get(node as usize));
+    }
+    return Option.None;
+}
+
+/// Node index matching `id` in the current frame, or `None` if absent. Upstream:
+/// `Runtime.find_node`.
+pub fn Runtime(M: type).find_node(self: ref(Runtime(M)), id: nid.Id) -> Option(u32) {
+    const node: u32 = self.view.decl.find(id);
+    if node != slab.NO_NODE && (node as u64) < self.view.decl.len() {
+        return Option.Some(node);
+    }
+    return Option.None;
+}
+
+/// Number of declared nodes in the current frame. Upstream: `Runtime.node_count`.
+pub fn Runtime(M: type).node_count(self: ref(Runtime(M))) -> u64 {
+    return self.view.decl.len();
+}
+
+/// `Id` of node index `node`, or `Id.none()` if out of bounds. Upstream:
+/// `Runtime.node_id`.
+pub fn Runtime(M: type).node_id(self: ref(Runtime(M)), node: u32) -> nid.Id {
+    const i: usize = node as usize;
+    if i < self.view.decl.id.len() {
+        return self.view.decl.id.get(i);
+    }
+    return nid.Id.none();
+}
+
+/// `NodeKind` of node index `node`, or `None` if out of bounds. Upstream:
+/// `Runtime.node_kind`.
+pub fn Runtime(M: type).node_kind(self: ref(Runtime(M)), node: u32) -> Option(slab.NodeKind) {
+    const i: usize = node as usize;
+    if i < self.view.decl.kind.len() {
+        return Option.Some(self.view.decl.kind.get(i));
+    }
+    return Option.None;
+}
+
+/// Parent node index of `node`, or `None` if out of bounds or root. Upstream:
+/// `Runtime.node_parent`.
+pub fn Runtime(M: type).node_parent(self: ref(Runtime(M)), node: u32) -> Option(u32) {
+    const i: usize = node as usize;
+    if i < self.view.decl.parent.len() {
+        const p: u32 = self.view.decl.parent.get(i);
+        if p != slab.NO_NODE {
+            return Option.Some(p);
+        }
+    }
+    return Option.None;
+}
+
+/// Click message index attached to `node`, if in bounds and valid. Upstream:
+/// `Runtime.node_click_msg`.
+pub fn Runtime(M: type).node_click_msg(self: ref(Runtime(M)), node: u32) -> Option(u32) {
+    const i: usize = node as usize;
+    if i < self.view.decl.msg_idx.len() {
+        const mi: i32 = self.view.decl.msg_idx.get(i);
+        if mi >= 0 && (mi as u64) < self.view.msgs.len() as u64 {
+            return Option.Some(mi as u32);
+        }
+    }
+    return Option.None;
+}
+
+/// Whether node index `node` has a hover message index attached. Upstream:
+/// `Runtime.node_has_hover_msg`.
+pub fn Runtime(M: type).node_has_hover_msg(self: ref(Runtime(M)), node: u32) -> bool {
+    const i: usize = node as usize;
+    return i < self.view.decl.hover_msg_idx.len()
+        && self.view.decl.hover_msg_idx.get(i) >= 0
+        && (self.view.decl.hover_msg_idx.get(i) as u64) < self.view.msgs.len() as u64;
+}
+
+/// Drops the current keyboard focus, clears its retained `FOCUS_ACTIVE` flag,
+/// and clears `view.focused` without marking the runtime dirty. Upstream:
+/// `Runtime.clear_focus`.
+pub fn Runtime(M: type).clear_focus(self: ^Runtime(M)) -> void {
+    const old: nid.Id = self.focus.current;
+    self.focus.current = nid.Id.none();
+    self.view.focused = nid.Id.none();
+    if !nid.Id.is_none(old) {
+        patch_focus_flags(^self.view.decl, old, nid.Id.none());
+    }
+}
+
+/// The message at `ix`, or `None` if out of bounds. Upstream: `Runtime.msg_at`
+/// (`Msg: Clone`); the `Copy(M)` bound stands in for Craft's `Vec.get`.
+pub fn Runtime(M: type).msg_at(self: ref(Runtime(M)), ix: u32) -> Option(M) where Copy(M) {
+    const i: usize = ix as usize;
+    if i < self.view.msgs.len() {
+        return Option.Some(self.view.msgs.get(i));
+    }
+    return Option.None;
+}
+
+/// Sets the OSC 2 window title (written once on the next encoded frame, and
+/// retained for `flush` even if a later unchanged encode replaces `out` first).
+/// Upstream: `Runtime.set_title`.
+pub fn Runtime(M: type).set_title(self: ^Runtime(M), title: str) -> void {
+    self.host.title.clear();
+    self.host.title.push_str(title);
+    self.host.meta_dirty = self.host.meta_dirty | hl.META_TITLE;
+    self.host.host_mark_meta_dirty(hl.META_TITLE);
+    self.host.out_meta_mask = self.host.out_meta_mask & ((0xff as u8) ^ hl.META_TITLE);
+    self.host.dirty = true;
+    self.host.layout_dirty = true;
+}
+
+/// Sets the OSC 9;4 progress state. Upstream: `Runtime.set_progress`.
+pub fn Runtime(M: type).set_progress(self: ^Runtime(M), p: hl.ProgressState) -> void {
+    self.host.progress = p;
+    self.host.meta_dirty = self.host.meta_dirty | hl.META_PROGRESS;
+    self.host.host_mark_meta_dirty(hl.META_PROGRESS);
+    self.host.out_meta_mask = self.host.out_meta_mask & ((0xff as u8) ^ hl.META_PROGRESS);
+    self.host.dirty = true;
+    self.host.layout_dirty = true;
+}
+
+/// Sets the DECSCUSR cursor shape. Upstream: `Runtime.set_cursor_shape`.
+pub fn Runtime(M: type).set_cursor_shape(self: ^Runtime(M), s: hl.CursorShape) -> void {
+    self.host.cursor_shape = s;
+    self.host.meta_dirty = self.host.meta_dirty | hl.META_CURSOR;
+    self.host.cursor_dirty = true;
+    self.host.dirty = true;
+    self.host.layout_dirty = true;
+}
+
+// ---- dirty / length ---------------------------------------------------------------------------
+
+/// Marks the runtime dirty so the next loop iteration renders. Upstream:
+/// `Runtime.mark_dirty`.
+pub fn Runtime(M: type).mark_dirty(self: ^Runtime(M)) -> void {
+    self.host.dirty = true;
+    self.host.layout_dirty = true;
+}
+
+/// Whether the runtime needs another frame. Upstream: `Runtime.is_dirty`.
+pub fn Runtime(M: type).is_dirty(self: ref(Runtime(M))) -> bool {
+    return self.host.dirty;
+}
+
+/// Byte length of the last encoded frame or metadata write. Upstream:
+/// `Runtime.last_len`.
+pub fn Runtime(M: type).last_len(self: ref(Runtime(M))) -> u64 {
+    return self.host.out.len() as u64;
+}
+
+// ---- capture ----------------------------------------------------------------------------------
+
+/// One row of the current painted grid as text, skipping continuation cells and
+/// trimming trailing ASCII spaces. Upstream: `Runtime.capture_row` (returns a
+/// growable `str`; the port returns an owned `text.String`, P3.2 precedent).
+pub fn Runtime(M: type).capture_row(self: ^Runtime(M), row: u64) -> text.String {
+    const cols: u64 = self.host.grid.w as u64;
+    const rows: u64 = self.host.grid.h as u64;
+    if row >= rows || cols == 0 {
+        return text.String.new();
+    }
+    var out: text.String = text.String.with_capacity((cols + 1) as usize);
+    var c: u64 = 0;
+    while c < cols {
+        // Width-0 continuation cells contribute nothing (cell_width == 0).
+        if self.host.grid.cell_width(c as u32, row as u32) != 0 {
+            const t: text.String = self.host.grid.cell_text(c as u32, row as u32);
+            out.push_str(t.as_str());
+        }
+        c = c + 1;
+    }
+    // Trim trailing ASCII spaces (Upstream: `while n > 0 && out.byte(n-1) == 32`).
+    var n: usize = out.len();
+    while n > 0 && out.as_str()[n - 1] == 32 {
+        n = n - 1;
+    }
+    out.truncate(n);
+    return out;
+}
+
+/// Every row of the current painted grid joined by newlines. Upstream:
+/// `Runtime.capture_text`.
+pub fn Runtime(M: type).capture_text(self: ^Runtime(M)) -> text.String {
+    const rows: u64 = self.host.grid.h as u64;
+    var out: text.String = text.String.new();
+    var r: u64 = 0;
+    while r < rows {
+        if r > 0 {
+            out.push_str("\n");
+        }
+        const row_str: text.String = self.capture_row(r);
+        out.push_str(row_str.as_str());
+        r = r + 1;
+    }
+    return out;
+}
+
+// ---- message queue (headless stand-in for Upstream's `rx_ch` channel) -----------------------------
+
+/// Appends `msg` to the runtime's pending-message queue. Upstream's `run` loop
+/// drains such messages through `std.sync.Channel`; the headless port queues
+/// them in a `Vec` drained FIFO by `cycle`.
+pub fn Runtime(M: type).enqueue(self: ^Runtime(M), msg: M) -> void {
+    self.queue.push(msg);
+}
+
+/// Number of pending messages in the queue.
+pub fn Runtime(M: type).queue_len(self: ref(Runtime(M))) -> u64 {
+    return self.queue.len() as u64;
+}
+
+// ---- render + update cycle ---------------------------------------------------------------------
+
+/// Result of one `cycle` call: whether a message asked to quit, whether a frame
+/// was rendered, how many messages were drained, and whether the batch filled
+/// with more messages still queued (Upstream `drain_rx_batch`'s `more_rx`).
+pub struct CycleReport {
+    pub quit: bool,
+    pub rendered: bool,
+    pub drained: u64,
+    pub more: bool,
+}
+
+/// Builds, lays out, paints and encodes one frame into `host.out`, returning
+/// the encoded byte count. `draw` declares the frame into the view (Upstream's
+/// `draw` closure). Upstream's `Runtime.render` runs a settle loop of up to
+/// `RENDER_PASSES`; this single-pass port defers focus/hover settling and the
+/// multi-pass loop to P9.3 (the upstream settle), so `dirty` is cleared unconditionally.
+pub fn render(
+    M: type,
+    A: type,
+    rt: ^Runtime(M),
+    app: ^A,
+    draw: (^A, ^vw.View(M)) -> void,
+    now_ns: u64,
+) -> u64 {
+    // begin_render: reset the view for a fresh frame, then apply the hover state.
+    const cols: u16 = rt.host.cols;
+    const rows: u16 = rt.host.rows;
+    const focused: nid.Id = rt.focus.current;
+    const hovered: nid.Id = rt.focus.hovered;
+    const theme: th.Theme = rt.host.theme;
+    rt.view.reset(cols, rows, now_ns, focused, hovered, theme);
+    rt.view.set_hover_chain(&rt.hover_chain, rt.host.mouse_col as i16, rt.host.mouse_row as i16);
+    // The app declares the frame into the view.
+    draw(app, ^rt.view);
+    // Close any open containers and flush staged input spans.
+    const _ferr: vw.ViewErr = rt.view.finish_build();
+    // Layout, then the collapsed-focus mark pass.
+    place.layout(&rt.view.decl, cols, rows, ^rt.laid);
+    foc.sync_collapsed_focus(^rt.view.decl, &rt.laid);
+    // Paint into the grid, then encode a frame into host.out.
+    surface.paint(&rt.view.decl, &rt.laid, theme, ^rt.host.grid);
+    const n: u64 = rt.host.encode_frame();
+    rt.host.dirty = false;
+    rt.host.layout_dirty = false;
+    return n;
+}
+
+/// The headless update cycle: drain up to `max_batch` queued messages through
+/// `update`, applying each `Action` (`Redraw` marks the frame dirty, `Quit`
+/// stops), then render one frame if anything is dirty. Mirrors Upstream's
+/// `drain_rx_batch` + the render-if-dirty step of `run`; the full event-routing
+/// loop (`route_event` -> `msg_idx` -> `on`/`on_event`, settle passes, flush)
+/// is P9.3. Returns a `CycleReport`.
+pub fn cycle(
+    M: type,
+    A: type,
+    rt: ^Runtime(M),
+    app: ^A,
+    draw: (^A, ^vw.View(M)) -> void,
+    update: (^A, M) -> Action,
+    now_ns: u64,
+    max_batch: u64,
+) -> CycleReport {
+    var drained: u64 = 0;
+    var dirty: bool = rt.host.dirty;
+    var quit: bool = false;
+    while drained < max_batch {
+        if rt.queue.is_empty() {
+            break;
+        }
+        const m: M = rt.queue.remove(0);
+        const act: Action = update(app, m);
+        if act == Action.Quit {
+            return CycleReport { quit: true, rendered: false, drained: drained, more: false };
+        }
+        if act == Action.Redraw {
+            dirty = true;
+        }
+        drained = drained + 1;
+    }
+    const more: bool = max_batch > 0 && drained == max_batch && rt.queue.len() > 0;
+    if dirty {
+        render(M, A, rt, app, draw, now_ns);
+        return CycleReport { quit: false, rendered: true, drained: drained, more: more };
+    }
+    return CycleReport { quit: false, rendered: false, drained: drained, more: more };
+}

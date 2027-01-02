@@ -1,0 +1,360 @@
+// p7_hit.craft — P7.1 demo: overlay-aware hit testing + scrollbar helpers
+// (src/engine/hit.craft, port of the upstream engine/hit).
+//
+// Builds Decl/Laid trees with a Col root, a scrollable column (bar reserved,
+// overflow kept), a fixed box, and overlay nodes (one plain, one modal
+// backdrop), runs the full measure+place driver (`place.layout`), then
+// hit-tests points inside/outside/overlay-precedence/scrollbar-clipped
+// against hand-computed expectations. Also exercises tui_scroll_has_bar /
+// tui_scroll_content_w, scroll-slot offset translation, and the stale-layout
+// mismatch guard. Prints PASS and exits 0, or prints FAIL lines and exits
+// non-zero.
+
+use io = include(std/io.craft);
+use place = include(../src/engine/place.craft);
+use hit = include(../src/engine/hit.craft);
+use slab = include(../src/engine/slab.craft);
+use sty = include(../src/style.craft);
+use packed = include(../src/engine/packed.craft);
+use nid = include(../src/id.craft);
+
+// Labelled check: prints FAIL with the description when `ok` is false.
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+// ---- tree builders ----------------------------------------------------------------
+
+// Pushes one node with all per-node Decl columns filled. Returns its index.
+fn push_node(
+    d: ^slab.Decl,
+    kind: slab.NodeKind,
+    w: sty.Sizing,
+    h: sty.Sizing,
+    min_w: u16,
+    max_w: u16,
+    min_h: u16,
+    max_h: u16,
+) -> u32 {
+    d.id.push(nid.Id.none());
+    d.kind.push(kind);
+    d.parent.push(slab.NO_NODE);
+    d.first_child.push(slab.NO_NODE);
+    d.last_child.push(slab.NO_NODE);
+    d.next_sibling.push(slab.NO_NODE);
+    d.style.push(packed.TuiStyle.zero());
+    d.w.push(w);
+    d.h.push(h);
+    d.min_w.push(min_w);
+    d.max_w.push(max_w);
+    d.min_h.push(min_h);
+    d.max_h.push(max_h);
+    d.text_off.push(0);
+    d.text_len.push(0);
+    d.span_off.push(0);
+    d.span_len.push(0);
+    d.aux_color.push(0);
+    d.slot.push(0);
+    d.msg_idx.push(slab.NO_MSG);
+    d.hover_msg_idx.push(slab.NO_MSG);
+    d.pad_sides.push(0);
+    d.focus_flags.push(0);
+    return d.kind.len() as u32 - 1;
+}
+
+// Appends a child after `root`, wiring parent/first/last/next.
+fn add_child(
+    d: ^slab.Decl,
+    root: u32,
+    kind: slab.NodeKind,
+    w: sty.Sizing,
+    h: sty.Sizing,
+    min_w: u16,
+    max_w: u16,
+    min_h: u16,
+    max_h: u16,
+) -> u32 {
+    const idx: u32 = push_node(d, kind, w, h, min_w, max_w, min_h, max_h);
+    d.parent.set(idx as usize, root);
+    if d.first_child.get(root as usize) == slab.NO_NODE {
+        d.first_child.set(root as usize, idx);
+    } else {
+        d.next_sibling.set(d.last_child.get(root as usize) as usize, idx);
+    }
+    d.last_child.set(root as usize, idx);
+    return idx;
+}
+
+// Appends `s` to the shared text buffer and points node `i` at it.
+fn set_text(d: ^slab.Decl, i: u32, s: str) {
+    const off: u32 = d.text.len() as u32;
+    d.text.push_str(s);
+    d.text_off.set(i as usize, off);
+    d.text_len.set(i as usize, s.len as u32);
+}
+
+
+// Whether a hit-test result is None (Option equality is not derived).
+fn is_none_hit(h: Option(slab.Hit)) -> bool {
+    match h {
+        None => {
+            return true;
+        },
+        Some(_) => {
+            return false;
+        },
+    }
+}
+
+// Registers a scroll slot for node `node` with the given scrollbar flag.
+fn scroll_slot(d: ^slab.Decl, node: u32, scrollbar: bool) {
+    d.scrolls.push(slab.ScrollSlot { id: nid.Id.none(), node: node, offset_y: 0, offset_x: 0, scrollbar: scrollbar });
+    d.slot.set(node as usize, (d.scrolls.len() - 1) as u32);
+}
+
+// Tags node `i` with a distinct id so Hit.id can be asserted.
+fn tag_id(d: ^slab.Decl, i: u32) {
+    d.id.set(i as usize, nid.Id { bits: i as u64 + 1 });
+}
+
+// ---- case: base tree hits ---------------------------------------------------------
+
+// Viewport 24x6. Col root: Scroll fixed(8,4) at (0,0) with six 1x1 text rows
+// (content_h 6 -> bar ON, content width 7); Box fixed(6,2) at (0,4) holding a
+// fixed(2,1) text. Overlay fixed(6,2) anchored ABS (4,2) over the scroll.
+fn case_base_tree() -> u32 {
+    var d: slab.Decl = slab.Decl.new(16);
+    var l: slab.Laid = slab.Laid.new(16);
+    const root: u32 = push_node(^d, slab.NodeKind.Col, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const scr: u32 = add_child(^d, root, slab.NodeKind.Scroll, sty.Sizing.fixed(8), sty.Sizing.fixed(4), 0, 65535, 0, 65535);
+    scroll_slot(^d, scr, true);
+    var k: u32 = 0;
+    while k < 6 {
+        const t: u32 = add_child(^d, scr, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+        set_text(^d, t, "x");
+        k = k + 1;
+    }
+    const box: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fixed(6), sty.Sizing.fixed(2), 0, 65535, 0, 65535);
+    const bt: u32 = add_child(^d, box, slab.NodeKind.Text, sty.Sizing.fixed(2), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    set_text(^d, bt, "bq");
+    // Overlay root: ABS (4,2), 6x2, with a 2x1 text child at its origin.
+    const ov: u32 = push_node(^d, slab.NodeKind.Overlay, sty.Sizing.fixed(6), sty.Sizing.fixed(2), 0, 65535, 0, 65535);
+    const ot: u32 = add_child(^d, ov, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, ot, "zz");
+    d.overlays.push(
+        slab.OverlaySlot { node: ov, anchor: packed.OVERLAY_ABS, backdrop_alpha: 0, offset_x: 4, offset_y: 2, backdrop_msg_idx: slab.NO_MSG },
+    );
+    d.slot.set(ov as usize, (d.overlays.len() - 1) as u32);
+    var i: u32 = 0;
+    while i < d.kind.len() as u32 {
+        tag_id(^d, i);
+        i = i + 1;
+    }
+    place.layout(&d, 24, 6, ^l);
+    var fails: u32 = 0;
+
+    // Scrollbar-visibility helpers on the placed tree.
+    fails = fails + check(hit.tui_scroll_has_bar(&d, &l, scr as u64, 8, 4), "has_bar: scroll with overflow");
+    fails = fails + check(hit.tui_scroll_content_w(&d, &l, scr as u64, 8, 4) == 7, "content_w: bar column subtracted");
+    fails = fails + check(!hit.tui_scroll_has_bar(&d, &l, scr as u64, 0, 4), "has_bar: zero inner width");
+    fails = fails + check(!hit.tui_scroll_has_bar(&d, &l, scr as u64, 8, 0), "has_bar: zero inner height");
+
+    // Inside scroll child (top-left 1x1 text).
+    const h0: Option(slab.Hit) = hit.hit_test(&d, &l, 0, 0);
+    match h0 {
+        Some(x) => {
+            fails = fails + check(x.node == 2 && x.local_x == 0 && x.local_y == 0, "hit (0,0): scroll child 2 local (0,0)");
+            fails = fails + check(x.id.bits == 3, "hit (0,0): node id carried");
+        },
+        None => {
+            fails = fails + check(false, "hit (0,0): expected Some");
+        },
+    }
+    // Inside scroll but outside every child -> the scroll node itself.
+    const h1: Option(slab.Hit) = hit.hit_test(&d, &l, 3, 2);
+    match h1 {
+        Some(x) => {
+            fails = fails + check(x.node == scr && x.local_x == 3 && x.local_y == 2, "hit (3,2): scroll self local (3,2)");
+        },
+        None => {
+            fails = fails + check(false, "hit (3,2): expected Some");
+        },
+    }
+    // Below the scroll (row 4+) lands in the box child row.
+    const h2: Option(slab.Hit) = hit.hit_test(&d, &l, 1, 4);
+    match h2 {
+        Some(x) => {
+            fails = fails + check(x.node == bt && x.local_x == 1 && x.local_y == 0, "hit (1,4): box text local (1,0)");
+        },
+        None => {
+            fails = fails + check(false, "hit (1,4): expected Some");
+        },
+    }
+    // Inside the box but outside its text -> the box itself.
+    const h3: Option(slab.Hit) = hit.hit_test(&d, &l, 5, 4);
+    match h3 {
+        Some(x) => {
+            fails = fails + check(x.node == box && x.local_x == 5 && x.local_y == 0, "hit (5,4): box self");
+        },
+        None => {
+            fails = fails + check(false, "hit (5,4): expected Some");
+        },
+    }
+    // Overlay precedence: (4,2) is inside BOTH the scroll (rows 0..3) and
+    // the overlay rect (4..9, 2..3); the overlay must win.
+    const h4: Option(slab.Hit) = hit.hit_test(&d, &l, 4, 2);
+    match h4 {
+        Some(x) => {
+            fails = fails + check(x.node == ot && x.local_x == 0 && x.local_y == 0, "hit (4,2): overlay text wins over scroll");
+        },
+        None => {
+            fails = fails + check(false, "hit (4,2): expected Some");
+        },
+    }
+    // Inside the overlay rect but outside its child -> the overlay node.
+    const h5: Option(slab.Hit) = hit.hit_test(&d, &l, 9, 3);
+    match h5 {
+        Some(x) => {
+            fails = fails + check(x.node == ov && x.local_x == 5 && x.local_y == 1, "hit (9,3): overlay node self");
+        },
+        None => {
+            fails = fails + check(false, "hit (9,3): expected Some");
+        },
+    }
+    // Far outside every rect -> None.
+    fails = fails + check(is_none_hit(hit.hit_test(&d, &l, 100, 100)), "hit (100,100): None outside all rects");
+    return fails;
+}
+
+// Same tree plus a modal backdrop overlay: ABS (16,4) 8x2 with SFLAG_BACKDROP.
+// Points inside it hit it; points outside are blocked entirely (None).
+fn case_backdrop_modal() -> u32 {
+    var d: slab.Decl = slab.Decl.new(16);
+    var l: slab.Laid = slab.Laid.new(16);
+    const root: u32 = push_node(^d, slab.NodeKind.Col, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const scr: u32 = add_child(^d, root, slab.NodeKind.Scroll, sty.Sizing.fixed(8), sty.Sizing.fixed(4), 0, 65535, 0, 65535);
+    scroll_slot(^d, scr, true);
+    var k: u32 = 0;
+    while k < 6 {
+        const t: u32 = add_child(^d, scr, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+        set_text(^d, t, "x");
+        k = k + 1;
+    }
+    const bk: u32 = push_node(^d, slab.NodeKind.Overlay, sty.Sizing.fixed(8), sty.Sizing.fixed(2), 0, 65535, 0, 65535);
+    d.style.set(bk as usize, packed.TuiStyle { fg: 0, bg: 0, attr: 0, border: 0, gap: 0, align: 0, flags: packed.SFLAG_BACKDROP });
+    const bm: u32 = add_child(^d, bk, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, bm, "m");
+    d.overlays.push(
+        slab.OverlaySlot { node: bk, anchor: packed.OVERLAY_ABS, backdrop_alpha: 0, offset_x: 16, offset_y: 4, backdrop_msg_idx: slab.NO_MSG },
+    );
+    place.layout(&d, 24, 6, ^l);
+    var fails: u32 = 0;
+    // Inside the backdrop overlay: its 1x1 text child at (16,4), else itself.
+    const h0: Option(slab.Hit) = hit.hit_test(&d, &l, 16, 4);
+    match h0 {
+        Some(x) => {
+            fails = fails + check(x.node == bm && x.local_x == 0 && x.local_y == 0, "backdrop: text child at (16,4)");
+        },
+        None => {
+            fails = fails + check(false, "backdrop: expected Some at (16,4)");
+        },
+    }
+    const h1: Option(slab.Hit) = hit.hit_test(&d, &l, 20, 5);
+    match h1 {
+        Some(x) => {
+            fails = fails + check(x.node == bk && x.local_x == 4 && x.local_y == 1, "backdrop: overlay node self at (20,5)");
+        },
+        None => {
+            fails = fails + check(false, "backdrop: expected Some at (20,5)");
+        },
+    }
+    // Outside the overlay rect: the backdrop blocks everything behind it.
+    fails = fails + check(is_none_hit(hit.hit_test(&d, &l, 0, 0)), "backdrop: (0,0) blocked by modal backdrop");
+    fails = fails + check(is_none_hit(hit.hit_test(&d, &l, 12, 3)), "backdrop: (12,3) blocked by modal backdrop");
+    return fails;
+}
+
+// Scroll with scrollbar disabled + a non-zero slot offset: helpers report no
+// bar and the full width, and the recorded offset shifts the child query.
+fn case_scroll_offset() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Scroll, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    scroll_slot(^d, root, false);
+    var k: u32 = 0;
+    while k < 3 {
+        const t: u32 = add_child(^d, root, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+        set_text(^d, t, "x");
+        k = k + 1;
+    }
+    place.layout(&d, 4, 3, ^l);
+    var fails: u32 = 0;
+    fails = fails + check(!hit.tui_scroll_has_bar(&d, &l, 0, 4, 3), "no-bar scroll: has_bar false");
+    fails = fails + check(hit.tui_scroll_content_w(&d, &l, 0, 4, 3) == 4, "no-bar scroll: content_w full");
+    // Scrolled by one row: the query at row 0 resolves to the child at row 1.
+    var sl0: slab.ScrollSlot = d.scrolls.get(0);
+    sl0.offset_y = 1;
+    d.scrolls.set(0, sl0);
+    const h: Option(slab.Hit) = hit.hit_test(&d, &l, 0, 0);
+    match h {
+        Some(x) => {
+            fails = fails + check(x.node == 2 && x.local_x == 0 && x.local_y == 0, "offset scroll: (0,0) hits child row 1");
+        },
+        None => {
+            fails = fails + check(false, "offset scroll: expected Some");
+        },
+    }
+    // Row 2 shifted past the last child -> the scroll node itself.
+    const h2: Option(slab.Hit) = hit.hit_test(&d, &l, 0, 2);
+    match h2 {
+        Some(x) => {
+            fails = fails + check(x.node == 0 && x.local_x == 0 && x.local_y == 2, "offset scroll: (0,2) hits scroll self");
+        },
+        None => {
+            fails = fails + check(false, "offset scroll self: expected Some");
+        },
+    }
+    return fails;
+}
+
+// A mismatched (stale) Laid must make hit_test return None.
+fn case_stale_laid() -> u32 {
+    var d: slab.Decl = slab.Decl.new(4);
+    var l_full: slab.Laid = slab.Laid.new(4);
+    var l_small: slab.Laid = slab.Laid.new(4);
+    const root: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    place.layout(&d, 8, 4, ^l_full);
+    l_small.prepare(1, 8, 4);
+    var fails: u32 = 0;
+    fails = fails + check(is_none_hit(hit.hit_test(&d, &l_small, 0, 0)), "stale laid: None on length mismatch");
+    // Sanity: the matching Laid does hit.
+    const h: Option(slab.Hit) = hit.hit_test(&d, &l_full, 0, 0);
+    match h {
+        Some(x) => {
+            fails = fails + check(x.node == root, "matching laid: hits root");
+        },
+        None => {
+            fails = fails + check(false, "matching laid: expected Some");
+        },
+    }
+    return fails;
+}
+
+fn main() {
+    var fails: u32 = 0;
+    fails = fails + case_base_tree();
+    fails = fails + case_backdrop_modal();
+    fails = fails + case_scroll_offset();
+    fails = fails + case_stale_laid();
+
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

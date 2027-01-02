@@ -1,0 +1,1524 @@
+// caps_replies.craft — capability reply parsers and appliers (task P12.4).
+//
+// Port of the upstream terminal/caps_replies: canonical XTVERSION,
+// DECRPM, XTGETTCAP, OSC 99/1337/7501, CSI (DA1, XTSMGRAPHICS, Kitty keyboard
+// flags, CPR), and the strict Kitty graphics APC reply grammar; plus the
+// `Caps` appliers (`apply_event`, `apply_reply_raw`, `apply_decoded`) that turn
+// decoder output into capability state.
+//
+// Wiring: `color_caps.craft` owns the `Caps` model; this module includes it and
+// applies frames/events to it. Consumed by path like its siblings.
+//
+// Deviations from upstream (see PORT-PLAN.md P12.4):
+//   * Upstream's `Caps.apply_event` / `Caps.apply_reply_raw` / `Caps.apply_decoded`
+//     are free functions here (`apply_event`, `apply_reply_raw`,
+//     `apply_decoded`): Craft only allows `fn Ident.name(...)` for a type
+//     declared in the same unit, and `Caps` lives in color_caps.craft (P8.3
+//     precedent).
+//   * `apply_decoded` takes a `ReplySource` record (overflow flag, raw protocol,
+//     span, is-cpr) standing in for Upstream's `Decoder` fields: the ported
+//     `Stream` exposes `last_is_cpr` but not span/protocol/overflow tracking
+//     (P6.2/P9.1 feed-driven streams). Callers that decode through `Stream`
+//     build a `ReplySource` from the event they just decoded.
+//   * Upstream's named-field payloads are positional Craft variants; `mut` in-out
+//     params are `^Caps` borrows.
+//   * The clean-text check reuses replies.craft's `is_clean_text` (made pub
+//     here, additive) instead of duplicating sanitize.craft's private scanner.
+//   * `std.bytes.Bytes`/`[u8]` frames are `str` byte views (the port idiom).
+
+use text = include(std/str.craft);
+use esc = include(./escape.craft);
+use san = include(./sanitize.craft);
+use cc = include(./color_caps.craft);
+use rep = include(./replies.craft);
+use sub = include(./subcell.craft);
+use enc = include(./encode.craft);
+use meas = include(../../tokens/src/measure.craft);
+
+// ---- reply model ----------------------------------------------------------------
+
+/// Status carried by a validated Kitty graphics APC reply.
+pub enum KittyApcStatus {
+    Ok,
+    Error,
+}
+
+/// Parsed Kitty graphics APC reply (`ESC _ G <control> ; <status> ESC \`).
+pub struct KittyApcReply {
+    pub image_id: u32,
+    pub placement_id: Option(u32),
+    pub image_number: Option(u32),
+    pub status: KittyApcStatus,
+}
+
+/// Maximum Kitty graphics APC reply frame size accepted by
+/// `parse_kitty_apc_reply` (Upstream `KITTY_APC_MAX_LEN`).
+pub const KITTY_APC_MAX_LEN: u64 = 4096;
+
+/// Index of `b` in `s[from .. to)`, or `to` when absent (stands in for
+/// `std.bytes.find_byte`, which reports "not found" as the end).
+fn find_byte(s: str, from: u64, to: u64, b: u8) -> u64 {
+    var i: u64 = from;
+    while i < to {
+        if s[i as usize] == b {
+            return i;
+        }
+        i = i + 1;
+    }
+    return to;
+}
+
+fn is_ascii_upper_b(b: u8) -> bool {
+    return b >= 65 && b <= 90;
+}
+
+fn is_ascii_digit_b(b: u8) -> bool {
+    return b >= 48 && b <= 57;
+}
+
+fn is_hex_b(b: u8) -> bool {
+    return (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66) || (b >= 0x41 && b <= 0x46);
+}
+
+fn cap_is_hex_bytes(s: str) -> bool {
+    if s.len == 0 {
+        return false;
+    }
+    var i: usize = 0;
+    while i < s.len {
+        if !is_hex_b(s[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Parses an all-digit ASCII decimal slice into a `u32`, rejecting empty input,
+/// signs, non-digits, and values exceeding `u32::MAX` (Upstream
+/// `cap_parse_dec_u32_strict`).
+fn cap_parse_dec_u32_strict(s: str) -> Option(u32) {
+    if s.len == 0 {
+        return Option.None;
+    }
+    var val: u64 = 0;
+    var i: usize = 0;
+    while i < s.len {
+        const b: u8 = s[i];
+        if b < 48 || b > 57 {
+            return Option.None;
+        }
+        val = val * 10 + (b - 48) as u64;
+        if val > 4294967295 {
+            return Option.None;
+        }
+        i = i + 1;
+    }
+    return Option.Some(val as u32);
+}
+/// Parses a single complete Kitty graphics APC reply
+/// (`ESC _ G <control> ; <status> ESC \`). Enforces the strict Kitty reply
+/// grammar: only `i`, `p`, and `I` control keys with non-overflowing base-10
+/// `u32` values (leading zeros allowed, `i > 0`, no duplicate keys), printable
+/// ASCII (`0x20..=0x7E`) in `<control>`, and status strictly `OK`, `<CODE>`, or
+/// `<CODE>:<detail>` where `<CODE>` matches `[A-Z][A-Z0-9_]+` (not `OK`) and
+/// `<detail>` is valid UTF-8 free of terminal hazards. Accepts frames up to
+/// 4096 bytes.
+pub fn parse_kitty_apc_reply(frame: str) -> Option(KittyApcReply) {
+    const n: u64 = frame.len as u64;
+    if n < 7 || n > KITTY_APC_MAX_LEN {
+        return Option.None;
+    }
+    // ESC _ G ... ESC \
+    if frame[0] != 27 || frame[1] != 95 || frame[2] != 71 {
+        return Option.None;
+    }
+    if frame[(n - 2) as usize] != 27 || frame[(n - 1) as usize] != 92 {
+        return Option.None;
+    }
+    const body_lo: u64 = 3;
+    const body_hi: u64 = n - 2;
+    const sep: u64 = find_byte(frame, body_lo, body_hi, 59);
+    if sep == 0 || sep >= body_hi || sep + 1 >= body_hi {
+        return Option.None;
+    }
+    const control: str = frame[body_lo as usize..sep as usize];
+    var ci: usize = 0;
+    while ci < control.len {
+        const cb: u8 = control[ci];
+        if cb < 32 || cb >= 127 {
+            return Option.None;
+        }
+        ci = ci + 1;
+    }
+    const status_b: str = frame[(sep + 1) as usize..body_hi as usize];
+    var status: KittyApcStatus = KittyApcStatus.Error;
+    if status_b == "OK" {
+        status = KittyApcStatus.Ok;
+    } else {
+        const colon: u64 = find_byte(status_b, 0, status_b.len as u64, 58);
+        const code_end: u64 = if colon < (status_b.len as u64) { colon } else { status_b.len as u64 };
+        if code_end < 2 {
+            return Option.None;
+        }
+        const first: u8 = status_b[0];
+        if first < 65 || first > 90 {
+            return Option.None;
+        }
+        if status_b[0..(code_end as usize)] == "OK" {
+            return Option.None;
+        }
+        var k: u64 = 1;
+        while k < code_end {
+            const ch: u8 = status_b[k as usize];
+            const ok_ch: bool = (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) || ch == 95;
+            if !ok_ch {
+                return Option.None;
+            }
+            k = k + 1;
+        }
+        if colon < (status_b.len as u64) {
+            if !rep.is_clean_text(status_b, (colon + 1) as u64, status_b.len as u64) {
+                return Option.None;
+            }
+        }
+    }
+    // control keys: i=<id>, p=<placement>, I=<image number>
+    var image_id: Option(u32) = Option.None;
+    var placement_id: Option(u32) = Option.None;
+    var image_number: Option(u32) = Option.None;
+    var at: u64 = 0;
+    const clen: u64 = control.len as u64;
+    while at < clen {
+        const comma: u64 = find_byte(control, at, clen, 44);
+        const tok: str = control[at as usize..comma as usize];
+        if tok.len < 3 || tok[1] != 61 {
+            return Option.None;
+        }
+        const key: u8 = tok[0];
+        if key != 105 && key != 112 && key != 73 {
+            return Option.None;
+        }
+        match cap_parse_dec_u32_strict(tok[2..tok.len]) {
+            Option.Some(val) => {
+                if key == 105 {
+                    match image_id {
+                        Option.Some(_) => {
+                            return Option.None;
+                        }
+                        Option.None => {}
+                    }
+                    image_id = Option.Some(val);
+                } else if key == 112 {
+                    match placement_id {
+                        Option.Some(_) => {
+                            return Option.None;
+                        }
+                        Option.None => {}
+                    }
+                    placement_id = Option.Some(val);
+                } else {
+                    match image_number {
+                        Option.Some(_) => {
+                            return Option.None;
+                        }
+                        Option.None => {}
+                    }
+                    image_number = Option.Some(val);
+                }
+            }
+            Option.None => {
+                return Option.None;
+            }
+        }
+        if comma >= clen {
+            break;
+        }
+        if comma + 1 >= clen {
+            return Option.None;
+        }
+        at = comma + 1;
+    }
+    match image_id {
+        Option.Some(id) => {
+            if id == 0 {
+                return Option.None;
+            }
+            return Option.Some(KittyApcReply {
+                image_id: id,
+                placement_id: placement_id,
+                image_number: image_number,
+                status: status,
+            });
+        }
+        Option.None => {
+            return Option.None;
+        }
+    }
+}
+
+// ---- version predicates ----------------------------------------------------------
+
+
+/// `vb >= req_maj.req_min` for a `major.minor.patch[-suffix]` string; the
+/// suffix form `N.N.0-commits-g<hash>` counts as >= when the commit count
+/// parses and the hash is hex (Upstream `cap_semantic_version_at_least`).
+fn cap_semantic_version_at_least(vb: str, req_maj: u32, req_min: u32) -> bool {
+    // Split the core at the first '-' (Upstream `std.bytes.find_byte_opt`).
+    var has_dash: bool = false;
+    var dash_at: u64 = 0;
+    var i: u64 = 0;
+    while i < vb.len as u64 {
+        if vb[i as usize] == 45 {
+            has_dash = true;
+            dash_at = i;
+            break;
+        }
+        i = i + 1;
+    }
+    var core: str = vb;
+    if has_dash {
+        core = vb[0..(dash_at as usize)];
+    }
+    // Core fields split on '.'; more than three rejects.
+    var f0: str = "";
+    var f1: str = "";
+    var f2: str = "";
+    var count: u64 = 0;
+    var start: u64 = 0;
+    var ci: u64 = 0;
+    const clen: u64 = core.len as u64;
+    while ci <= clen {
+        if ci == clen || core[i as usize] == 46 {
+            if count >= 3 {
+                return false;
+            }
+            if count == 0 {
+                f0 = core[start as usize..(ci as usize)];
+            } else if count == 1 {
+                f1 = core[start as usize..(ci as usize)];
+            } else {
+                f2 = core[start as usize..(ci as usize)];
+            }
+            count = count + 1;
+            start = ci + 1;
+        }
+        ci = ci + 1;
+    }
+    if count != 3 {
+        return false;
+    }
+    var major: u32 = 0;
+    var minor: u32 = 0;
+    var patch: u32 = 0;
+    match cc.cap_parse_dec_u32_sat(f0) {
+        Option.Some(v) => { major = v; }
+        Option.None => { return false; }
+    }
+    match cc.cap_parse_dec_u32_sat(f1) {
+        Option.Some(v) => { minor = v; }
+        Option.None => { return false; }
+    }
+    match cc.cap_parse_dec_u32_sat(f2) {
+        Option.Some(v) => { patch = v; }
+        Option.None => { return false; }
+    }
+    if major > req_maj || (major == req_maj && minor > req_min) {
+        return true;
+    }
+    if major != req_maj || minor != req_min {
+        return false;
+    }
+    if patch > 0 {
+        return true;
+    }
+    if !has_dash {
+        return true;
+    }
+    // Suffix `<commits>-g<hash>`: two dash-separated parts after the core.
+    var p0: str = "";
+    var p1: str = "";
+    var pc: u64 = 0;
+    var ps: u64 = 0;
+    const suffix_len: u64 = vb.len as u64 - (dash_at + 1);
+    var j: u64 = 0;
+    while j <= suffix_len {
+        if j == suffix_len || vb[(dash_at + 1 + j) as usize] == 45 {
+            if pc >= 2 {
+                return false;
+            }
+            if pc == 0 {
+                p0 = vb[(dash_at + 1 + start) as usize..(dash_at + 1 + j) as usize];
+            } else {
+                p1 = vb[(dash_at + 1 + start) as usize..(dash_at + 1 + j) as usize];
+            }
+            pc = pc + 1;
+            start = j + 1;
+        }
+        j = j + 1;
+    }
+    if pc != 2 {
+        return false;
+    }
+    if p0.len == 0 || p1.len < 2 || p1[0] != 103 {
+        return false;
+    }
+    match cc.cap_parse_dec_u32_sat(p0) {
+        Option.None => {
+            return false;
+        }
+        Option.Some(_) => {}
+    }
+    return cap_is_hex_bytes(p1[1..p1.len]);
+}
+
+
+fn cap_is_wez_sep(c: u8) -> bool {
+    return c == 45 || c == 46 || c == 95;
+}
+
+/// Whether a WezTerm XTVERSION build (`YYYYMMDDHHMMSS-hash`) is at least
+/// `required_date` (Upstream `cap_wezterm_build_at_least`).
+fn cap_wezterm_build_at_least(vb: str, required_date: u32) -> bool {
+    var f0: str = "";
+    var f1: str = "";
+    var f2: str = "";
+    var count: u64 = 0;
+    var start: u64 = 0;
+    var i: u64 = 0;
+    const n: u64 = vb.len as u64;
+    while i <= n {
+        if i == n || cap_is_wez_sep(vb[i as usize]) {
+            const field: str = vb[start as usize..(i as usize)];
+            if count < 3 {
+                if count == 0 {
+                    f0 = field;
+                } else if count == 1 {
+                    f1 = field;
+                } else {
+                    f2 = field;
+                }
+            } else if field.len == 0 {
+                return false;
+            }
+            count = count + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if count < 3 {
+        return false;
+    }
+    if f0.len != 8 || f1.len != 6 || f2.len != 8 {
+        return false;
+    }
+    if !cap_is_hex_bytes(f2) {
+        return false;
+    }
+    var year: u64 = 0;
+    var month: u64 = 0;
+    var day: u64 = 0;
+    match cap_parse_dec_u32_strict(f0[0..4]) {
+        Option.Some(v) => { year = v as u64; }
+        Option.None => { return false; }
+    }
+    match cap_parse_dec_u32_strict(f0[4..6]) {
+        Option.Some(v) => { month = v as u64; }
+        Option.None => { return false; }
+    }
+    match cap_parse_dec_u32_strict(f0[6..8]) {
+        Option.Some(v) => { day = v as u64; }
+        Option.None => { return false; }
+    }
+    if month < 1 || month > 12 || day < 1 {
+        return false;
+    }
+    const leap: bool = (year % 4 == 0) && (year % 100 != 0 || year % 400 == 0);
+    const days: [12]u32 = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if day > days[(month - 1) as usize] as u64 {
+        return false;
+    }
+    var hour: u64 = 0;
+    var min: u64 = 0;
+    var sec: u64 = 0;
+    match cap_parse_dec_u32_strict(f1[0..2]) {
+        Option.Some(v) => { hour = v as u64; }
+        Option.None => { return false; }
+    }
+    match cap_parse_dec_u32_strict(f1[2..4]) {
+        Option.Some(v) => { min = v as u64; }
+        Option.None => { return false; }
+    }
+    match cap_parse_dec_u32_strict(f1[4..6]) {
+        Option.Some(v) => { sec = v as u64; }
+        Option.None => { return false; }
+    }
+    if hour > 23 || min > 59 || sec > 59 {
+        return false;
+    }
+    match cap_parse_dec_u32_strict(f0) {
+        Option.Some(v) => { return (v as u64) >= (required_date as u64); }
+        Option.None => { return false; }
+    }
+}
+
+/// Parsed XTVERSION reply: detected kind, name/version byte spans into the
+/// body, and the numeric version triple (Upstream `CapXtversionParsed`).
+struct CapXtversionParsed {
+    kind: esc.TermKind,
+    name_end: u64,
+    ver_start: u64,
+    ver_end: u64,
+    major: u16,
+    minor: u16,
+    patch: u16,
+}
+
+/// Parses an already-clean XTVERSION body (`name(ver)` or `name ver`) without
+/// allocating (Upstream `cap_parse_xtversion_clean`).
+fn cap_parse_xtversion_clean(body: str) -> Option(CapXtversionParsed) {
+    const n: u64 = body.len as u64;
+    if n == 0 {
+        return Option.None;
+    }
+    var first_space: u64 = n;
+    var stop: u64 = n;
+    var stopped: bool = false;
+    var i: u64 = 0;
+    while !stopped {
+        if i >= n || body[i as usize] == 40 {
+            stop = i;
+            stopped = true;
+        } else if body[i as usize] == 32 {
+            if first_space == n {
+                first_space = i;
+            }
+            var j: u64 = i + 1;
+            while j < n && body[j as usize] == 32 {
+                j = j + 1;
+            }
+            if rep.version_starts_at(body, j, n) {
+                stop = i;
+                stopped = true;
+            } else {
+                i = j;
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    var name_end: u64 = stop;
+    while name_end > 0 && body[(name_end - 1) as usize] == 32 {
+        name_end = name_end - 1;
+    }
+    var detected: esc.TermKind = cc.term_kind_from_name(body[0..(name_end as usize)]);
+    if detected == esc.TermKind.Unknown && first_space < name_end {
+        const single: esc.TermKind = cc.term_kind_from_name(body[0..(first_space as usize)]);
+        if single != esc.TermKind.Unknown {
+            detected = single;
+            name_end = first_space;
+            stop = first_space;
+        }
+    }
+    if name_end == 0 {
+        return Option.None;
+    }
+    var vs: u64 = stop;
+    while vs < n && (body[vs as usize] == 32 || body[vs as usize] == 40) {
+        vs = vs + 1;
+    }
+    var ve: u64 = vs;
+    while ve < n && body[ve as usize] != 32 && body[ve as usize] != 40 && body[ve as usize] != 41 {
+        ve = ve + 1;
+    }
+    if vs + 1 < ve && (body[vs as usize] == 118 || body[vs as usize] == 86)
+        && body[(vs + 1) as usize] >= 48 && body[(vs + 1) as usize] <= 57 {
+        vs = vs + 1;
+    }
+    const has_ver: bool = ve > vs;
+    const triple: (u16, u16, u16) = if has_ver {
+        cc.parse_version_triple(body[vs as usize..ve as usize])
+    } else {
+        (0, 0, 0)
+    };
+    return Option.Some(CapXtversionParsed {
+        kind: detected,
+        name_end: name_end,
+        ver_start: if has_ver { vs } else { 0 },
+        ver_end: if has_ver { ve } else { 0 },
+        major: triple.0,
+        minor: triple.1,
+        patch: triple.2,
+    });
+}
+
+/// Internal change record for the XTVERSION appliers (Upstream `CapChange`).
+struct CapChange {
+    any: bool,
+    visible: bool,
+}
+
+// ---- XTVERSION appliers ----------------------------------------------------------
+
+/// Canonical XTVERSION applier shared by `apply_event(.TermVersion)` and
+/// `apply_reply_raw`. Callers pass already-clean, capped `name`/`version`
+/// strings alongside uncapped `raw_ver` bytes (when `has_raw`) for
+/// full-precision version threshold checks.
+fn cap_apply_xtversion(c: ^cc.Caps, kind: esc.TermKind, name: text.String, version: text.String,
+        raw_ver: str, has_raw: bool, major: u16, minor: u16, patch: u16) -> CapChange {
+    var ch: CapChange = CapChange { any: false, visible: false };
+    if c.term_name.as_str() != name.as_str() {
+        c.term_name = name;
+        ch.any = true;
+    }
+    if c.term_version.as_str() != version.as_str() {
+        c.term_version = version;
+        ch.any = true;
+    }
+    if !c.from_xtversion {
+        c.from_xtversion = true;
+        ch.any = true;
+    }
+    if c.kind != kind {
+        c.kind = kind;
+        ch.any = true;
+    }
+    if c.ver_major != major {
+        c.ver_major = major;
+        ch.any = true;
+    }
+    if c.ver_minor != minor {
+        c.ver_minor = minor;
+        ch.any = true;
+    }
+    if c.ver_patch != patch {
+        c.ver_patch = patch;
+        ch.any = true;
+    }
+    const was_mux: cc.Mux = c.mux;
+    const was_inscreen: bool = c.in_screen;
+    if kind == esc.TermKind.Tmux {
+        c.mux = cc.Mux.Tmux;
+        c.in_screen = false;
+        if !c.explicit_cursor_pos {
+            c.explicit_cursor_pos = true;
+            ch.any = true;
+            ch.visible = true;
+        }
+    } else if kind == esc.TermKind.Zellij {
+        c.mux = cc.Mux.Zellij;
+        c.in_screen = false;
+    } else if kind == esc.TermKind.Screen {
+        c.mux = cc.Mux.Screen;
+        c.in_screen = true;
+        if c.bce {
+            c.bce = false;
+            ch.any = true;
+            ch.visible = true;
+        }
+        if !c.explicit_cursor_pos {
+            c.explicit_cursor_pos = true;
+            ch.any = true;
+            ch.visible = true;
+        }
+    } else if kind == esc.TermKind.Alacritty {
+        if !c.explicit_cursor_pos {
+            c.explicit_cursor_pos = true;
+            ch.any = true;
+            ch.visible = true;
+        }
+    } else if kind == esc.TermKind.Kitty {
+        if !c.kitty_keyboard {
+            c.kitty_keyboard = true;
+            ch.any = true;
+        }
+        if !c.bracketed_paste_queried && !c.bracketed_paste {
+            c.bracketed_paste = true;
+            ch.any = true;
+        }
+    } else if kind == esc.TermKind.VSCode {
+        if c.kitty_keyboard {
+            c.kitty_keyboard = false;
+            ch.any = true;
+        }
+    }
+    if c.mux != was_mux || c.in_screen != was_inscreen {
+        ch.any = true;
+    }
+    var check_ver: str = c.term_version.as_str();
+    if has_raw {
+        check_ver = raw_ver;
+    }
+    const foot_sixel: bool = kind == esc.TermKind.Foot && cap_semantic_version_at_least(check_ver, 1, 2);
+    const wez_sixel: bool = kind == esc.TermKind.WezTerm && cap_wezterm_build_at_least(check_ver, 20200620);
+    const inferred_sixel: bool = foot_sixel || wez_sixel;
+    if c.xt_sixel != inferred_sixel {
+        c.xt_sixel = inferred_sixel;
+        ch.any = true;
+    }
+    var vte_ver_hyper: bool = false;
+    if kind == esc.TermKind.Vte {
+        match cc.cap_parse_dec_u32_sat(check_ver) {
+            Option.Some(num) => {
+                vte_ver_hyper = num >= 5202;
+            }
+            Option.None => {
+                vte_ver_hyper = cc.cap_vte_triple_is_hyperlink(major, minor, patch);
+            }
+        }
+    }
+    const hyperlink: bool = cc.cap_identity_is_hyperlink(c.term_name.as_str(), kind) || vte_ver_hyper;
+    if c.xt_hyperlink != hyperlink {
+        c.xt_hyperlink = hyperlink;
+        ch.any = true;
+    }
+    const pol: CapChange = cap_reconcile_xt_policies(c, kind, major, minor);
+    if pol.any {
+        ch.any = true;
+    }
+    if pol.visible {
+        ch.visible = true;
+    }
+    return ch;
+}
+
+/// Reconciles override- and policy-governed XTVERSION capabilities (width,
+/// graphics, colour, OSC 8/52, REP, glyphs, notifications, `width_method`)
+/// from stored unforced XTVERSION and probe decisions and active overrides.
+fn cap_reconcile_xt_policies(c: ^cc.Caps, kind: esc.TermKind, major: u16, minor: u16) -> CapChange {
+    var ch: CapChange = CapChange { any: false, visible: false };
+    const allow_infer: bool = c.mux == cc.Mux.None && !c.in_screen;
+    var base_ew: bool = false;
+    var base_sc: bool = false;
+    if c.explicit_width_probed {
+        base_ew = c.probed_explicit_width;
+        base_sc = c.probed_scaled_text;
+    } else {
+        base_ew = allow_infer && cc.cap_explicit_width_at(c.term_name.as_str(), major, minor);
+        base_sc = allow_infer && cc.cap_scaled_text_at(c.term_name.as_str(), major, minor);
+    }
+    if cc.cap_apply_explicit_width(c, base_ew, base_sc) {
+        ch.any = true;
+        ch.visible = true;
+    }
+    const graphics_ok: bool = cc.cap_graphics_allowed(c);
+    const want_kitty_g: bool = graphics_ok
+        && (c.kitty_graphics_queried || kind == esc.TermKind.Kitty || kind == esc.TermKind.Ghostty);
+    const want_sixel: bool = graphics_ok && (c.sixel_queried || c.xt_sixel);
+    if c.kitty_graphics != want_kitty_g {
+        c.kitty_graphics = want_kitty_g;
+        ch.any = true;
+    }
+    if c.sixel != want_sixel {
+        c.sixel = want_sixel;
+        ch.any = true;
+    }
+    if c.force_truecolor && c.color != enc.ColorDepth.Mono && c.color != enc.ColorDepth.Truecolor {
+        c.color = enc.ColorDepth.Truecolor;
+        ch.any = true;
+        ch.visible = true;
+    } else if c.in_screen && !c.force_truecolor && c.color == enc.ColorDepth.Truecolor {
+        c.color = enc.ColorDepth.C256;
+        ch.any = true;
+        ch.visible = true;
+    } else if !c.in_screen && cc.term_name_is_truecolor(c.term_name.as_str())
+        && c.color != enc.ColorDepth.Mono && c.color != enc.ColorDepth.Truecolor {
+        c.color = enc.ColorDepth.Truecolor;
+        ch.any = true;
+        ch.visible = true;
+    }
+    var want_osc8: bool = c.xt_hyperlink;
+    match c.force_hyperlink {
+        Option.Some(value) => {
+            want_osc8 = value;
+        }
+        Option.None => {}
+    }
+    if c.osc8 != want_osc8 {
+        c.osc8 = want_osc8;
+        ch.any = true;
+        ch.visible = true;
+    }
+    const osc52_term: bool = cc.cap_identity_is_osc52(c.term_name.as_str(), kind);
+    const want_osc52: bool = c.osc52_support != cc.Support.Unsupported
+        && (osc52_term || c.in_screen || c.osc52_support == cc.Support.Supported);
+    if c.osc52 != want_osc52 {
+        c.osc52 = want_osc52;
+        ch.any = true;
+    }
+    const known_osc: bool = kind != esc.TermKind.Unknown && cc.term_kind_supports_octants(kind);
+    if c.rep != known_osc {
+        c.rep = known_osc;
+        ch.any = true;
+        ch.visible = true;
+    }
+    if !c.glyph_override {
+        const want_gl: sub.Glyphs = if known_osc { sub.Glyphs.Octant } else { sub.Glyphs.Block };
+        if c.glyphs != want_gl {
+            c.glyphs = want_gl;
+            ch.any = true;
+            ch.visible = true;
+        }
+    }
+    if c.notify_queried && c.mux == cc.Mux.Zellij && c.probed_notify != cc.NotifyProto.Osc99 {
+        c.notify_queried = false;
+        c.probed_notify = cc.NotifyProto.None;
+        ch.any = true;
+    }
+    var want_notify: cc.NotifyProto = cc.NotifyProto.None;
+    match c.notify_override {
+        Option.Some(proto) => {
+            want_notify = proto;
+        }
+        Option.None => {
+            if c.notify_queried {
+                want_notify = c.probed_notify;
+            } else if c.mux == cc.Mux.Zellij {
+                want_notify = cc.NotifyProto.None;
+            } else {
+                want_notify = cc.term_name_notify_protocol(c.term_name.as_str());
+            }
+        }
+    }
+    if c.notify != want_notify {
+        c.notify = want_notify;
+        ch.any = true;
+    }
+    const wm: meas.WidthMethod = c.select_width_method();
+    if wm != c.width_method {
+        c.width_method = wm;
+        ch.any = true;
+        ch.visible = true;
+    }
+    return ch;
+}
+
+// ---- DECRPM mode applier ---------------------------------------------------------
+
+/// Canonical DECRPM mode applier shared by `apply_event(.Mode)` and
+/// `apply_reply_raw`.
+fn cap_apply_mode(c: ^cc.Caps, mode: u32, value: u8) -> CapChange {
+    var ch: CapChange = CapChange { any: false, visible: false };
+    if value > 4 {
+        return ch;
+    }
+    const supported: bool = value == 1 || value == 2 || value == 3;
+    if mode == 2027 {
+        if c.mode_2027 != value {
+            c.mode_2027 = value;
+            ch.any = true;
+        }
+        if c.grapheme_clusters != supported {
+            c.grapheme_clusters = supported;
+            ch.any = true;
+        }
+        const wm: meas.WidthMethod = c.select_width_method();
+        if wm != c.width_method {
+            c.width_method = wm;
+            ch.any = true;
+            ch.visible = true;
+        }
+    } else if mode == 1004 {
+        if c.focus_tracking != supported {
+            c.focus_tracking = supported;
+            ch.any = true;
+        }
+    } else if mode == 1016 {
+        if c.sgr_pixels != supported {
+            c.sgr_pixels = supported;
+            ch.any = true;
+        }
+    } else if mode == 2004 {
+        if c.bracketed_paste != supported {
+            c.bracketed_paste = supported;
+            ch.any = true;
+        }
+        if !c.bracketed_paste_queried {
+            c.bracketed_paste_queried = true;
+            ch.any = true;
+        }
+    } else if mode == 2026 {
+        if c.sync != supported {
+            c.sync = supported;
+            ch.any = true;
+        }
+    } else if mode == 2031 {
+        if c.color_scheme_updates != supported {
+            c.color_scheme_updates = supported;
+            ch.any = true;
+        }
+    }
+    return ch;
+}
+
+/// Updates `c` in place from an inbound terminal capability event (XTVERSION,
+/// DECRPM, KittyFlags, Truecolor, or DA1). Returns `true` when a visible
+/// rendering capability changed. Upstream `Caps.apply_event`.
+pub fn apply_event(c: ^cc.Caps, ev: esc.Event) -> bool {
+    var changed: bool = false;
+    match ev {
+        esc.Event.TermVersion(kind, major, minor, patch) => {
+            const same_settled: bool = c.from_xtversion && kind != esc.TermKind.Unknown
+                && c.kind == kind && c.ver_major == major && c.ver_minor == minor && c.ver_patch == patch;
+            if same_settled {
+                const pol: CapChange = cap_reconcile_xt_policies(c, kind, major, minor);
+                if pol.visible {
+                    changed = true;
+                }
+            } else {
+                const keep_unknown: bool = kind == esc.TermKind.Unknown && c.term_name.len() > 0
+                    && cc.term_kind_from_name(c.term_name.as_str()) == esc.TermKind.Unknown;
+                var name_owned: text.String = text.String.new();
+                var ver_owned: text.String = text.String.new();
+                if keep_unknown {
+                    name_owned = c.term_name.clone();
+                    ver_owned = c.term_version.clone();
+                } else {
+                    name_owned = text.String.from_str(cc.cap_kind_canonical_name(kind));
+                    if kind == esc.TermKind.Unknown || (kind == esc.TermKind.WezTerm && major == 65535) {
+                        ver_owned = text.String.new();
+                    } else {
+                        ver_owned = text.String.new();
+                        push_u16(^ver_owned, major);
+                        ver_owned.push_byte(46);
+                        push_u16(^ver_owned, minor);
+                        ver_owned.push_byte(46);
+                        push_u16(^ver_owned, patch);
+                    }
+                }
+                const ch: CapChange = cap_apply_xtversion(c, kind, name_owned, ver_owned, "", false,
+                    major, minor, patch);
+                if ch.visible {
+                    changed = true;
+                }
+            }
+        }
+        esc.Event.Mode(mode, value) => {
+            // Non-rendering mode flags (1004/1016/2004/2026/2031) update c in
+            // place without marking visible rendering capabilities changed.
+            const ch: CapChange = cap_apply_mode(c, mode, value);
+            if ch.visible {
+                changed = true;
+            }
+        }
+        esc.Event.KittyFlags(_flags) => {
+            // Record query confirmation without overriding kitty_keyboard.
+            c.kitty_keyboard_queried = true;
+        }
+        esc.Event.Truecolor => {
+            // GNU screen drops 24-bit SGR unless explicitly enabled; ignore
+            // XTGETTCAP truecolor inside screen.
+            if (!c.in_screen || c.force_truecolor)
+                && c.color != enc.ColorDepth.Mono && c.color != enc.ColorDepth.Truecolor {
+                c.color = enc.ColorDepth.Truecolor;
+                changed = true;
+            }
+        }
+        esc.Event.DeviceAttrs => {
+            // DA1 without extension params settles startup probes; parameter-4
+            // Sixel detection lives in apply_reply_raw.
+            c.reply_settled = true;
+            c.explicit_width_probe_first_col = 0;
+        }
+        _ => {}
+    }
+    match c.force_hyperlink {
+        Option.Some(forced) => {
+            if c.osc8 != forced {
+                c.osc8 = forced;
+                changed = true;
+            }
+        }
+        Option.None => {}
+    }
+    return changed;
+}
+
+fn push_u16(out: ^text.String, v: u16) -> void {
+    if v == 0 {
+        out.push_byte(48);
+        return;
+    }
+    var buf: [5]u8;
+    var n: usize = 0;
+    var x: u16 = v;
+    while x > 0 {
+        buf[n] = 48 + ((x % 10) as u8);
+        n = n + 1;
+        x = x / 10;
+    }
+    var i: usize = n;
+    while i > 0 {
+        i = i - 1;
+        out.push_byte(48 + (buf[i] as u8));
+    }
+}
+
+// ---- XTGETTCAP / OSC frames ------------------------------------------------------
+
+/// Applies one XTGETTCAP reply body (`1+r524742=...` / `1+r5463=...` /
+/// `0+r4d73`); returns whether `c` changed (Upstream `cap_apply_xtgettcap_frame`).
+fn cap_apply_xtgettcap_frame(c: ^cc.Caps, status: u8, result: str) -> bool {
+    var sep_at: u64 = 0;
+    var has_sep: bool = false;
+    var i: u64 = 0;
+    while i < result.len as u64 {
+        if result[i as usize] == 61 {
+            sep_at = i;
+            has_sep = true;
+            break;
+        }
+        i = i + 1;
+    }
+    var name: str = result;
+    var value: str = "";
+    if has_sep {
+        name = result[0..(sep_at as usize)];
+        value = result[(sep_at + 1) as usize..result.len];
+    }
+    const is_ms: bool = name.len == 4 && cc.eq_ignore_ascii(name, "4d73");
+    if status == 48 {
+        // Negative XTGETTCAP reply must carry only the queried capability name.
+        if !has_sep && is_ms && c.osc52_support == cc.Support.Unknown {
+            c.osc52_support = cc.Support.Unsupported;
+            c.osc52 = false;
+            return true;
+        }
+        return false;
+    }
+    if is_ms {
+        if value.len == 0 || value.len % 2 != 0 || !cap_is_hex_bytes(value) {
+            return false;
+        }
+        var changed: bool = false;
+        if c.osc52_support != cc.Support.Supported {
+            c.osc52_support = cc.Support.Supported;
+            changed = true;
+        }
+        if !c.osc52 {
+            c.osc52 = true;
+            changed = true;
+        }
+        return changed;
+    }
+    if name.len == 6 && cc.eq_ignore_ascii(name, "524742") {
+        if rep.is_rgb_val(result, 6, result.len as u64) {
+            return apply_event(c, esc.Event.Truecolor);
+        }
+        return false;
+    }
+    if name.len == 4 && cc.eq_ignore_ascii(name, "5463") {
+        if rep.is_tc_val(result, 4, result.len as u64) {
+            return apply_event(c, esc.Event.Truecolor);
+        }
+        return false;
+    }
+    return false;
+}
+
+/// Applies one OSC reply body (`99;...`, `1337;Capabilities=...`, `7501;...`);
+/// returns whether `c` changed.
+fn cap_apply_osc_frame(c: ^cc.Caps, body: str) -> bool {
+    if body.len == 0 {
+        return false;
+    }
+    var changed: bool = false;
+    var notify_query: cc.NotifyProto = cc.NotifyProto.None;
+    if rep.prefix_at(body, 0, body.len as u64, "99;") {
+        const p99: str = body[3..body.len];
+        const semi: u64 = find_byte(p99, 0, p99.len as u64, 59);
+        if semi < (p99.len as u64) {
+            const meta: str = p99[0..(semi as usize)];
+            const payload: str = p99[(semi + 1) as usize..p99.len];
+            var has_id: bool = false;
+            var has_query: bool = false;
+            var m_at: u64 = 0;
+            const mlen: u64 = meta.len as u64;
+            while m_at <= mlen {
+                const m_end: u64 = find_byte(meta, m_at, mlen, 58);
+                const tok: str = meta[m_at as usize..(m_end as usize)];
+                if tok.len == 2 + cc.CAP_NOTIFY_QUERY_ID.len
+                    && rep.eq_ignore_ascii_at(tok, 0, 2, "i=")
+                    && rep.eq_ignore_ascii_at(tok, 2, tok.len as u64, cc.CAP_NOTIFY_QUERY_ID) {
+                    has_id = true;
+                } else if rep.eq_ignore_ascii_at(tok, 0, tok.len as u64, "p=?") {
+                    has_query = true;
+                }
+                if m_end >= mlen {
+                    break;
+                }
+                m_at = m_end + 1;
+            }
+            var has_title: bool = false;
+            if has_id && has_query {
+                var pl_at: u64 = 0;
+                const plen: u64 = payload.len as u64;
+                while pl_at <= plen {
+                    const pl_end: u64 = find_byte(payload, pl_at, plen, 58);
+                    const entry: str = payload[pl_at as usize..(pl_end as usize)];
+                    if entry.len >= 2 && rep.eq_ignore_ascii_at(entry, 0, 2, "p=") {
+                        const vals: str = entry[2..entry.len];
+                        var v_at: u64 = 0;
+                        const vlen: u64 = vals.len as u64;
+                        while v_at <= vlen {
+                            const v_end: u64 = find_byte(vals, v_at, vlen, 44);
+                            const item: str = vals[v_at as usize..(v_end as usize)];
+                            if rep.eq_ignore_ascii_at(item, 0, item.len as u64, "title") {
+                                has_title = true;
+                                break;
+                            }
+                            if v_end >= vlen {
+                                break;
+                            }
+                            v_at = v_end + 1;
+                        }
+                    }
+                    if has_title || pl_end >= plen {
+                        break;
+                    }
+                    pl_at = pl_end + 1;
+                }
+            }
+            if has_id && has_query && has_title {
+                notify_query = cc.NotifyProto.Osc99;
+            }
+        }
+    } else if rep.prefix_at(body, 0, body.len as u64, "1337;Capabilities=") {
+        if cc.cap_features_has_code_bytes(body[18..body.len], "No") {
+            notify_query = cc.NotifyProto.Osc9;
+        }
+    } else if rep.prefix_at(body, 0, body.len as u64, "7501;") {
+        var start: u64 = 5;
+        var stop: u64 = find_byte(body, start, body.len as u64, 58);
+        while start < stop && body[start as usize] == 32 {
+            start = start + 1;
+        }
+        while stop > start && body[(stop - 1) as usize] == 32 {
+            stop = stop - 1;
+        }
+        if stop > start && body[start as usize..(stop as usize)] == "?" {
+            if !c.program_status {
+                c.program_status = true;
+                changed = true;
+            }
+        }
+    }
+    // Zellij only accepts OSC 99 notification queries, and confirmed OSC 99
+    // keeps precedence over OSC 9.
+    const record_notify: bool = notify_query != cc.NotifyProto.None
+        && (c.mux != cc.Mux.Zellij || notify_query == cc.NotifyProto.Osc99)
+        && !(c.notify_queried && c.probed_notify == cc.NotifyProto.Osc99
+            && notify_query != cc.NotifyProto.Osc99);
+    if record_notify {
+        if !c.notify_queried {
+            c.notify_queried = true;
+            changed = true;
+        }
+        if c.probed_notify != notify_query {
+            c.probed_notify = notify_query;
+            changed = true;
+        }
+        match c.notify_override {
+            Option.None => {
+                if c.notify != notify_query {
+                    c.notify = notify_query;
+                    changed = true;
+                }
+            }
+            Option.Some(_) => {}
+        }
+    }
+    return changed;
+}
+
+// ---- CSI frames and the raw/decoded entry points ---------------------------------
+
+/// Applies one decoded CSI reply (`params` is the parameter text between the
+/// `?` and the final byte); returns whether `c` changed.
+fn cap_apply_csi_frame(c: ^cc.Caps, private: bool, params: str, fin: u8) -> bool {
+    var changed: bool = false;
+    if private && fin == 99 {
+        // 'c' — DA1. Validate the full decimal parameter list (rejecting
+        // missing interior fields) before settling.
+        var da_valid: bool = params.len > 0;
+        var has_sixel_ext: bool = false;
+        var p_at: u64 = 0;
+        var p_idx: u64 = 0;
+        const plen: u64 = params.len as u64;
+        while da_valid && p_at <= plen {
+            const p_end: u64 = find_byte(params, p_at, plen, 59);
+            const seg: str = params[p_at as usize..(p_end as usize)];
+            if seg.len == 0 {
+                if p_idx == 0 || p_end < plen {
+                    da_valid = false;
+                    break;
+                }
+            } else {
+                match cap_parse_dec_u32_strict(seg) {
+                    Option.Some(val) => {
+                        // Parameter 0 is the DA1 device class (e.g. 4 = VT132);
+                        // extension 4 indicates Sixel.
+                        if p_idx > 0 && val == 4 {
+                            has_sixel_ext = true;
+                        }
+                    }
+                    Option.None => {
+                        da_valid = false;
+                        break;
+                    }
+                }
+            }
+            if p_end >= plen {
+                break;
+            }
+            p_at = p_end + 1;
+            p_idx = p_idx + 1;
+        }
+        if da_valid {
+            if has_sixel_ext && cc.cap_graphics_allowed(c) {
+                if !c.sixel_queried {
+                    c.sixel_queried = true;
+                    changed = true;
+                }
+                if !c.sixel {
+                    c.sixel = true;
+                    changed = true;
+                }
+            }
+            if !c.reply_settled {
+                c.reply_settled = true;
+                changed = true;
+            }
+            if c.explicit_width_probe_first_col != 0 {
+                c.explicit_width_probe_first_col = 0;
+                changed = true;
+            }
+        }
+    } else if private && fin == 121 {
+        // 'y' — DECRPM: `mode;value$`.
+        if params.len == 0 || params[params.len - 1] != 36 {
+            return false;
+        }
+        const plen: u64 = (params.len - 1) as u64;
+        const pos: u64 = find_byte(params, 0, plen, 59);
+        if pos < plen {
+            match cap_parse_dec_u32_strict(params[0..(pos as usize)]) {
+                Option.Some(mode) => {
+                    match cap_parse_dec_u32_strict(params[(pos + 1) as usize..(plen as usize)]) {
+                        Option.Some(val_u32) => {
+                            const val: u8 = if val_u32 > 255 { 255 } else { val_u32 as u8 };
+                            const ch: CapChange = cap_apply_mode(c, mode, val);
+                            if ch.any {
+                                changed = true;
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+    } else if private && fin == 83 {
+        // 'S' — XTSMGRAPHICS Sixel geometry: CSI ? 2 ; 0 ; width ; height S.
+        var s_fields: [4]u32 = [0, 0, 0, 0];
+        var s_count: u64 = 0;
+        var s_ok: bool = true;
+        var s_at: u64 = 0;
+        const plen: u64 = params.len as u64;
+        while s_at <= plen {
+            const s_end: u64 = find_byte(params, s_at, plen, 59);
+            if s_count < 4 {
+                match cap_parse_dec_u32_strict(params[s_at as usize..(s_end as usize)]) {
+                    Option.Some(val) => {
+                        s_fields[s_count as usize] = val;
+                    }
+                    Option.None => {
+                        s_ok = false;
+                        break;
+                    }
+                }
+            }
+            s_count = s_count + 1;
+            if s_end >= plen {
+                break;
+            }
+            s_at = s_end + 1;
+        }
+        if s_ok && s_count == 4 && s_fields[0] == 2 && s_fields[1] == 0 && s_fields[2] > 0
+            && s_fields[3] > 0 && cc.cap_graphics_allowed(c) {
+            if !c.sixel_queried {
+                c.sixel_queried = true;
+                changed = true;
+            }
+            if !c.sixel {
+                c.sixel = true;
+                changed = true;
+            }
+        }
+    } else if private && fin == 117 {
+        // 'u' — Kitty keyboard flags.
+        match cap_parse_dec_u32_strict(params) {
+            Option.Some(_) => {
+                if !c.kitty_keyboard_queried {
+                    c.kitty_keyboard_queried = true;
+                    changed = true;
+                }
+            }
+            Option.None => {}
+        }
+    } else if !private && fin == 82 {
+        // 'R' — CPR / DSR cursor report.
+        const pos: u64 = find_byte(params, 0, params.len as u64, 59);
+        if pos < (params.len as u64) {
+            var row: u32 = 0;
+            var col: u32 = 0;
+            var ok: bool = false;
+            match cap_parse_dec_u32_strict(params[0..(pos as usize)]) {
+                Option.Some(r) => {
+                    match cap_parse_dec_u32_strict(params[(pos + 1) as usize..params.len]) {
+                        Option.Some(c2) => {
+                            row = r;
+                            col = c2;
+                            ok = true;
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+            if ok && row >= 1 && row <= 65535 && col >= 1 && col <= 65535 {
+                if !c.reply_settled {
+                    if !c.cpr_startup_seen {
+                        c.cpr_startup_seen = true;
+                        changed = true;
+                    } else if row == 2 && col <= 3 {
+                        if c.explicit_width_probe_first_col == 0 {
+                            c.explicit_width_probe_first_col = col as u16;
+                            changed = true;
+                        } else {
+                            const first: u16 = c.explicit_width_probe_first_col;
+                            c.explicit_width_probe_first_col = 0;
+                            c.apply_explicit_width_cpr(first, col as u16);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return changed;
+}
+
+/// Applies one complete, decoder-delimited terminal reply frame (XTVERSION,
+/// DA1/Sixel, XTSMGRAPHICS, DECRPM, XTGETTCAP, CPR explicit-width probes,
+/// Kitty graphics APC, OSC 99/1337/7501, or Kitty keyboard flags) to `c`;
+/// returns `true` when any field changed. `frame` must start at byte 0 with
+/// ESC and end cleanly at its terminator. Upstream `Caps.apply_reply_raw`.
+pub fn apply_reply_raw(c: ^cc.Caps, frame: str) -> bool {
+    const n: u64 = frame.len as u64;
+    if n < 3 || frame[0] != 27 {
+        return false;
+    }
+    var changed: bool = false;
+    const lead: u8 = frame[1];
+    if lead == 80 {
+        // 'P' — DCS
+        if n < 4 || frame[(n - 2) as usize] != 27 || frame[(n - 1) as usize] != 92 {
+            return false;
+        }
+        const body: str = frame[2..((n - 2) as usize)];
+        if !rep.is_clean_text(body, 0, body.len as u64) {
+            return false;
+        }
+        if rep.prefix_at(body, 0, body.len as u64, ">|") {
+            const xt_body: str = body[2..body.len];
+            match cap_parse_xtversion_clean(xt_body) {
+                Option.Some(parsed) => {
+                    const name_b: str = xt_body[0..(parsed.name_end as usize)];
+                    const ver_b: str = xt_body[(parsed.ver_start as usize)..(parsed.ver_end as usize)];
+                    const name_lim: u64 = cc.utf8_safe_prefix_len(name_b, 64);
+                    const ver_lim: u64 = cc.utf8_safe_prefix_len(ver_b, 64);
+                    const name_s: str = name_b[0..(name_lim as usize)];
+                    const ver_s: str = ver_b[0..(ver_lim as usize)];
+                    const ch: CapChange = cap_apply_xtversion(c, parsed.kind,
+                        text.String.from_str(name_s), text.String.from_str(ver_s),
+                        ver_b, true, parsed.major, parsed.minor, parsed.patch);
+                    if ch.any {
+                        changed = true;
+                    }
+                }
+                Option.None => {
+                    return false;
+                }
+            }
+        } else if body.len >= 3 && (body[0] == 49 || body[0] == 48) && body[1] == 43 && body[2] == 114 {
+            // "1+r..." / "0+r..." — XTGETTCAP
+            if cap_apply_xtgettcap_frame(c, body[0], body[3..body.len]) {
+                changed = true;
+            }
+        }
+    } else if lead == 95 {
+        // '_' — APC (Kitty graphics)
+        if frame[2] != 71 {
+            return false;
+        }
+        match parse_kitty_apc_reply(frame) {
+            Option.Some(reply) => {
+                if reply.image_id == cc.KITTY_GRAPHICS_PROBE_ID && reply.status == KittyApcStatus.Ok
+                    && cc.cap_graphics_allowed(c) {
+                    if !c.kitty_graphics_queried {
+                        c.kitty_graphics_queried = true;
+                        changed = true;
+                    }
+                    if !c.kitty_graphics {
+                        c.kitty_graphics = true;
+                        changed = true;
+                    }
+                }
+            }
+            Option.None => {
+                return false;
+            }
+        }
+    } else if lead == 93 {
+        // ']' — OSC
+        var body_end: u64 = 0;
+        if frame[(n - 1) as usize] == 7 {
+            body_end = n - 1;
+        } else if n >= 4 && frame[(n - 2) as usize] == 27 && frame[(n - 1) as usize] == 92 {
+            body_end = n - 2;
+        } else {
+            return false;
+        }
+        const body: str = frame[2..(body_end as usize)];
+        if !rep.is_clean_text(body, 0, body.len as u64) {
+            return false;
+        }
+        if cap_apply_osc_frame(c, body) {
+            changed = true;
+        }
+    } else if lead == 91 {
+        // '[' — CSI
+        const fin: u8 = frame[(n - 1) as usize];
+        if fin < 64 || fin > 126 {
+            return false;
+        }
+        var i: u64 = 2;
+        while i < n - 1 {
+            const b: u8 = frame[i as usize];
+            if b < 32 || b >= 64 {
+                return false;
+            }
+            i = i + 1;
+        }
+        const private: bool = n > 3 && frame[2] == 63;
+        const start: u64 = if private { 3 } else { 2 };
+        if cap_apply_csi_frame(c, private, frame[(start as usize)..((n - 1) as usize)], fin) {
+            changed = true;
+        }
+    } else {
+        return false;
+    }
+    if !cc.cap_graphics_allowed(c) {
+        if c.kitty_graphics {
+            c.kitty_graphics = false;
+            changed = true;
+        }
+        if c.sixel {
+            c.sixel = false;
+            changed = true;
+        }
+    }
+    match c.notify_override {
+        Option.Some(proto) => {
+            if c.notify != proto {
+                c.notify = proto;
+                changed = true;
+            }
+        }
+        Option.None => {}
+    }
+    match c.force_hyperlink {
+        Option.Some(forced) => {
+            if c.osc8 != forced {
+                c.osc8 = forced;
+                changed = true;
+            }
+        }
+        Option.None => {}
+    }
+    const cur_ew: bool = c.explicit_width;
+    const cur_sc: bool = c.scaled_text;
+    if cc.cap_apply_explicit_width(c, cur_ew, cur_sc) {
+        changed = true;
+    }
+    return changed;
+}
+
+/// The decoder state `apply_decoded` needs (Upstream `Decoder` fields
+/// `last_overflow` / `last_raw_protocol` / `last_span` / `last_is_cpr`). The
+/// ported `Stream` exposes `last_is_cpr` but not span/protocol/overflow
+/// tracking, so callers that decode through `Stream` build one of these (or
+/// call `apply_reply_raw` on the framed bytes directly).
+pub struct ReplySource {
+    pub last_overflow: bool,
+    pub last_protocol: Option(esc.RawProtocol),
+    pub span_off: u64,
+    pub span_len: u64,
+    pub last_is_cpr: bool,
+}
+
+/// All-false/None reply source (nothing decoded yet).
+pub fn reply_source_base() -> ReplySource {
+    return ReplySource {
+        last_overflow: false,
+        last_protocol: Option.None,
+        span_off: 0,
+        span_len: 0,
+        last_is_cpr: false,
+    };
+}
+
+/// Applies one complete, non-overflowed terminal reply event produced by the
+/// decoder to `c`; returns `true` when any field changed (same contract as
+/// `apply_reply_raw`). `input` must be the same slice `ev` came from.
+pub fn apply_decoded(c: ^cc.Caps, d: ref(ReplySource), ev: esc.Event, input: str) -> bool {
+    if d.last_overflow {
+        return false;
+    }
+    var is_reply_event: bool = false;
+    match ev {
+        esc.Event.TermVersion(_, _, _, _) => { is_reply_event = true; }
+        esc.Event.Mode(_, _) => { is_reply_event = true; }
+        esc.Event.KittyFlags(_) => { is_reply_event = true; }
+        esc.Event.Truecolor => { is_reply_event = true; }
+        esc.Event.DeviceAttrs => { is_reply_event = true; }
+        esc.Event.Unknown(_) => { is_reply_event = true; }
+        _ => {}
+    }
+    if !is_reply_event {
+        return false;
+    }
+    var want_lead: u8 = 0;
+    match d.last_protocol {
+        Option.Some(esc.RawProtocol.Csi) => { want_lead = 91; }
+        Option.Some(esc.RawProtocol.Osc) => { want_lead = 93; }
+        Option.Some(esc.RawProtocol.Dcs) => { want_lead = 80; }
+        Option.Some(esc.RawProtocol.Apc) => { want_lead = 95; }
+        _ => { return false; }
+    }
+    const off: u64 = d.span_off;
+    const len: u64 = d.span_len;
+    const input_len: u64 = input.len as u64;
+    if off > input_len || len > input_len - off || len < 3 {
+        return false;
+    }
+    const frame: str = input[off as usize..((off + len) as usize)];
+    if frame[0] != 27 || frame[1] != want_lead {
+        return false;
+    }
+    if want_lead == 91 && frame[2] != 63 && frame[(len - 1) as usize] == 82 && !d.last_is_cpr {
+        return false;
+    }
+    return apply_reply_raw(c, frame);
+}

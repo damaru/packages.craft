@@ -1,0 +1,199 @@
+// hit.craft — overlay-aware pointer hit testing and scrollbar-visibility
+// helpers for the tui engine.
+//
+// Port of the upstream tui/engine/hit (126 lines).
+//
+// Port notes (Upstream -> Craft):
+//   * Upstream's by-value `d: Decl` / `l: Laid` params become `d: &slab.Decl` /
+//     `l: &slab.Laid` (place.craft precedent; Craft has no `mut` value params
+//     and these structs own Vecs). Hit testing is read-only.
+//   * Upstream's private `scroll_bar_enabled` already lives (pulled forward by
+//     P4.2) in measure.craft — this module REUSES `meas.scroll_bar_enabled`
+//     instead of re-declaring it.
+//   * Upstream's private `scroll_slot` is likewise private in raster.craft; a
+//     local private copy lives here (P3.6 local-copy precedent), flagged in
+//     its doc comment.
+//   * The `SCROLL_BAR_AUTO` / `SCROLL_BAR_ON` discriminants come from
+//     place.craft (single-sourced).
+//   * Upstream's `Option<Hit>` is Craft `Option(slab.Hit)`; `is .Some(hv)`
+//     probes become `match` arms (or-patterns are buggy in craft 0.1.0).
+//   * Visibility: Craft is per-module with no package-internal tier, so the
+//     Upstream-`priv` helpers (`box_contains`, `hit_node`) stay module-private;
+//     the three public names match Upstream exactly. Engine-internal by
+//     convention (P3.6 precedent); not wired into lib.craft.
+
+use slab = include(./slab.craft);
+use packed = include(./packed.craft);
+use met = include(./metrics.craft);
+use meas = include(./measure.craft);
+use place = include(./place.craft);
+use area = include(../../tokens/src/area.craft);
+
+/// Half-open cell containment: `(qx, qy)` inside `[px, px+w) x [py, py+h)`.
+/// Upstream: `box_contains`.
+fn box_contains(px: i64, py: i64, w: u16, h: u16, qx: i64, qy: i64) -> bool {
+    return qx >= px && qy >= py && qx < px + (w as i64) && qy < py + (h as i64);
+}
+
+/// The `ScrollSlot` recorded for `node`, or `None` when the node has no
+/// valid scroll slot (local copy of raster.craft's private helper; Upstream:
+/// `scroll_slot`).
+fn scroll_slot(d: &slab.Decl, node: u64) -> Option(slab.ScrollSlot) {
+    if node < d.slot.len() as u64 {
+        const sidx: u64 = d.slot.get(node as usize) as u64;
+        if sidx < d.scrolls.len() as u64 {
+            return Option.Some(d.scrolls.get(sidx as usize));
+        }
+    }
+    return Option.None;
+}
+
+/// Whether `Scroll` node `idx` renders an active vertical scrollbar on the
+/// rightmost column of its `inner_w x inner_h` viewport (shared across
+/// painting, hit testing, and visible-bounds clipping).
+pub fn tui_scroll_has_bar(d: &slab.Decl, l: &slab.Laid, idx: u64, inner_w: u64, inner_h: u64) -> bool {
+    if inner_w == 0 || inner_h == 0 {
+        return false;
+    }
+    if idx >= d.slot.len() as u64 || idx >= l.content_h.len() as u64 {
+        return false;
+    }
+    if !meas.scroll_bar_enabled(d, idx) {
+        return false;
+    }
+    if idx < l.scroll_bar.len() as u64 {
+        const state: u8 = l.scroll_bar.get(idx as usize);
+        if state != place.SCROLL_BAR_AUTO {
+            return state == place.SCROLL_BAR_ON && l.content_h.get(idx as usize) > inner_h;
+        }
+    }
+    return l.content_h.get(idx as usize) > inner_h;
+}
+
+/// Inner width of `Scroll` node `idx` excluding the active vertical
+/// scrollbar column when visible.
+pub fn tui_scroll_content_w(d: &slab.Decl, l: &slab.Laid, idx: u64, inner_w: u64, inner_h: u64) -> u64 {
+    if tui_scroll_has_bar(d, l, idx, inner_w, inner_h) {
+        return inner_w - 1;
+    }
+    return inner_w;
+}
+
+/// Recursive depth-first hit search rooted at node `i`: the deepest
+/// last-declared node containing `(qcol, qrow)` within `i`'s subtree.
+/// Scroll containers add their slot offsets to the query for children and
+/// only descend inside `l.inner[i]`; nested overlays are skipped because
+/// `hit_test` checks them separately.
+fn hit_node(d: &slab.Decl, l: &slab.Laid, i: u64, qcol: i64, qrow: i64, depth: u64) -> Option(slab.Hit) {
+    if depth >= slab.MAX_TREE_DEPTH {
+        return Option.None;
+    }
+    const px: i64 = l.pos_x.get(i as usize);
+    const py: i64 = l.pos_y.get(i as usize);
+    const rect: area.Area = l.rect.get(i as usize);
+    const kind: slab.NodeKind = d.kind.get(i as usize);
+    var can_descend: bool = true;
+    var cq_col: i64 = qcol;
+    var cq_row: i64 = qrow;
+    if kind == slab.NodeKind.Scroll {
+        const inn: area.Area = l.inner.get(i as usize);
+        const cw: u64 = tui_scroll_content_w(d, l, i, inn.w as u64, inn.h as u64);
+        if !box_contains(l.in_x.get(i as usize), l.in_y.get(i as usize), cw as u16, inn.h, qcol, qrow) {
+            can_descend = false;
+        } else {
+            match scroll_slot(d, i) {
+                Some(sl) => {
+                    cq_col = qcol + sl.offset_x as i64;
+                    cq_row = qrow + sl.offset_y as i64;
+                },
+                None => {},
+            }
+        }
+    }
+    var result: Option(slab.Hit) = Option.None;
+    if can_descend {
+        var c: u32 = d.first_child.get(i as usize);
+        while c != slab.NO_NODE {
+            const cu: u64 = c as u64;
+            if d.kind.get(cu as usize) != slab.NodeKind.Overlay {
+                const cr: area.Area = l.rect.get(cu as usize);
+                if box_contains(l.pos_x.get(cu as usize), l.pos_y.get(cu as usize), cr.w, cr.h, cq_col, cq_row) {
+                    match hit_node(d, l, cu, cq_col, cq_row, depth + 1) {
+                        Some(hv) => {
+                            result = Option.Some(hv);
+                        },
+                        None => {},
+                    }
+                }
+            }
+            c = d.next_sibling.get(cu as usize);
+        }
+    }
+    match result {
+        Some(found) => {
+            return Option.Some(found);
+        },
+        None => {},
+    }
+    if box_contains(px, py, rect.w, rect.h, qcol, qrow) {
+        const lx: u64 = (qcol - px) as u64;
+        const ly: u64 = (qrow - py) as u64;
+        return Option.Some(slab.Hit {
+            node: i as u32,
+            id: d.id.get(i as usize),
+            local_x: met.layout_to_u16(lx),
+            local_y: met.layout_to_u16(ly),
+        });
+    }
+    return Option.None;
+}
+
+/// Hit-tests the placed frame at cell `(col, row)`: overlays in reverse
+/// declaration order first (a backdrop outside its overlay rect blocks hits
+/// behind it), then non-overlay roots in reverse. Returns `Option.None` when
+/// `l` does not match `d.len()` (stale or mismatched layout).
+pub fn hit_test(d: &slab.Decl, l: &slab.Laid, col: u16, row: u16) -> Option(slab.Hit) {
+    const n: u64 = d.len();
+    if l.rect.len() != n as usize
+        || l.inner.len() != n as usize
+        || l.pos_x.len() != n as usize
+        || l.pos_y.len() != n as usize
+        || l.in_x.len() != n as usize
+        || l.in_y.len() != n as usize
+    {
+        return Option.None;
+    }
+    const qcol: i64 = col as i64;
+    const qrow: i64 = row as i64;
+    var k: usize = l.overlays.len();
+    while k > 0 {
+        k = k - 1;
+        const idx: u64 = l.overlays.get(k) as u64;
+        if idx >= n {
+            continue;
+        }
+        const r: area.Area = l.rect.get(idx as usize);
+        if box_contains(l.pos_x.get(idx as usize), l.pos_y.get(idx as usize), r.w, r.h, qcol, qrow) {
+            return hit_node(d, l, idx, qcol, qrow, 0);
+        }
+        if (d.style.get(idx as usize).flags & packed.SFLAG_BACKDROP) != 0 {
+            return Option.None;
+        }
+    }
+    var m: u64 = n;
+    while m > 0 {
+        m = m - 1;
+        if d.parent.get(m as usize) == slab.NO_NODE && d.kind.get(m as usize) != slab.NodeKind.Overlay {
+            const r: area.Area = l.rect.get(m as usize);
+            if box_contains(l.pos_x.get(m as usize), l.pos_y.get(m as usize), r.w, r.h, qcol, qrow) {
+                match hit_node(d, l, m, qcol, qrow, 0) {
+                    Some(hv) => {
+                        return Option.Some(hv);
+                    },
+                    None => {},
+                }
+            }
+        }
+    }
+    return Option.None;
+}

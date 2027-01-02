@@ -1,0 +1,135 @@
+// p12_screen.craft — P12.1 demo: the terminal screen model.
+//
+// Drives the screen model (cell access, scissor/viewport, damage flags,
+// present/flush bookkeeping, fit/resize, wait deadline) and asserts state
+// against hand-computed expectations. Prints PASS and exits 0, or prints FAIL
+// lines and exits non-zero.
+//
+// The screen wraps the P2.2 two-lane grid; `present` uses the full-frame
+// encoder (encode.craft) as a stand-in for Upstream's incremental `diff`, so the
+// assertions are on byte presence and staleness, not exact frame bytes.
+
+use io = include(std/io.craft);
+use text = include(std/str.craft);
+use area = include(../tokens/src/area.craft);
+use cm = include(../terminal/src/cell.craft);
+use screen = include(../terminal/src/screen.craft);
+
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn str_eq(a: str, b: str) -> bool {
+    if a.len != b.len {
+        return false;
+    }
+    var i: usize = 0;
+    while i < a.len {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn drawn_is_none(d: Option(screen.Drawn)) -> bool {
+    return match d {
+        Option.None => true,
+        Option.Some(_) => false,
+    };
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+
+    // ---- construction ------------------------------------------------------------
+    var s: screen.Screen = screen.Screen.new(10, 4);
+    fails = fails + check(s.cols == 10 && s.rows == 4, "new dims");
+    fails = fails + check(s.trows == 4, "new trows");
+    fails = fails + check(s.inline == 0, "new inline 0");
+    fails = fails + check(s.dirty, "new is dirty");
+    fails = fails + check(drawn_is_none(s.drawn), "new drawn None");
+    fails = fails + check(!s.has_damage(), "fresh grid has no damage");
+    fails = fails + check(s.out.len() == 0, "new out empty");
+
+    // ---- cell writes + access -----------------------------------------------------
+    const st: cm.Style = cm.Style { fg: cm.Color.Default, bg: cm.Color.Default, attr: cm.ATTR_NONE };
+    s.put_char(0, 0, 65, st); // 'A'
+    var t0: text.String = s.cell_text(0, 0);
+    fails = fails + check(str_eq(t0.as_str(), "A"), "put_char reads back");
+    fails = fails + check(s.cell_width(0, 0) == 1, "cell_width 1");
+    fails = fails + check(s.cell_width(99, 99) == 0, "oob width 0");
+
+    // compat-facade write path through the wrapped grid
+    s.grid.text(1, 0, "BC", 0, 0, 0);
+    var t1: text.String = s.cell_text(1, 0);
+    fails = fails + check(str_eq(t1.as_str(), "B"), "grid.text facade");
+
+    // ---- damage tracking ----------------------------------------------------------
+    fails = fails + check(s.has_damage(), "write marks damage");
+    fails = fails + check(s.is_row_damaged(0), "row 0 damaged");
+    fails = fails + check(!s.is_row_damaged(1), "row 1 not damaged");
+    fails = fails + check(s.settle_damage() == 1, "settle counts changed row");
+    s.commit();
+    fails = fails + check(!s.has_damage(), "commit clears damage");
+
+    // ---- scissor / viewport --------------------------------------------------------
+    fails = fails + check(s.clip_rect().x == 0 && s.clip_rect().w == 10, "initial clip full");
+    s.push_clip(area.Area.new(2, 1, 3, 2));
+    const cr: area.Area = s.clip_rect();
+    fails = fails + check(cr.x == 2 && cr.y == 1 && cr.w == 3 && cr.h == 2, "push_clip narrows");
+    s.pop_clip();
+    fails = fails + check(s.clip_rect().w == 10, "pop_clip restores");
+
+    // ---- present / flush bookkeeping ----------------------------------------------
+    const n1: u64 = s.present(1, 0x1234);
+    fails = fails + check(n1 > 0, "first present writes bytes");
+    const os: str = s.out.as_str();
+    fails = fails + check(os.len >= 2 && s.out.as_str()[0] == 27 && s.out.as_str()[1] == 91, "frame starts ESC [");
+    fails = fails + check(!s.dirty, "present clears dirty");
+    fails = fails + check(!drawn_is_none(s.drawn), "present sets drawn");
+    fails = fails + check(!s.stale(1, 0x1234), "same stamp not stale");
+    fails = fails + check(s.present(1, 0x1234) == 0, "same stamp present is 0");
+    fails = fails + check(s.stale(2, 0x1234), "new rev stale");
+    fails = fails + check(s.present(2, 0x1234) > 0, "new rev present writes");
+    // hover change forces a repaint at the same rev
+    s.hover = Option.Some(screen.Spot { col: 1, row: 1 });
+    fails = fails + check(s.stale(2, 0x1234), "hover change stale");
+    fails = fails + check(s.present(2, 0x1234) > 0, "hover change present writes");
+
+    // ---- fit / resize ---------------------------------------------------------------
+    s.fit(20, 6);
+    fails = fails + check(s.cols == 20 && s.rows == 6, "fit dims");
+    fails = fails + check(s.trows == 6, "fit trows");
+    fails = fails + check(s.dirty, "fit marks dirty");
+    fails = fails + check(drawn_is_none(s.drawn), "fit clears drawn");
+    fails = fails + check(s.grid.w == 20 && s.grid.h == 6, "fit resizes grid");
+
+    // ---- wait deadline ---------------------------------------------------------------
+    s.esc_due = 0;
+    fails = fails + check(s.wait_deadline(100) == 100, "no esc_due keeps deadline");
+    fails = fails + check(s.wait_deadline(0) == 0, "no esc_due keeps 0");
+    s.esc_due = 50;
+    fails = fails + check(s.wait_deadline(100) == 50, "earlier esc_due wins");
+    fails = fails + check(s.wait_deadline(0) == 50, "esc_due beats wait-forever");
+    s.esc_due = 500;
+    fails = fails + check(s.wait_deadline(100) == 100, "later esc_due keeps deadline");
+
+    // ---- damage round trip -------------------------------------------------------------
+    s.invalidate();
+    fails = fails + check(s.has_damage(), "invalidate marks all damaged");
+    s.commit();
+    fails = fails + check(!s.has_damage(), "commit clears after invalidate");
+
+    if fails != 0 {
+        io.println("FAILED checks:", fails as i64);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

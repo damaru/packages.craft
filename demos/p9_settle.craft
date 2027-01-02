@@ -1,0 +1,569 @@
+// p9_settle.craft — P9.3 demo: scripted input sequences through the settle
+// layer (src/engine/settle.craft, the port of upstream tui/engine/
+// the upstream settle).
+//
+// Drives focus moves (Tab / Shift-Tab / click), hover (move, dedupe, leave),
+// activation (Enter), the multi-pass render settle loop (a stale focus id
+// forces a second pass), overlay trapping (backdrop clicks, trap-scope
+// rejection), the layered canvas iteration (base + overlay-owned canvas with
+// clip verification), and the headless `run` loop (queued-message drain,
+// event dispatch, Ctrl-C quit). Every expectation is hand-computed; the demo
+// prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use vec = include(std/vec.craft);
+use rt = include(../src/runtime.craft);
+use settle = include(../src/engine/settle.craft);
+use view = include(../src/view.craft);
+use leaves = include(../src/leaves.craft);
+use sty = include(../src/style.craft);
+use th = include(../src/theme.craft);
+use tok = include(../tokens/src/theme.craft);
+use color = include(../tokens/src/cell_bits.craft);
+use sc = include(../terminal/src/subcell.craft);
+use hl = include(../src/engine/hostloop.craft);
+use nid = include(../src/id.craft);
+use slab = include(../src/engine/slab.craft);
+use surface = include(../src/engine/surface.craft);
+use area = include(../tokens/src/area.craft);
+use keys = include(../tokens/src/keys.craft);
+use esc = include(../terminal/src/escape.craft);
+use grid = include(../terminal/src/grid.craft);
+
+// ---- helpers ---------------------------------------------------------------------------------
+
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn contains(hay: str, needle: str) -> bool {
+    if needle.len == 0 {
+        return true;
+    }
+    if hay.len < needle.len {
+        return false;
+    }
+    var i: usize = 0;
+    while i + needle.len <= hay.len {
+        var j: usize = 0;
+        var ok: bool = true;
+        while j < needle.len {
+            if hay[i + j] != needle[j] {
+                ok = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if ok {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---- the scripted app ----------------------------------------------------------------------------
+
+pub enum Msg {
+    Inc,
+    Dec,
+    HoverOne,
+    HoverTwo,
+    Ok,
+    Backdrop,
+    Bye,
+}
+
+struct App {
+    pub count: i32,
+    pub draws: u32,
+    pub events_seen: u32,
+    pub c1_node: u32,
+    pub c2_node: u32,
+}
+
+fn app_new() -> App {
+    return App {
+        count: 0,
+        draws: 0,
+        events_seen: 0,
+        c1_node: 0,
+        c2_node: 0,
+    };
+}
+
+fn update(app: ^App, m: Msg) -> rt.Action {
+    match m {
+        Msg.Inc => {
+            app.count = app.count + 1;
+        }
+        Msg.Dec => {
+            app.count = app.count - 1;
+        }
+        Msg.Bye => {
+            return rt.Action.Quit;
+        }
+        _ => {}
+    }
+    return rt.Action.Redraw;
+}
+
+fn on_event_cb(app: ^App, ev: esc.Event) -> rt.Action {
+    app.events_seen = app.events_seen + 1;
+    return rt.Action.None;
+}
+
+/// Two hug buttons ("one" -> Inc, "two" -> Dec) in a keyed card column, each
+/// with a hover message.
+fn draw_buttons(app: ^App, v: ^view.View(Msg)) -> void {
+    const g: view.Group = v.open_col_keyed("card", sty.Box.hug());
+    const bopts: sty.ButtonOptions = leaves.button_options();
+    leaves.button(Msg, v, "one", "one", Msg.Inc, bopts);
+    leaves.on_hover(Msg, v, Msg.HoverOne);
+    leaves.button(Msg, v, "two", "two", Msg.Dec, bopts);
+    leaves.on_hover(Msg, v, Msg.HoverTwo);
+    const _e: view.ViewErr = v.end(g);
+    app.draws = app.draws + 1;
+}
+
+fn ov_opts(backdrop: bool, trap: bool) -> sty.Overlay {
+    return sty.Overlay {
+        background: color.PackedColor.default(),
+        border_color: color.PackedColor.default(),
+        padding: sty.Insets.zero(),
+        width: sty.Sizing.Hug,
+        height: sty.Sizing.Hug,
+        min_width: 0,
+        max_width: 65535,
+        min_height: 0,
+        max_height: 65535,
+        offset_x: 0,
+        offset_y: 0,
+        gap: 0,
+        align: sty.Align.Center,
+        justify: sty.Justify.Start,
+        border: sty.Border.None,
+        anchor: sty.Anchor.Center,
+        backdrop_alpha: 0,
+        focusable: false,
+        selected: false,
+        backdrop: backdrop,
+        trap_focus: trap,
+    };
+}
+
+/// Card with button "one" plus a centered overlay holding button "ok";
+/// `backdrop` selects the dimmed backdrop, the overlay always traps focus.
+/// The overlay carries the backdrop-click message.
+fn draw_overlay(app: ^App, v: ^view.View(Msg), backdrop: bool, trap: bool) {
+    const g: view.Group = v.open_col_keyed("card", sty.Box.hug());
+    const bopts: sty.ButtonOptions = leaves.button_options();
+    leaves.button(Msg, v, "one", "one", Msg.Inc, bopts);
+    const _e1: view.ViewErr = v.end(g);
+    const og: view.Group = v.open_overlay("pop", ov_opts(backdrop, trap));
+    leaves.button(Msg, v, "ok", "OK", Msg.Ok, bopts);
+    const _e2: view.ViewErr = v.end(og);
+    leaves.on_backdrop_click(Msg, v, Msg.Backdrop);
+    app.draws = app.draws + 1;
+}
+
+fn draw_backdrop(app: ^App, v: ^view.View(Msg)) -> void {
+    draw_overlay(app, v, true, false);
+}
+
+fn draw_trap(app: ^App, v: ^view.View(Msg)) -> void {
+    draw_overlay(app, v, false, true);
+}
+
+/// Card with a base canvas (tag 7) plus an overlay-owned canvas (tag 9), for
+/// the layered canvas walk.
+fn draw_canvas(app: ^App, v: ^view.View(Msg)) -> void {
+    const copts: sty.CanvasOptions = sty.CanvasOptions {
+        background: color.PackedColor.default(),
+        tag: 7,
+        width: sty.Sizing.Fixed(4),
+        height: sty.Sizing.Fixed(2),
+        focusable: false,
+    };
+    const g: view.Group = v.open_col_keyed("card", sty.Box.hug());
+    app.c1_node = leaves.canvas(Msg, v, "c1", copts);
+    const _e1: view.ViewErr = v.end(g);
+    const og: view.Group = v.open_overlay("ov", ov_opts(false, false));
+    const copts2: sty.CanvasOptions = sty.CanvasOptions {
+        background: color.PackedColor.default(),
+        tag: 9,
+        width: sty.Sizing.Fixed(3),
+        height: sty.Sizing.Fixed(2),
+        focusable: false,
+    };
+    app.c2_node = leaves.canvas(Msg, v, "c2", copts2);
+    const _e2: view.ViewErr = v.end(og);
+    app.draws = app.draws + 1;
+}
+
+/// One canvas (tag 5), no overlay: the non-layered single-canvas path.
+fn draw_single(app: ^App, v: ^view.View(Msg)) -> void {
+    const copts: sty.CanvasOptions = sty.CanvasOptions {
+        background: color.PackedColor.default(),
+        tag: 5,
+        width: sty.Sizing.Fixed(3),
+        height: sty.Sizing.Fixed(1),
+        focusable: false,
+    };
+    const g: view.Group = v.open_col_keyed("card", sty.Box.hug());
+    app.c1_node = leaves.canvas(Msg, v, "c1", copts);
+    const _e: view.ViewErr = v.end(g);
+    app.draws = app.draws + 1;
+}
+
+// ---- canvas recorder ----------------------------------------------------------------------------
+
+struct Rec {
+    pub n: u32,
+    pub tag0: u32,
+    pub tag1: u32,
+    pub clip0: area.Area,
+    pub clip1: area.Area,
+}
+
+fn Rec.after_paint(self: ^Rec, d: &slab.Decl, l: &slab.Laid, g: ^grid.Grid) -> void {
+    var tag: u32 = 0xFFFF_FFFF;
+    const ci: u32 = d.active_canvas_slot;
+    if ci != slab.NO_NODE && (ci as usize) < d.canvases.len() {
+        tag = d.canvases.get(ci as usize).tag;
+    }
+    const cr: area.Area = g.clip_rect();
+    if self.n == 0 {
+        self.tag0 = tag;
+        self.clip0 = cr;
+    }
+    if self.n == 1 {
+        self.tag1 = tag;
+        self.clip1 = cr;
+    }
+    self.n = self.n + 1;
+}
+
+implement settle.CanvasAfter(Rec) {
+    const after_paint = Rec.after_paint;
+}
+
+// ---- fixtures ----------------------------------------------------------------------------
+
+fn caps() -> hl.Caps {
+    return hl.Caps {
+        color: th.ColorDepth.Truecolor,
+        glyphs: sc.Glyphs.Octant,
+        bce: false,
+        rep: false,
+        explicit_cursor_pos: false,
+        kitty_keyboard: true,
+    };
+}
+
+fn mk(cols: u16, rows: u16) -> rt.Runtime(Msg) {
+    var c: rt.RunConfig = rt.RunConfig.new();
+    c.alt_screen = true;
+    return rt.Runtime(Msg).new(cols, rows, tok.Theme.Dark, caps(), c);
+}
+
+fn center(a: area.Area) -> (u32, u32) {
+    return ((a.x as u32) + (a.w as u32) / 2, (a.y as u32) + (a.h as u32) / 2);
+}
+
+// ---- main ------------------------------------------------------------------------------------
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+    const card_id: nid.Id = nid.Id.child(nid.Id.root(), "card");
+    const one_id: nid.Id = nid.Id.child(card_id, "one");
+    const two_id: nid.Id = nid.Id.child(card_id, "two");
+    const pop_id: nid.Id = nid.Id.child(nid.Id.root(), "pop");
+    const ok_id: nid.Id = nid.Id.child(pop_id, "ok");
+
+    // ---- A: multi-pass settle from a stale focus id ------------------------------------
+    var appA: App = app_new();
+    var rtA: rt.Runtime(Msg) = mk(20, 6);
+    // A focus id the frame never declares: pass 1 settles focus onto the first
+    // focusable node, pass 2 confirms — the RENDER_PASSES loop earns its keep.
+    rtA.focus.current = nid.Id.child(nid.Id.root(), "ghost");
+    const bytesA: u64 = settle.render(Msg, App, ^rtA, ^appA, draw_buttons, 0);
+    fails = fails + check(appA.draws == 2, "A: two settle passes");
+    fails = fails + check(rtA.focus.current == one_id, "A: focus settled onto one");
+    fails = fails + check(!rtA.is_dirty(), "A: settled frame clears dirty");
+    fails = fails + check(bytesA > 0, "A: frame encoded");
+    fails = fails + check(contains(rtA.capture_text().as_str(), "one"), "A: card painted");
+    const one_nodeA: u32 = match rtA.find_node(one_id) {
+        Option.Some(i) => { i }
+        Option.None => { 0xFFFF_FFFF }
+    };
+    fails = fails + check(
+        (rtA.view.decl.focus_flags.get(one_nodeA as usize) & slab.FOCUS_ACTIVE) != 0,
+        "A: FOCUS_ACTIVE on the settled node",
+    );
+
+    // ---- B: Tab / Shift-Tab / Enter routing ----------------------------------------------
+    const tab: esc.Event = esc.Event.Key(keys.KEY_TAB, 0, esc.KEY_PRESS, keys.KEY_TAB, Option.None);
+    const stab: esc.Event = esc.Event.Key(keys.KEY_TAB, keys.MOD_SHIFT, esc.KEY_PRESS, keys.KEY_TAB, Option.None);
+    const enter: esc.Event = esc.Event.Key(keys.KEY_ENTER, 0, esc.KEY_PRESS, keys.KEY_ENTER, Option.None);
+    const r_tab: Option(u32) = settle.route_event(Msg, ^rtA, tab);
+    var none_ok: bool = false;
+    match r_tab {
+        Option.None => { none_ok = true; }
+        Option.Some(_) => {}
+    }
+    fails = fails + check(none_ok, "B: Tab routes no message");
+    fails = fails + check(rtA.focus.current == two_id, "B: Tab moves focus to two");
+    const two_nodeB: u32 = match rtA.find_node(two_id) {
+        Option.Some(i) => { i }
+        Option.None => { 0xFFFF_FFFF }
+    };
+    fails = fails + check(
+        (rtA.view.decl.focus_flags.get(two_nodeB as usize) & slab.FOCUS_ACTIVE) != 0,
+        "B: FOCUS_ACTIVE moved to two",
+    );
+    fails = fails + check(
+        (rtA.view.decl.focus_flags.get(one_nodeA as usize) & slab.FOCUS_ACTIVE) == 0,
+        "B: FOCUS_ACTIVE cleared on one",
+    );
+    const _r_stab: Option(u32) = settle.route_event(Msg, ^rtA, stab);
+    fails = fails + check(rtA.focus.current == one_id, "B: Shift-Tab returns to one");
+    const r_enter: Option(u32) = settle.route_event(Msg, ^rtA, enter);
+    var enter_msg: Msg = Msg.Bye;
+    match r_enter {
+        Option.Some(ix) => {
+            match rtA.msg_at(ix) {
+                Option.Some(m) => { enter_msg = m; }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    fails = fails + check(enter_msg == Msg.Inc, "B: Enter activates the focused Inc");
+
+    // ---- C: hover move / dedupe / leave, click focus -------------------------------------
+    const one_rect: area.Area = match rtA.node_rect(one_id) {
+        Option.Some(a) => { a }
+        Option.None => { area.Area.zero() }
+    };
+    const two_rect: area.Area = match rtA.node_rect(two_id) {
+        Option.Some(a) => { a }
+        Option.None => { area.Area.zero() }
+    };
+    const c1: (u32, u32) = center(one_rect);
+    const c2: (u32, u32) = center(two_rect);
+    const mv_one: esc.Event = esc.Event.Mouse(esc.MOUSE_MOVE, 0, c1.0, c1.1, 0, 128, 128);
+    const r_mv1: Option(u32) = settle.route_event(Msg, ^rtA, mv_one);
+    var mv1_msg: Msg = Msg.Bye;
+    match r_mv1 {
+        Option.Some(ix) => {
+            match rtA.msg_at(ix) {
+                Option.Some(m) => { mv1_msg = m; }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    fails = fails + check(mv1_msg == Msg.HoverOne, "C: hover one emits HoverOne");
+    fails = fails + check(rtA.hovered_id() == one_id, "C: hovered id is one");
+    fails = fails + check(rtA.hover_chain.len() >= 1, "C: hover chain non-empty");
+    const r_mv1b: Option(u32) = settle.route_event(Msg, ^rtA, mv_one);
+    var none2: bool = false;
+    match r_mv1b {
+        Option.None => { none2 = true; }
+        Option.Some(_) => {}
+    }
+    fails = fails + check(none2, "C: repeated hover deduped");
+    const mv_two: esc.Event = esc.Event.Mouse(esc.MOUSE_MOVE, 0, c2.0, c2.1, 0, 128, 128);
+    const r_mv2: Option(u32) = settle.route_event(Msg, ^rtA, mv_two);
+    var mv2_msg: Msg = Msg.Bye;
+    match r_mv2 {
+        Option.Some(ix) => {
+            match rtA.msg_at(ix) {
+                Option.Some(m) => { mv2_msg = m; }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    fails = fails + check(mv2_msg == Msg.HoverTwo, "C: hover two emits HoverTwo");
+    const leave: esc.Event = esc.Event.Mouse(esc.MOUSE_LEAVE, 0, 0, 0, 0, 0, 0);
+    const _r_leave: Option(u32) = settle.route_event(Msg, ^rtA, leave);
+    fails = fails + check(nid.Id.is_none(rtA.hovered_id()), "C: leave clears hover");
+    fails = fails + check(rtA.hover_chain.len() == 0, "C: leave clears the chain");
+    fails = fails + check(rtA.host.mouse_col == -1, "C: leave resets the pointer");
+    const press: esc.Event = esc.Event.Mouse(esc.MOUSE_PRESS, 0, c2.0, c2.1, 0, 128, 128);
+    const r_press: Option(u32) = settle.route_event(Msg, ^rtA, press);
+    var press_msg: Msg = Msg.Bye;
+    match r_press {
+        Option.Some(ix) => {
+            match rtA.msg_at(ix) {
+                Option.Some(m) => { press_msg = m; }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    fails = fails + check(press_msg == Msg.Dec, "C: click on two dispatches Dec");
+    fails = fails + check(rtA.focus.current == two_id, "C: click focuses two");
+    const miss: esc.Event = esc.Event.Mouse(esc.MOUSE_PRESS, 0, 19, 5, 0, 128, 128);
+    const r_miss: Option(u32) = settle.route_event(Msg, ^rtA, miss);
+    var miss_none: bool = false;
+    match r_miss {
+        Option.None => { miss_none = true; }
+        Option.Some(_) => {}
+    }
+    fails = fails + check(miss_none, "C: click on empty space routes nothing");
+
+    // ---- D: overlay backdrop click ----------------------------------------------------------
+    var appD: App = app_new();
+    var rtD: rt.Runtime(Msg) = mk(20, 6);
+    const _bytesD: u64 = settle.render(Msg, App, ^rtD, ^appD, draw_backdrop, 0);
+    const ok_rect: area.Area = match rtD.node_rect(ok_id) {
+        Option.Some(a) => { a }
+        Option.None => { area.Area.zero() }
+    };
+    const okc: (u32, u32) = center(ok_rect);
+    const one_rectD: area.Area = match rtD.node_rect(one_id) {
+        Option.Some(a) => { a }
+        Option.None => { area.Area.zero() }
+    };
+    const onec: (u32, u32) = center(one_rectD);
+    const click_ok: esc.Event = esc.Event.Mouse(esc.MOUSE_PRESS, 0, okc.0, okc.1, 0, 128, 128);
+    const r_ok: Option(u32) = settle.route_event(Msg, ^rtD, click_ok);
+    var ok_msg: Msg = Msg.Bye;
+    match r_ok {
+        Option.Some(ix) => {
+            match rtD.msg_at(ix) {
+                Option.Some(m) => { ok_msg = m; }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    fails = fails + check(ok_msg == Msg.Ok, "D: click inside overlay dispatches Ok");
+    fails = fails + check(rtD.focus.current == ok_id, "D: click focuses the overlay button");
+    const click_one: esc.Event = esc.Event.Mouse(esc.MOUSE_PRESS, 0, onec.0, onec.1, 0, 128, 128);
+    const r_bd: Option(u32) = settle.route_event(Msg, ^rtD, click_one);
+    var bd_msg: Msg = Msg.Bye;
+    match r_bd {
+        Option.Some(ix) => {
+            match rtD.msg_at(ix) {
+                Option.Some(m) => { bd_msg = m; }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    fails = fails + check(bd_msg == Msg.Backdrop, "D: click on the backdrop dispatches Backdrop");
+
+    // ---- E: trap scope rejects outside clicks, wraps inside -------------------------------
+    var appE: App = app_new();
+    var rtE: rt.Runtime(Msg) = mk(20, 6);
+    const _bytesE: u64 = settle.render(Msg, App, ^rtE, ^appE, draw_trap, 0);
+    const r_out: Option(u32) = settle.route_event(Msg, ^rtE, click_one);
+    var out_none: bool = false;
+    match r_out {
+        Option.None => { out_none = true; }
+        Option.Some(_) => {}
+    }
+    const focus_before_e: nid.Id = rtE.focus.current;
+    fails = fails + check(out_none, "E: outside click rejected by the trap");
+    fails = fails + check(rtE.focus.current == focus_before_e, "E: focus untouched by the rejection");
+    const r_in: Option(u32) = settle.route_event(Msg, ^rtE, click_ok);
+    var in_msg: Msg = Msg.Bye;
+    match r_in {
+        Option.Some(ix) => {
+            match rtE.msg_at(ix) {
+                Option.Some(m) => { in_msg = m; }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    fails = fails + check(in_msg == Msg.Ok, "E: inside click dispatches Ok");
+    fails = fails + check(rtE.focus.current == ok_id, "E: focus inside the trap");
+    const _r_tab_e: Option(u32) = settle.route_event(Msg, ^rtE, tab);
+    fails = fails + check(rtE.focus.current == ok_id, "E: Tab wraps inside the trap");
+
+    // ---- F: layered canvas walk ------------------------------------------------------------
+    var appF: App = app_new();
+    var rtF: rt.Runtime(Msg) = mk(20, 6);
+    var scratch: settle.CanvasScratch = settle.canvas_scratch_new();
+    var rec: Rec = Rec {
+        n: 0,
+        tag0: 0,
+        tag1: 0,
+        clip0: area.Area.zero(),
+        clip1: area.Area.zero(),
+    };
+    const bytesF: u64 = settle.render_with_canvas(
+        Msg, App, Rec, ^rtF, ^appF, ^scratch, 0, draw_canvas, ^rec,
+    );
+    fails = fails + check(rec.n == 2, "F: two canvas steps");
+    fails = fails + check(rec.tag0 == 7, "F: base-layer canvas first");
+    fails = fails + check(rec.tag1 == 9, "F: overlay canvas second");
+    const exp0: area.Area = surface.node_visible_inner_rect(&rtF.view.decl, &rtF.laid, appF.c1_node as u64);
+    const exp1: area.Area = surface.node_visible_inner_rect(&rtF.view.decl, &rtF.laid, appF.c2_node as u64);
+    fails = fails + check(rec.clip0 == exp0, "F: base clip matches the canvas rect");
+    fails = fails + check(rec.clip1 == exp1, "F: overlay clip matches the canvas rect");
+    fails = fails + check(
+        rtF.host.grid.clip_rect() == area.Area.new(0, 0, 20, 6),
+        "F: clip stack balanced",
+    );
+    fails = fails + check(rtF.view.decl.active_canvas_slot == slab.NO_NODE, "F: active slot cleared");
+    fails = fails + check(bytesF > 0, "F: frame encoded");
+
+    // Single-canvas (non-layered) path.
+    var appS: App = app_new();
+    var rtS: rt.Runtime(Msg) = mk(20, 6);
+    var scratchS: settle.CanvasScratch = settle.canvas_scratch_new();
+    var recS: Rec = Rec {
+        n: 0,
+        tag0: 0,
+        tag1: 0,
+        clip0: area.Area.zero(),
+        clip1: area.Area.zero(),
+    };
+    const bytesS: u64 = settle.render_with_canvas(
+        Msg, App, Rec, ^rtS, ^appS, ^scratchS, 0, draw_single, ^recS,
+    );
+    fails = fails + check(recS.n == 1, "S: one canvas step");
+    const expS: area.Area = surface.node_visible_inner_rect(&rtS.view.decl, &rtS.laid, appS.c1_node as u64);
+    fails = fails + check(recS.clip0 == expS, "S: clip is the canvas inner rect");
+    fails = fails + check(rtS.host.grid.clip_rect() == area.Area.new(0, 0, 20, 6), "S: clips balanced");
+    fails = fails + check(rtS.view.decl.active_canvas_slot == slab.NO_NODE, "S: no active slot");
+    fails = fails + check(bytesS > 0, "S: frame encoded");
+
+    // ---- G: headless run loop ---------------------------------------------------------------
+    var appG: App = app_new();
+    var rtG: rt.Runtime(Msg) = mk(20, 6);
+    rtG.enqueue(Msg.Inc);
+    rtG.enqueue(Msg.Inc);
+    var evs: vec.Vec(esc.Event) = vec.Vec(esc.Event).new();
+    evs.push(esc.Event.Key(keys.KEY_TAB, 0, esc.KEY_PRESS, keys.KEY_TAB, Option.None));
+    evs.push(esc.Event.Key(keys.KEY_ENTER, 0, esc.KEY_PRESS, keys.KEY_ENTER, Option.None));
+    const stG: i32 = settle.run(Msg, App, ^rtG, ^appG, &evs, 0, draw_buttons, update, on_event_cb);
+    fails = fails + check(stG == 0, "G: run status 0");
+    fails = fails + check(appG.count == 1, "G: Inc,Inc then Tab+Enter(Dec) leaves 1");
+    fails = fails + check(appG.draws >= 2, "G: frames rendered");
+    // Tab moves focus internally and routes no message, so Upstream's dispatch
+    // rule hands it to on_event; Enter (routed) does not.
+    fails = fails + check(appG.events_seen == 1, "G: unrouted Tab reaches on_event");
+    var evs2: vec.Vec(esc.Event) = vec.Vec(esc.Event).new();
+    evs2.push(esc.Event.Key(3, 0, esc.KEY_PRESS, 0, Option.None));
+    const stG2: i32 = settle.run(Msg, App, ^rtG, ^appG, &evs2, 0, draw_buttons, update, on_event_cb);
+    fails = fails + check(stG2 == 0, "G: ctrl-c run status 0");
+    fails = fails + check(appG.events_seen == 2, "G: Ctrl-C reaches on_event");
+
+    if fails != 0 {
+        io.println("FAILURES:", fails as i32);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

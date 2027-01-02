@@ -1,0 +1,1131 @@
+// runtime_parity.craft — P13.3: key cases ported from
+// the upstream tui/runtime_tests (3361 lines) as Craft tests.
+//
+// These exercise the ported runtime + settle surfaces:
+//   - src/runtime.craft        retained headless Runtime<Msg> (queue, node
+//                              queries, hover/focus accessors, capture)
+//   - src/engine/settle.craft  the RENDER_PASSES render loop, event routing
+//                              (keys/mouse/focus), drain_rx_batch, dispatch
+//
+// Frames are declared through the real View builders (open_col_keyed /
+// open_row_keyed / leaves.button / leaves.text / on_hover / on_click) and
+// routed through settle.render + settle.route_event, the port's equivalents
+// of Upstream's `rt.render` / `rt.route_event`. Every ported case asserts the
+// same expectations Upstream asserts (hand-computed or Upstream-derived); Upstream
+// cases the port cannot express are listed under "Skipped" below.
+//
+// ---- Ported cases -------------------------------------------------------------
+//  1. headless render capture                 <- "tui_runtime_headless_render_capture"
+//  2. tab focus + enter dispatch              <- "tui_runtime_tab_focus_and_enter_dispatch"
+//  3. resize updates size and re-renders     <- "tui_runtime_resize_updates_size_and_emits_diff"
+//  4. title/progress/cursor metadata frames  <- "tui_runtime_set_title_emits_sanitized_osc2_once"
+//  5. inline clamps rows                     <- "tui_runtime_inline_clamps_rows"
+//  6. hover chain on hover and clearing      <- "tui_runtime_hover_chain_on_hover_and_clearing"
+//  7. mouse press pointer + click preserve  <- "tui_runtime_r6_mouse_press_updates_pointer_and_hover_preserving_click"
+//     (first runtime; the TestApp.click tail is skipped, see below)
+//  8. query helpers layout/metadata/messages <- "runtime query helpers expose layout, metadata, messages, and clear_focus"
+//  9. resize invalidates and forgets         <- "tui_runtime_resize_invalidates_and_forgets_without_redraw"
+// 10. capability events are decoded no-ops  <- "tui_runtime_mono_ignores_truecolor_and_glyph_override_blocks_octant"
+//     (reduced: caps stay put; enc.rep not ported)
+// 11. drain_rx_batch bounds FIFO and quit    <- "r24 drain_rx_batch bounds batches, preserves FIFO order, and stops early on quit"
+//     (adapted: the port's drain returns (quit, dirty); Upstream's more_rx only
+//     paces the live poll — P9.3 settle.craft header note)
+// 12. message lookup bounds + empty table    <- "r24 runtime message lookup is bounds checked"
+// ---- Skipped Upstream cases and why -------------------------------------------------
+// - "tui_runtime_step_bytes_decodes_key": byte decoding lives in the live
+//   host input loop (P12.5/P12.6); the headless port has no step_bytes.
+// - "tui_runtime_render_with_canvas_runs_after_paint": the layered-canvas
+//   walk is asserted by demos/p9_settle.craft (base + overlay-owned canvas,
+//   clip rects); the port's after_paint is the CanvasAfter protocol, and
+//   painting text into the grid from it is P12 canvas scope.
+// - "tui_runtime_backdrop_click_node_rect_and_set_palette" (first half):
+//   backdrop click + overlay trap scope are asserted by demos/p9_settle.craft;
+//   the set_palette/theme-ground path needs the P12.4 ground machinery.
+// - "tui_runtime_inline_default_collapsed_dialog_canvas_clip_and_app_dispatch",
+//   "tui_runtime_width_method_propagates_...", "tui_audit_frame_...",
+//   "tui_runtime_disabled_explicit_on_click_and_split_input_bytes":
+//   widget/canvas/dispatch compositions owned by P13.4 (widget parity) or
+//   the live host loop.
+// - "r2 TermVersion BCE & custom palette, hover/focus sync redraw, inline cap,
+//   and host flush/poll/run", "r3 TestApp...", "r16 late capability events",
+//   "r16 runtime out cap...", "r16 inline resume...", "r19 MAX_TERM_ROWS",
+//   "r21 chained focus-then-hover...", "r22 ctrl-c... live loop retry",
+//   "r23 set_ground_follow", "inline shrink failure...",
+//   "r11 apply_wait_resize...", "r11 note_host_size...",
+//   "tui.run handles cross-thread wake...", "Runtime.route_event settles
+//   DeviceAttrs...": live host loop / encoder-state / ground-follow surfaces
+//   that P9.2/P9.3 explicitly deferred (settle.craft run() is a headless
+//   single pass; the encoder is stateless). Case 10 covers the portable
+//   half of the capability-event no-op contract.
+// - "r4 VList prepend/pop...", "r14 draw mut TextInputState...": widget-level
+//   parity (vlist/input), P13.4 scope.
+// - "r8 collapsed button with empty visible content...": button-geometry
+//   widget parity (P13.4); the focus-side collapsed behavior is asserted in
+//   tests/focus_parity.craft (sync_with_layout cases).
+// - "tui_runtime_rx_is_report_provenance_and_reset",
+//   "tui_runtime_rx_chunks_preserve_boundaries_across_repeated_reads":
+//   the live rx channel provenance (std.sync.Channel) has no headless port.
+// - "tui_runtime_background_event_updates_theme_ground_...": ground.follow /
+//   OKLCH stepping is not ported (P9.2 deviation 4).
+// - "tui_runtime_new_propagates_caps_rep": the ported encoder is stateless
+//   (P9.2 deviation 3); no rep flag to propagate.
+// - "r11 Theme.ink honors custom stored pen overrides": theme-internal.
+// - "r11 layered canvas iteration..." / "layered paint_each_canvas...":
+//   covered by demos/p9_settle.craft.
+// - "r24 drain..." more_rx third return value: see case 11 note.
+
+use a = include(std/assert.craft);
+use vec = include(std/vec.craft);
+use text = include(std/str.craft);
+use rt = include(../src/runtime.craft);
+use settle = include(../src/engine/settle.craft);
+use view = include(../src/view.craft);
+use leaves = include(../src/leaves.craft);
+use sty = include(../src/style.craft);
+use th = include(../src/theme.craft);
+use tok = include(../tokens/src/theme.craft);
+use sc = include(../terminal/src/subcell.craft);
+use hl = include(../src/engine/hostloop.craft);
+use nid = include(../src/id.craft);
+use slab = include(../src/engine/slab.craft);
+use esc = include(../terminal/src/escape.craft);
+use keys = include(../tokens/src/keys.craft);
+use area = include(../tokens/src/area.craft);
+
+// ---- helpers ---------------------------------------------------------------------------------
+
+fn caps() -> hl.Caps {
+    return hl.Caps {
+        color: th.ColorDepth.Truecolor,
+        glyphs: sc.Glyphs.Octant,
+        bce: false,
+        rep: false,
+        explicit_cursor_pos: false,
+        kitty_keyboard: true,
+    };
+}
+
+fn mk(cols: u16, rows: u16) -> rt.Runtime(Msg) {
+    var cfg: rt.RunConfig = rt.RunConfig.new();
+    cfg.alt_screen = true;
+    return rt.Runtime(Msg).new(cols, rows, tok.Theme.Dark, caps(), cfg);
+}
+
+fn contains(hay: str, needle: str) -> bool {
+    if needle.len == 0 {
+        return true;
+    }
+    if hay.len < needle.len {
+        return false;
+    }
+    var i: usize = 0;
+    while i + needle.len <= hay.len {
+        var j: usize = 0;
+        var ok: bool = true;
+        while j < needle.len {
+            if hay[i + j] != needle[j] {
+                ok = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if ok {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn area_eq(x: area.Area, y: area.Area) -> bool {
+    return x.x == y.x && x.y == y.y && x.w == y.w && x.h == y.h;
+}
+
+// ---- the scripted app ---------------------------------------------------------------------------
+
+pub enum Msg {
+    A,
+    B,
+    HoverOne,
+    HoverTwo,
+    ClickBoth,
+}
+
+struct MsgApp {
+    pub draws: u32,
+}
+
+fn msg_app_new() -> MsgApp {
+    return MsgApp { draws: 0 };
+}
+
+fn update(app: ^MsgApp, m: Msg) -> rt.Action {
+    match m {
+        Msg.A => {
+            app.draws = app.draws + 1;
+        }
+        _ => {}
+    }
+    return rt.Action.Redraw;
+}
+
+// Upstream's draw_basic: col "root" > row "line" (gap 1) with text + button.
+fn draw_basic(v: ^view.View(Msg)) -> void {
+    const g: view.Group = v.open_col_keyed("root", sty.Box.fill());
+    const g2: view.Group = v.open_row_keyed("line", row_gap1());
+    leaves.text(Msg, v, "Hello", leaves.text_options());
+    leaves.button(Msg, v, "ok", "OK", Msg.A, leaves.button_options());
+    const _e2: view.ViewErr = v.end(g2);
+    const _e1: view.ViewErr = v.end(g);
+}
+
+fn row_gap1() -> sty.Box {
+    var b: sty.Box = sty.Box.hug();
+    b.width = sty.Sizing.fill();
+    b.gap = 1;
+    return b;
+}
+
+// Upstream's draw_two: col "root" with two buttons.
+fn draw_two(v: ^view.View(Msg)) -> void {
+    const g: view.Group = v.open_col_keyed("root", sty.Box.fill());
+    leaves.button(Msg, v, "a", "A", Msg.A, leaves.button_options());
+    leaves.button(Msg, v, "b", "B", Msg.B, leaves.button_options());
+    const _e: view.ViewErr = v.end(g);
+}
+
+// Upstream's draw_hover_tree: root col with item_a (on_hover 101, "Alpha"),
+// item_b ("Beta"), and root carrying on_hover 102. The port attaches hover
+// messages at the current last_node, so 101 is attached right after item_a
+// opens and 102 right after root opens — the same nearest-ancestor semantics
+// Upstream's tree produces (item_a -> 101, item_b -> root's 102).
+fn draw_hover_tree(v: ^view.View(Msg)) -> void {
+    const g: view.Group = v.open_col_keyed("root", sty.Box.fill());
+    leaves.on_hover(Msg, v, Msg.HoverTwo);
+    const ra: view.Group = v.open_row_keyed("item_a", row_fixed10());
+    leaves.on_hover(Msg, v, Msg.HoverOne);
+    leaves.text(Msg, v, "Alpha", leaves.text_options());
+    const _ea: view.ViewErr = v.end(ra);
+    const rb: view.Group = v.open_row_keyed("item_b", row_fixed10());
+    leaves.text(Msg, v, "Beta", leaves.text_options());
+    const _eb: view.ViewErr = v.end(rb);
+    const _e1: view.ViewErr = v.end(g);
+}
+
+fn row_fixed10() -> sty.Box {
+    var b: sty.Box = sty.Box.hug();
+    b.width = sty.Sizing.fixed(10);
+    b.height = sty.Sizing.fixed(1);
+    return b;
+}
+
+// Upstream's r6 second runtime: a row with BOTH on_hover and on_click.
+fn draw_click_hover(v: ^view.View(Msg)) -> void {
+    const g: view.Group = v.open_col_keyed("root", sty.Box.fill());
+    const rc: view.Group = v.open_row_keyed("item_c", row_fixed10());
+    leaves.on_hover(Msg, v, Msg.HoverOne);
+    leaves.on_click(Msg, v, Msg.ClickBoth);
+    leaves.text(Msg, v, "Gamma", leaves.text_options());
+    const _e2: view.ViewErr = v.end(rc);
+    const _e1: view.ViewErr = v.end(g);
+}
+
+// Upstream's query-helper frame: padded root col + focusable keyed box.
+fn draw_query(v: ^view.View(Msg)) -> void {
+    var rb: sty.Box = sty.Box.fill();
+    rb.padding = sty.Insets.xy(2, 1);
+    const g: view.Group = v.open_col_keyed("root", rb);
+    var bb: sty.Box = sty.Box.hug();
+    bb.width = sty.Sizing.fixed(6);
+    bb.height = sty.Sizing.fixed(1);
+    bb.focusable = true;
+    const g2: view.Group = v.open_box_keyed("btn", bb);
+    leaves.on_click(Msg, v, Msg.ClickBoth);
+    leaves.on_hover(Msg, v, Msg.HoverOne);
+    leaves.text(Msg, v, "ok", leaves.text_options());
+    const _e2: view.ViewErr = v.end(g2);
+    const _e1: view.ViewErr = v.end(g);
+}
+
+fn mouse_move(col: u32, row: u32) -> esc.Event {
+    return esc.Event.Mouse(esc.MOUSE_MOVE, 0, col, row, 0, 128, 128);
+}
+
+fn mouse_press(button: u8, col: u32, row: u32) -> esc.Event {
+    return esc.Event.Mouse(esc.MOUSE_PRESS, button, col, row, 0, 128, 128);
+}
+
+// ---- 1. headless render capture -----------------------------------------------------------
+
+test "rt parity: headless render capture" {
+    var r: rt.Runtime(Msg) = mk(36, 6);
+    var app: MsgApp = msg_app_new();
+    const n: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_basic_wrap, 1_000);
+    a.assert(n > 0);
+    a.assert(!r.is_dirty());
+    a.assert(r.host.frame_count == 1);
+    const cap_all: text.String = r.capture_text();
+    const all: str = cap_all.as_str();
+    a.assert(contains(all, "Hello"));
+    a.assert(contains(all, "OK"));
+    const row0: text.String = r.capture_row(0);
+    const r0: str = row0.as_str();
+    a.assert(contains(r0, "Hello"));
+    // No trailing space: the captured row's last byte is not a space.
+    a.assert(r0.len == 0 || r0[r0.len - 1] != 32);
+    // Out-of-range rows capture empty.
+    a.assert(r.capture_row(99).as_str().len == 0);
+}
+
+fn draw_basic_wrap(app: ^MsgApp, v: ^view.View(Msg)) -> void {
+    app.draws = app.draws + 1;
+    draw_basic(v);
+}
+
+// ---- 2. tab focus + enter dispatch -----------------------------------------------------------
+
+test "rt parity: tab focus and enter dispatch" {
+    var r: rt.Runtime(Msg) = mk(24, 6);
+    var app: MsgApp = msg_app_new();
+    const _n: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_two_wrap, 0);
+    const first: nid.Id = r.focus.current;
+    a.assert(!nid.Id.is_none(first));
+    const tab: esc.Event = esc.Event.Key(keys.KEY_TAB, 0, esc.KEY_PRESS, keys.KEY_TAB, Option.None);
+    const r0: Option(u32) = settle.route_event(Msg, ^r, tab);
+    match r0 {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+    const second: nid.Id = r.focus.current;
+    a.assert(!nid.Id.is_none(second));
+    a.assert(second != first);
+    const _r1: Option(u32) = settle.route_event(Msg, ^r, tab);
+    a.assert(r.focus.current == first);
+    const enter: esc.Event = esc.Event.Key(keys.KEY_ENTER, 0, esc.KEY_PRESS, keys.KEY_ENTER, Option.None);
+    const re: Option(u32) = settle.route_event(Msg, ^r, enter);
+    match re {
+        Option.Some(ix) => {
+            a.assert(ix == 0);
+            match r.msg_at(0) {
+                Option.Some(m) => {
+                    a.assert(m == Msg.A);
+                }
+                Option.None => {
+                    a.assert(false);
+                }
+            }
+        }
+        Option.None => {
+            a.assert(false);
+        }
+    }
+}
+
+fn draw_two_wrap(app: ^MsgApp, v: ^view.View(Msg)) -> void {
+    app.draws = app.draws + 1;
+    draw_two(v);
+}
+
+// ---- 3. resize updates size and re-renders ----------------------------------------------------
+
+test "rt parity: resize updates size and re-renders" {
+    var r: rt.Runtime(Msg) = mk(20, 4);
+    var app: MsgApp = msg_app_new();
+    const n0: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_basic_wrap, 0);
+    a.assert(n0 > 0);
+    r.resize(32, 8);
+    a.assert(r.host.cols == 32);
+    a.assert(r.host.rows == 8);
+    a.assert(r.is_dirty());
+    const n1: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_basic_wrap, 1_000);
+    a.assert(n1 > 0);
+    a.assert(r.host.grid.w == 32);
+    a.assert(r.host.grid.h == 8);
+}
+
+// ---- 4. title / progress / cursor metadata frames ----------------------------------------------
+
+test "rt parity: title progress and cursor metadata frames" {
+    var r: rt.Runtime(Msg) = mk(20, 4);
+    var app: MsgApp = msg_app_new();
+    const _n0: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_basic_wrap, 0);
+    r.set_title("A\nB");
+    a.assert(r.host.meta_dirty != 0);
+    a.assert(r.is_dirty());
+    const _n1: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_basic_wrap, 1_000);
+    a.assert(r.host.meta_dirty == 0);
+    // Sanitized: the newline becomes a space, OSC 2 wrapped in ST.
+    a.assert(contains(r.host.out.as_str(), "\x1b]2;A B\x1b\\"));
+    // A second frame without metadata changes emits no OSC 2.
+    const _n2: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_basic_wrap, 2_000);
+    a.assert(!contains(r.host.out.as_str(), "\x1b]2;"));
+    // Progress writes only its own sequence.
+    r.set_progress(hl.ProgressState.Normal(50));
+    const _n3: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_basic_wrap, 3_000);
+    a.assert(contains(r.host.out.as_str(), "\x1b]9;4;1;50\x1b\\"));
+    a.assert(!contains(r.host.out.as_str(), "\x1b]2;"));
+    // Cursor shape writes only DECSCUSR.
+    r.set_cursor_shape(hl.CursorShape.Bar);
+    const _n4: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_basic_wrap, 4_000);
+    a.assert(contains(r.host.out.as_str(), "\x1b[6 q"));
+    a.assert(!contains(r.host.out.as_str(), "\x1b]2;"));
+    a.assert(!contains(r.host.out.as_str(), "\x1b]9;4;"));
+}
+
+// ---- 5. inline clamps rows ----------------------------------------------------------------------
+
+test "rt parity: inline clamps rows" {
+    var cfg: rt.RunConfig = rt.RunConfig.new();
+    cfg.alt_screen = false;
+    cfg.inline_rows = 4;
+    var r: rt.Runtime(Msg) = rt.Runtime(Msg).new(24, 12, tok.Theme.Dark, caps(), cfg);
+    a.assert(r.host.rows == 4);
+    a.assert(r.host.cols == 24);
+    a.assert(r.host.inline_rows == 4);
+    var app: MsgApp = msg_app_new();
+    const n: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_basic_wrap, 0);
+    a.assert(n > 0);
+    var r2: rt.Runtime(Msg) = rt.Runtime(Msg).new(24, 2, tok.Theme.Dark, caps(), cfg);
+    a.assert(r2.host.rows == 2);
+}
+
+// ---- 6. hover chain on hover and clearing -------------------------------------------------------
+
+test "rt parity: hover chain on hover and clearing" {
+    var r: rt.Runtime(Msg) = mk(24, 6);
+    var app: MsgApp = msg_app_new();
+    const _b: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_hover_wrap, 0);
+    const root_id: nid.Id = nid.Id.child(nid.Id.root(), "root");
+    const a_id: nid.Id = nid.Id.child(root_id, "item_a");
+    const b_id: nid.Id = nid.Id.child(root_id, "item_b");
+    a.assert(nid.Id.is_none(r.hovered_id()));
+    a.assert(!r.hovered_contains(a_id));
+    a.assert(r.hit_chain_contains(1, 0, a_id));
+    a.assert(r.hit_chain_contains(1, 0, root_id));
+    a.assert(!r.hit_chain_contains(1, 0, b_id));
+    match r.hit_node_at(1, 0) {
+        Option.Some(_) => {}
+        Option.None => {
+            a.assert(false);
+        }
+    }
+
+    // Hovering item_a dispatches its hover message and keeps root in the chain.
+    const m1: Option(u32) = settle.route_event(Msg, ^r, mouse_move(1, 0));
+    match m1 {
+        Option.Some(ix) => {
+            match r.msg_at(ix) {
+                Option.Some(m) => {
+                    a.assert(m == Msg.HoverOne);
+                }
+                Option.None => {
+                    a.assert(false);
+                }
+            }
+        }
+        Option.None => {
+            a.assert(false);
+        }
+    }
+    a.assert(r.hovered_id() == a_id);
+    a.assert(r.hovered_contains(a_id));
+    a.assert(r.hovered_contains(root_id));
+    a.assert(!r.hovered_contains(b_id));
+    a.assert(r.is_dirty());
+
+    // Re-rendering syncs the hover chain and pointer coords into the view.
+    const _b2: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_hover_wrap, 1);
+    a.assert(r.view.is_hovered(root_id));
+    a.assert(r.view.is_hovered(a_id));
+    a.assert(r.view.hovered == a_id);
+    a.assert(r.view.mouse_col == 1);
+    a.assert(r.view.mouse_row == 0);
+    const a_node: u32 = r.view.decl.find(a_id);
+    const r_node: u32 = r.view.decl.find(root_id);
+    a.assert(a_node != slab.NO_NODE);
+    a.assert(r_node != slab.NO_NODE);
+    a.assert((r.view.decl.focus_flags.get(a_node as usize) & slab.FOCUS_HOVERED) != 0);
+    a.assert((r.view.decl.focus_flags.get(r_node as usize) & slab.FOCUS_HOVERED) != 0);
+    a.assert(!r.is_dirty());
+
+    // A move inside item_a neither dispatches nor dirties.
+    const m2: Option(u32) = settle.route_event(Msg, ^r, mouse_move(2, 0));
+    match m2 {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+    a.assert(!r.is_dirty());
+
+    // Moving to item_b fires root's hover message once.
+    const m3: Option(u32) = settle.route_event(Msg, ^r, mouse_move(0, 1));
+    match m3 {
+        Option.Some(ix) => {
+            match r.msg_at(ix) {
+                Option.Some(m) => {
+                    a.assert(m == Msg.HoverTwo);
+                }
+                Option.None => {
+                    a.assert(false);
+                }
+            }
+        }
+        Option.None => {
+            a.assert(false);
+        }
+    }
+    a.assert(r.hovered_id() == b_id);
+    const m4: Option(u32) = settle.route_event(Msg, ^r, mouse_move(3, 1));
+    match m4 {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+
+    // FocusOut clears hover and resets the pointer coords.
+    const fo: Option(u32) = settle.route_event(Msg, ^r, esc.Event.Focus(false));
+    match fo {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+    a.assert(nid.Id.is_none(r.hovered_id()));
+    a.assert(!r.hovered_contains(b_id));
+    a.assert(r.host.mouse_col == -1);
+    a.assert(r.host.mouse_row == -1);
+    a.assert(r.is_dirty());
+    const _b3: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_hover_wrap, 3);
+    a.assert(nid.Id.is_none(r.view.hovered));
+
+    // Re-entering item_a fires its hover message again; MOUSE_LEAVE clears.
+    const m5: Option(u32) = settle.route_event(Msg, ^r, mouse_move(0, 0));
+    match m5 {
+        Option.Some(ix) => {
+            match r.msg_at(ix) {
+                Option.Some(m) => {
+                    a.assert(m == Msg.HoverOne);
+                }
+                Option.None => {
+                    a.assert(false);
+                }
+            }
+        }
+        Option.None => {
+            a.assert(false);
+        }
+    }
+    const _b4: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_hover_wrap, 4);
+    a.assert(!r.is_dirty());
+    const ml: Option(u32) = settle.route_event(Msg, ^r, esc.Event.Mouse(esc.MOUSE_LEAVE, 0, 0, 0, 0, 0, 0));
+    match ml {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+    a.assert(nid.Id.is_none(r.hovered_id()));
+    a.assert(r.is_dirty());
+
+    // clear_hover clears the active hover and marks dirty.
+    const _b5: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_hover_wrap, 5);
+    const _m6: Option(u32) = settle.route_event(Msg, ^r, mouse_move(0, 0));
+    const _b6: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_hover_wrap, 6);
+    a.assert(!r.is_dirty());
+    r.clear_hover();
+    a.assert(nid.Id.is_none(r.hovered_id()));
+    a.assert(r.is_dirty());
+}
+
+fn draw_hover_wrap(app: ^MsgApp, v: ^view.View(Msg)) -> void {
+    app.draws = app.draws + 1;
+    draw_hover_tree(v);
+}
+
+// ---- 7. mouse press updates pointer and preserves click ------------------------------------------
+
+test "rt parity: mouse press pointer hover and click preservation" {
+    var r: rt.Runtime(Msg) = mk(24, 6);
+    var app: MsgApp = msg_app_new();
+    const _b: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_hover_wrap, 0);
+    const root_id: nid.Id = nid.Id.child(nid.Id.root(), "root");
+    const a_id: nid.Id = nid.Id.child(root_id, "item_a");
+    const b_id: nid.Id = nid.Id.child(root_id, "item_b");
+
+    // Left press without a prior move updates coords and hover, no message.
+    const p1: Option(u32) = settle.route_event(Msg, ^r, mouse_press(0, 1, 0));
+    match p1 {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+    a.assert(r.host.mouse_col == 1);
+    a.assert(r.host.mouse_row == 0);
+    a.assert(r.hovered_id() == a_id);
+    a.assert(r.is_dirty());
+    const _b1: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_hover_wrap, 1);
+    a.assert(r.view.mouse_col == 1);
+    a.assert(r.view.mouse_row == 0);
+    a.assert(r.view.hovered == a_id);
+
+    // Prior move to item_b, then a direct press on item_a replaces the hover.
+    const mv: Option(u32) = settle.route_event(Msg, ^r, mouse_move(0, 1));
+    match mv {
+        Option.Some(ix) => {
+            match r.msg_at(ix) {
+                Option.Some(m) => {
+                    a.assert(m == Msg.HoverTwo);
+                }
+                Option.None => {
+                    a.assert(false);
+                }
+            }
+        }
+        Option.None => {
+            a.assert(false);
+        }
+    }
+    a.assert(r.hovered_id() == b_id);
+    const p2: Option(u32) = settle.route_event(Msg, ^r, mouse_press(0, 1, 0));
+    match p2 {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+    a.assert(r.hovered_id() == a_id);
+    a.assert(r.host.mouse_col == 1);
+    a.assert(r.host.mouse_row == 0);
+    const _b2: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_hover_wrap, 2);
+    a.assert(r.view.hovered == a_id);
+    a.assert(r.view.mouse_col == 1);
+    a.assert(r.view.mouse_row == 0);
+
+    // Right press updates pointer coords and hover without clicking.
+    const p3: Option(u32) = settle.route_event(Msg, ^r, mouse_press(2, 0, 1));
+    match p3 {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+    a.assert(r.hovered_id() == b_id);
+    a.assert(r.host.mouse_col == 0);
+    a.assert(r.host.mouse_row == 1);
+
+    // A node with both on_hover and on_click preserves the click message.
+    var r2: rt.Runtime(Msg) = mk(24, 4);
+    const _c: u64 = settle.render(Msg, MsgApp, ^r2, ^app, draw_click_wrap, 0);
+    const c_id: nid.Id = nid.Id.child(root_id, "item_c");
+    const p4: Option(u32) = settle.route_event(Msg, ^r2, mouse_press(0, 2, 0));
+    match p4 {
+        Option.Some(ix) => {
+            match r2.msg_at(ix) {
+                Option.Some(m) => {
+                    a.assert(m == Msg.ClickBoth);
+                }
+                Option.None => {
+                    a.assert(false);
+                }
+            }
+        }
+        Option.None => {
+            a.assert(false);
+        }
+    }
+    a.assert(r2.hovered_id() == c_id);
+    a.assert(r2.host.mouse_col == 2);
+    a.assert(r2.host.mouse_row == 0);
+    const _c1: u64 = settle.render(Msg, MsgApp, ^r2, ^app, draw_click_wrap, 1);
+    a.assert(r2.view.mouse_col == 2);
+    a.assert(r2.view.mouse_row == 0);
+    a.assert(r2.view.hovered == c_id);
+}
+
+fn draw_click_wrap(app: ^MsgApp, v: ^view.View(Msg)) -> void {
+    app.draws = app.draws + 1;
+    draw_click_hover(v);
+}
+
+// ---- 8. query helpers: layout, metadata, messages, clear_focus -----------------------------------
+
+test "rt parity: query helpers layout metadata messages and clear focus" {
+    var r: rt.Runtime(Msg) = mk(40, 12);
+    var app: MsgApp = msg_app_new();
+    const _b: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_query_wrap, 1);
+    const root_id: nid.Id = nid.Id.child(nid.Id.root(), "root");
+    const btn_id: nid.Id = nid.Id.child(root_id, "btn");
+    a.assert(r.node_count() == 3);
+    const ro: Option(u32) = r.find_node(root_id);
+    const bo: Option(u32) = r.find_node(btn_id);
+    match ro {
+        Option.Some(_) => {}
+        Option.None => {
+            a.assert(false);
+        }
+    }
+    match bo {
+        Option.Some(_) => {}
+        Option.None => {
+            a.assert(false);
+        }
+    }
+    const miss: Option(u32) = r.find_node(nid.Id.child(nid.Id.root(), "missing"));
+    match miss {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+    var rn: u32 = 0xFFFF_FFFF;
+    var bn: u32 = 0xFFFF_FFFF;
+    match ro {
+        Option.Some(i) => {
+            rn = i;
+        }
+        Option.None => {}
+    }
+    match bo {
+        Option.Some(i) => {
+            bn = i;
+        }
+        Option.None => {}
+    }
+    a.assert(r.node_id(rn) == root_id);
+    a.assert(r.node_id(bn) == btn_id);
+    a.assert(r.node_id(99) == nid.Id.none());
+    match r.node_kind(rn) {
+        Option.Some(k) => {
+            a.assert(k == slab.NodeKind.Col);
+        }
+        Option.None => {
+            a.assert(false);
+        }
+    }
+    match r.node_kind(bn) {
+        Option.Some(k) => {
+            a.assert(k == slab.NodeKind.Box);
+        }
+        Option.None => {
+            a.assert(false);
+        }
+    }
+    match r.node_kind(99) {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+    match r.node_parent(rn) {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+    match r.node_parent(bn) {
+        Option.Some(p) => {
+            a.assert(p == rn);
+        }
+        Option.None => {
+            a.assert(false);
+        }
+    }
+    match r.node_parent(99) {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+    // Padding xy(2, 1) inside 40x12 -> inner rect (2, 1, 36, 10).
+    const ir: Option(area.Area) = r.node_inner_rect(root_id);
+    match ir {
+        Option.Some(ar) => {
+            a.assert(ar.x == 2);
+            a.assert(ar.y == 1);
+            a.assert(ar.w == 36);
+            a.assert(ar.h == 10);
+        }
+        Option.None => {
+            a.assert(false);
+        }
+    }
+    match r.node_inner_rect(nid.Id.none()) {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+    const ra: Option(area.Area) = r.node_rect(btn_id);
+    const rbn: Option(area.Area) = r.node_rect_at(bn);
+    match ra {
+        Option.Some(x) => {
+            match rbn {
+                Option.Some(y) => {
+                    a.assert(area_eq(x, y));
+                }
+                Option.None => {
+                    a.assert(false);
+                }
+            }
+        }
+        Option.None => {
+            a.assert(false);
+        }
+    }
+    match r.node_rect_at(99) {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+    const mi: Option(u32) = r.node_click_msg(bn);
+    match mi {
+        Option.Some(ix) => {
+            match r.msg_at(ix) {
+                Option.Some(m) => {
+                    a.assert(m == Msg.ClickBoth);
+                }
+                Option.None => {
+                    a.assert(false);
+                }
+            }
+        }
+        Option.None => {
+            a.assert(false);
+        }
+    }
+    match r.msg_at(99) {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+    match r.node_click_msg(rn) {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+    match r.node_click_msg(99) {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+    a.assert(r.node_has_hover_msg(bn));
+    a.assert(!r.node_has_hover_msg(rn));
+    a.assert(!r.node_has_hover_msg(99));
+
+    // Focus the button the way Upstream's test does, then clear_focus.
+    // Upstream ignores set's return value: the settle loop may already have
+    // focused the frame's only focusable node, in which case set is a no-op.
+    const _set_ok: bool = r.focus.set(&r.view.decl, btn_id);
+    a.assert(r.focus.current == btn_id);
+    r.view.focused = btn_id;
+    settle.patch_focus_flags(^r.view.decl, nid.Id.none(), btn_id);
+    a.assert(r.focus.current == btn_id);
+    a.assert(r.view.focused == btn_id);
+    a.assert((r.view.decl.focus_flags.get(bn as usize) & slab.FOCUS_ACTIVE) != 0);
+    const was_dirty: bool = r.is_dirty();
+    r.clear_focus();
+    a.assert(nid.Id.is_none(r.focus.current));
+    a.assert(nid.Id.is_none(r.view.focused));
+    a.assert((r.view.decl.focus_flags.get(bn as usize) & slab.FOCUS_ACTIVE) == 0);
+    a.assert(r.is_dirty() == was_dirty);
+}
+
+fn draw_query_wrap(app: ^MsgApp, v: ^view.View(Msg)) -> void {
+    app.draws = app.draws + 1;
+    draw_query(v);
+}
+
+// ---- 9. resize invalidates and forgets without redraw ---------------------------------------------
+
+test "rt parity: resize invalidates and forgets without redraw" {
+    var r: rt.Runtime(Msg) = mk(20, 4);
+    var app: MsgApp = msg_app_new();
+    const n0: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_basic_wrap, 0);
+    a.assert(n0 > 0);
+    a.assert(!r.is_dirty());
+    a.assert(!r.host.layout_dirty);
+
+    // Same-size resize still invalidates the frame.
+    r.resize(20, 4);
+    a.assert(r.host.cols == 20);
+    a.assert(r.host.rows == 4);
+    a.assert(r.is_dirty());
+    a.assert(r.host.layout_dirty);
+    const n_same: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_basic_wrap, 1);
+    a.assert(n_same > 0);
+    a.assert(!r.is_dirty());
+    a.assert(contains(r.host.out.as_str(), "Hello"));
+    a.assert(contains(r.capture_row(0).as_str(), "OK"));
+
+    // Grow.
+    r.resize(30, 7);
+    a.assert(r.host.cols == 30);
+    a.assert(r.host.rows == 7);
+    a.assert(r.is_dirty());
+    a.assert(r.host.layout_dirty);
+    const n_grow: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_basic_wrap, 2);
+    a.assert(n_grow > 0);
+    a.assert(!r.is_dirty());
+    a.assert(contains(r.host.out.as_str(), "Hello"));
+
+    // Shrink.
+    r.resize(12, 2);
+    a.assert(r.host.cols == 12);
+    a.assert(r.host.rows == 2);
+    a.assert(r.is_dirty());
+    a.assert(r.host.layout_dirty);
+    const n_shrink: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_basic_wrap, 3);
+    a.assert(n_shrink > 0);
+    a.assert(!r.is_dirty());
+    a.assert(contains(r.host.out.as_str(), "Hello"));
+
+    // Inline resize preserves the inline reservation and invalidates rows.
+    var cfg: rt.RunConfig = rt.RunConfig.new();
+    cfg.alt_screen = false;
+    cfg.inline_rows = 4;
+    var rti: rt.Runtime(Msg) = rt.Runtime(Msg).new(20, 10, tok.Theme.Dark, caps(), cfg);
+    const ni0: u64 = settle.render(Msg, MsgApp, ^rti, ^app, draw_basic_wrap, 0);
+    a.assert(ni0 > 0);
+    rti.resize(24, 12);
+    a.assert(rti.host.cols == 24);
+    a.assert(rti.host.rows == 4);
+    a.assert(rti.host.inline_area == 4);
+    a.assert(rti.is_dirty());
+    a.assert(rti.host.layout_dirty);
+    const ni1: u64 = settle.render(Msg, MsgApp, ^rti, ^app, draw_basic_wrap, 1);
+    a.assert(ni1 > 0);
+    a.assert(!rti.is_dirty());
+    a.assert(contains(rti.host.out.as_str(), "Hello"));
+    rti.resize(16, 2);
+    a.assert(rti.host.cols == 16);
+    a.assert(rti.host.rows == 2);
+    a.assert(rti.host.inline_area == 2);
+    a.assert(rti.is_dirty());
+    a.assert(rti.host.layout_dirty);
+    const ni2: u64 = settle.render(Msg, MsgApp, ^rti, ^app, draw_basic_wrap, 2);
+    a.assert(ni2 > 0);
+    a.assert(contains(rti.host.out.as_str(), "Hello"));
+}
+
+// ---- 10. capability events are decoded no-ops -------------------------------------------------------
+
+test "rt parity: capability events are decoded no-ops" {
+    var c: hl.Caps = caps();
+    c.color = th.ColorDepth.Mono;
+    c.glyphs = sc.Glyphs.Ascii;
+    var cfg: rt.RunConfig = rt.RunConfig.new();
+    cfg.alt_screen = true;
+    var r: rt.Runtime(Msg) = rt.Runtime(Msg).new(20, 4, tok.Theme.Dark, c, cfg);
+    var app: MsgApp = msg_app_new();
+    const _n: u64 = settle.render(Msg, MsgApp, ^r, ^app, draw_basic_wrap, 0);
+    // Truecolor / TermVersion events decode but change no capability in the
+    // port (P9.2 deviation: caps.apply_event lands with P12.4).
+    const r1: Option(u32) = settle.route_event(Msg, ^r, esc.Event.Truecolor);
+    match r1 {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+    const r2: Option(u32) = settle.route_event(Msg, ^r, esc.Event.TermVersion(esc.TermKind.Kitty, 0, 40, 0));
+    match r2 {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+    a.assert(r.host.caps.color == th.ColorDepth.Mono);
+    a.assert(r.host.caps.glyphs == sc.Glyphs.Ascii);
+    a.assert(r.host.grid.glyph_mode() == sc.Glyphs.Ascii);
+}
+
+// ---- 11. drain_rx_batch bounds, FIFO order, quit ----------------------------------------------------
+
+struct DrainApp {
+    pub count: u64,
+    pub sum: u64,
+    pub expected: u64,
+    pub order_ok: bool,
+    pub quit_at: u64,
+}
+
+fn drain_app_new() -> DrainApp {
+    return DrainApp { count: 0, sum: 0, expected: 1, order_ok: true, quit_at: 0 };
+}
+
+fn drain_on(app: ^DrainApp, m: u64) -> rt.Action {
+    if m != app.expected {
+        app.order_ok = false;
+    }
+    app.expected = app.expected + 1;
+    app.count = app.count + 1;
+    app.sum = app.sum + m;
+    if app.quit_at != 0 && m == app.quit_at {
+        return rt.Action.Quit;
+    }
+    return rt.Action.Redraw;
+}
+
+fn drain_none_on(app: ^DrainApp, m: u64) -> rt.Action {
+    if m != app.expected {
+        app.order_ok = false;
+    }
+    app.expected = app.expected + 1;
+    app.count = app.count + 1;
+    app.sum = app.sum + m;
+    return rt.Action.None;
+}
+
+test "rt parity: drain rx batch bounds FIFO order and quit" {
+    var r: rt.Runtime(u64) = rt.Runtime(u64).new(20, 4, tok.Theme.Dark, caps(), rt.RunConfig.new());
+    var i: u64 = 1;
+    while i <= 10 {
+        r.enqueue(i);
+        i = i + 1;
+    }
+    var app: DrainApp = drain_app_new();
+    const d1: (bool, bool) = settle.drain_rx_batch(u64, DrainApp, ^r, ^app, drain_on, 4);
+    a.assert(!d1.0);
+    a.assert(d1.1);
+    a.assert(app.count == 4);
+    a.assert(app.sum == 10);
+    a.assert(app.expected == 5);
+    a.assert(app.order_ok);
+    a.assert(r.queue_len() == 6);
+    const d2: (bool, bool) = settle.drain_rx_batch(u64, DrainApp, ^r, ^app, drain_on, 4);
+    a.assert(!d2.0);
+    a.assert(d2.1);
+    a.assert(app.count == 8);
+    a.assert(app.sum == 36);
+    a.assert(app.expected == 9);
+    a.assert(r.queue_len() == 2);
+    // Fewer than max_batch remain: drains to empty.
+    const d3: (bool, bool) = settle.drain_rx_batch(u64, DrainApp, ^r, ^app, drain_on, 4);
+    a.assert(!d3.0);
+    a.assert(d3.1);
+    a.assert(app.count == 10);
+    a.assert(app.sum == 55);
+    a.assert(app.expected == 11);
+    a.assert(r.queue_len() == 0);
+    const d4: (bool, bool) = settle.drain_rx_batch(u64, DrainApp, ^r, ^app, drain_on, 4);
+    a.assert(!d4.0);
+    a.assert(!d4.1);
+    a.assert(app.count == 10);
+
+    // Action.None does not set dirty.
+    var app2: DrainApp = drain_app_new();
+    app2.expected = 11;
+    r.enqueue(11);
+    r.enqueue(12);
+    const d5: (bool, bool) = settle.drain_rx_batch(u64, DrainApp, ^r, ^app2, drain_none_on, 4);
+    a.assert(!d5.0);
+    a.assert(!d5.1);
+    a.assert(app2.count == 2);
+    a.assert(app2.sum == 23);
+    a.assert(app2.expected == 13);
+    a.assert(app2.order_ok);
+
+    // Quit stops early with the rest still queued.
+    var r2: rt.Runtime(u64) = rt.Runtime(u64).new(20, 4, tok.Theme.Dark, caps(), rt.RunConfig.new());
+    var j: u64 = 1;
+    while j <= 5 {
+        r2.enqueue(j);
+        j = j + 1;
+    }
+    var app3: DrainApp = drain_app_new();
+    app3.quit_at = 2;
+    const d6: (bool, bool) = settle.drain_rx_batch(u64, DrainApp, ^r2, ^app3, drain_on, 8);
+    a.assert(d6.0);
+    a.assert(d6.1);
+    a.assert(app3.count == 2);
+    a.assert(app3.sum == 3);
+    a.assert(app3.expected == 3);
+    a.assert(app3.order_ok);
+    a.assert(r2.queue_len() == 3);
+}
+
+// ---- 12. message lookup bounds checked + empty-table dispatch ------------------------------------------
+
+struct QApp {
+    pub on_calls: u64,
+    pub evt_calls: u64,
+}
+
+fn q_app_new() -> QApp {
+    return QApp { on_calls: 0, evt_calls: 0 };
+}
+
+fn q_on(app: ^QApp, m: u32) -> rt.Action {
+    app.on_calls = app.on_calls + 1;
+    return rt.Action.Redraw;
+}
+
+fn q_evt(app: ^QApp, ev: esc.Event) -> rt.Action {
+    app.evt_calls = app.evt_calls + 1;
+    return rt.Action.None;
+}
+
+fn draw_btn7(v: ^view.View(u32)) -> void {
+    const g: view.Group = v.open_col_keyed("root", sty.Box.fill());
+    leaves.button(u32, v, "a", "A", 7, leaves.button_options());
+    const _e: view.ViewErr = v.end(g);
+}
+
+fn draw_btn7_wrap(app: ^QApp, v: ^view.View(u32)) -> void {
+    draw_btn7(v);
+}
+
+test "rt parity: message lookup bounds checked and empty table dispatch" {
+    var r: rt.Runtime(u32) = rt.Runtime(u32).new(20, 4, tok.Theme.Dark, caps(), rt.RunConfig.new());
+    var app: QApp = q_app_new();
+    const _n: u64 = settle.render(u32, QApp, ^r, ^app, draw_btn7_wrap, 1);
+    match r.msg_at(0) {
+        Option.Some(m) => {
+            a.assert(m == 7);
+        }
+        Option.None => {
+            a.assert(false);
+        }
+    }
+    match r.msg_at(1) {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+    match r.msg_at(999) {
+        Option.None => {}
+        Option.Some(_) => {
+            a.assert(false);
+        }
+    }
+    const enter: esc.Event = esc.Event.Key(keys.KEY_ENTER, 0, esc.KEY_PRESS, keys.KEY_ENTER, Option.None);
+    const re: Option(u32) = settle.route_event(u32, ^r, enter);
+    match re {
+        Option.Some(ix) => {
+            a.assert(ix == 0);
+        }
+        Option.None => {
+            a.assert(false);
+        }
+    }
+    a.assert(!r.host.layout_dirty);
+
+    // With the message table cleared, dispatch routes but calls no callback.
+    r.view.msgs.clear();
+    var evs: vec.Vec(esc.Event) = vec.Vec(esc.Event).new();
+    evs.push(enter);
+    const quit: bool = settle.dispatch_events(u32, QApp, ^r, ^app, &evs, 0, draw_btn7_wrap, q_on, q_evt);
+    a.assert(!quit);
+    a.assert(app.on_calls == 0);
+    a.assert(app.evt_calls == 0);
+}

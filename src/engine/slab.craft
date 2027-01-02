@@ -1,0 +1,501 @@
+// slab.craft — whole-cell integer retained-frame slab collections for the tui
+// engine (`Decl`, `Laid`, `NodeKind`, `RichSpan`, `Hit`, ...).
+//
+// Port of the upstream tui/engine/slab (410 lines).
+//
+// Every collection is kept across frames and cleared in place via `.clear()`
+// so warm rebuilds perform zero heap allocations. Craft's `vec.Vec(T)` maps
+// cleanly onto Upstream's `Vec<T>`: `clear()` sets len to 0 but keeps capacity,
+// and `capacity()` is observable, so the warm-frame contract is directly
+// checkable (see demos/p1_slab.craft).
+//
+// Port notes (Upstream -> Craft):
+//   * Upstream's `@derive(std.Eq, std.Show, Copy)` becomes `derive.derive_eq`
+//     (+ `derive.derive_format` where every field type has a Format impl);
+//     plain value types are Copy in Craft already. Structs containing `Id`
+//     (CanvasSlot/InputSlot/ScrollSlot/Hit) derive Eq only: `Id` has no
+//     Format impl in src/id.craft.
+//   * Upstream's `str` growable text buffers (`Decl.text`, `Decl.link_text`)
+//     become `str.String` (std/str.craft), whose `clear()` also keeps
+//     capacity. `Decl.text` offsets index the UTF-8 bytes via
+//     `String.as_bytes()` (Upstream indexes the same byte string).
+//   * Upstream field defaults (`= []`, `= 0`, `= NO_NODE`, ...) are spelled
+//     out explicitly in `Decl.new` / `Laid.new` because Craft struct
+//     literals must list every field.
+//   * Upstream's `u64` collection lengths/indices become Craft `usize`
+//     (`Vec.len` is usize); `Decl.len` keeps Upstream's `u64` return shape.
+//   * Upstream's `Laid.width_method: ui.tokens.WidthMethod` was deferred past
+//     P1.4 (the enum did not exist yet); P4.2 fulfils the TODO now that P3.1
+//     landed: `pub width_method: meas.WidthMethod`, default `.Unicode`
+//     (the upstream `slab` default). The runtime assigns it per frame like
+//     Upstream's `rt.laid.width_method = rt.caps.width_method` (P9).
+//   * Index access: Upstream indexes `Vec` directly (panics out of bounds).
+//     Craft `Vec.get`/`Vec.at` trap / return None out of bounds, which is
+//     the Craft-safe equivalent; `Decl.node_pad_sides` keeps Upstream's
+//     out-of-bounds-means-zero contract explicitly.
+
+use derive = include(std/derive.craft);
+use vec = include(std/vec.craft);
+use text = include(std/str.craft);
+use nid = include(../id.craft);
+use sty = include(../style.craft);
+use packed = include(./packed.craft);
+use area = include(../../tokens/src/area.craft);
+use meas = include(../../tokens/src/measure.craft);
+
+// ---- sentinels and constants --------------------------------------------------
+
+/// Sentinel index for a missing parent, child, or sibling (`u32.MAX`).
+pub const NO_NODE: u32 = 0xFFFF_FFFF;
+
+/// Sentinel index when a node has no attached message.
+pub const NO_MSG: i32 = -1;
+
+/// Per-node focus and interaction bitflags stored in `Decl.focus_flags`.
+pub const FOCUS_CAN: u8 = 1;
+pub const FOCUS_DISABLED: u8 = 2;
+pub const FOCUS_SELECTED: u8 = 4;
+pub const FOCUS_HOVERED: u8 = 8;
+pub const FOCUS_ACTIVE: u8 = 16;
+pub const FOCUS_TRAP: u8 = 32;
+pub const FOCUS_PRIMARY: u8 = 64;
+pub const FOCUS_COLLAPSED: u8 = 128;
+
+/// Maximum tree depth walked by layout, hit testing, painting, and focus
+/// traversal.
+pub const MAX_TREE_DEPTH: u64 = 128;
+
+/// Discriminant for every node in `Decl`.
+pub enum NodeKind {
+    Box,
+    Row,
+    Col,
+    Text,
+    RichText,
+    Spacer,
+    Divider,
+    DividerV,
+    Button,
+    Badge,
+    Progress,
+    Scroll,
+    Overlay,
+    Canvas,
+    Input,
+}
+
+// ---- span / slot records ------------------------------------------------------
+
+/// One inline styled byte slice (`size_of == 16`, `align_of == 4`).
+/// `off` is an absolute byte offset into `Decl.text` for `RichText` nodes,
+/// and a display-text-relative byte offset for `Input` spans (attached via
+/// `View.input_span`, task P8.3).
+pub struct RichSpan {
+    pub off: u32,
+    pub len: u32,
+    pub fg: u32,
+    pub bg: u32,
+}
+derive.derive_eq(RichSpan);
+derive.derive_format(RichSpan);
+
+/// Sparse OSC 8 hyperlink URL range in `Decl.link_text` attached to
+/// `Decl.spans[span]`. Kept outside `RichSpan` and `Decl.text` so `RichSpan`
+/// stays 16 B, rich span text stays contiguous, and unlinked frames allocate
+/// nothing.
+pub struct SpanLink {
+    pub span: u32,
+    pub off: u32,
+    pub len: u32,
+}
+derive.derive_eq(SpanLink);
+
+/// Recorded `Canvas` box for direct `terminal.Grid` painting after layout.
+pub struct CanvasSlot {
+    pub id: nid.Id,
+    pub node: u32,
+    pub tag: u32,
+}
+derive.derive_eq(CanvasSlot);
+
+/// Recorded `Input` metadata (cursor offset and scroll) for focused hardware
+/// cursor placement.
+pub struct InputSlot {
+    pub id: nid.Id,
+    pub node: u32,
+    pub cursor_col: u32,
+    pub cursor_row: u32,
+    pub scroll_x: u32,
+    pub scroll_y: u32,
+    pub multiline: bool,
+    pub is_placeholder: bool,
+}
+derive.derive_eq(InputSlot);
+
+/// Recorded `Scroll` viewport offset.
+pub struct ScrollSlot {
+    pub id: nid.Id,
+    pub node: u32,
+    pub offset_y: u32,
+    pub offset_x: u32,
+    pub scrollbar: bool,
+}
+derive.derive_eq(ScrollSlot);
+
+/// Recorded `Overlay` anchoring, backdrop dimming, and outside-click dispatch
+/// slot.
+pub struct OverlaySlot {
+    pub node: u32,
+    pub anchor: u8,
+    pub backdrop_alpha: u8,
+    pub offset_x: i16,
+    pub offset_y: i16,
+    pub backdrop_msg_idx: i32,
+}
+derive.derive_eq(OverlaySlot);
+
+// ---- Decl ----------------------------------------------------------------------
+
+/// Phase-1 flat SoA frame declaration.
+/// `aux_color` holds a raw packed secondary color (`border_color` for
+/// containers, buttons, and inputs, `track_color` for `Progress`, `0`
+/// elsewhere). `slot` holds the index into `scrolls`/`inputs`/`canvases`/
+/// `overlays` (or `permille` for `Progress`). `span_attr` holds `ATTR_*`
+/// masks parallel to `spans` so `RichSpan` stays 16 B. `pad_sides` packs
+/// `(top << 24) | (right << 16) | (bottom << 8) | left` directly (full
+/// `0..=255` range).
+pub struct Decl {
+    pub id: vec.Vec(nid.Id),
+    pub kind: vec.Vec(NodeKind),
+    pub parent: vec.Vec(u32),
+    pub first_child: vec.Vec(u32),
+    pub last_child: vec.Vec(u32),
+    pub next_sibling: vec.Vec(u32),
+    pub style: vec.Vec(packed.TuiStyle),
+    pub w: vec.Vec(sty.Sizing),
+    pub h: vec.Vec(sty.Sizing),
+    pub min_w: vec.Vec(u16),
+    pub max_w: vec.Vec(u16),
+    pub min_h: vec.Vec(u16),
+    pub max_h: vec.Vec(u16),
+    pub text_off: vec.Vec(u32),
+    pub text_len: vec.Vec(u32),
+    pub span_off: vec.Vec(u32),
+    pub span_len: vec.Vec(u32),
+    pub aux_color: vec.Vec(u32),
+    pub slot: vec.Vec(u32),
+    pub msg_idx: vec.Vec(i32),
+    pub hover_msg_idx: vec.Vec(i32),
+    pub pad_sides: vec.Vec(u32),
+    pub focus_flags: vec.Vec(u8),
+    pub text: text.String,
+    pub spans: vec.Vec(RichSpan),
+    pub span_attr: vec.Vec(u16),
+    pub link_text: text.String,
+    /// Entries are ascending by `span` with UTF-8-aligned `off..off+len`
+    /// into `link_text`.
+    pub span_links: vec.Vec(SpanLink),
+    pub canvases: vec.Vec(CanvasSlot),
+    pub active_canvas_slot: u32,
+    pub inputs: vec.Vec(InputSlot),
+    pub scrolls: vec.Vec(ScrollSlot),
+    pub overlays: vec.Vec(OverlaySlot),
+}
+
+/// Computes initial `Decl.text` byte capacity for `cap` nodes without
+/// overflowing `u64` (Upstream: `saturating_mul(cap, 32)`).
+fn decl_text_cap(cap: u64) -> u64 {
+    if cap == 0 {
+        return 256;
+    }
+    if cap > 0x07FF_FFFF_FFFF_FFFF {
+        return 0xFFFF_FFFF_FFFF_FFFF;
+    }
+    return cap * 32;
+}
+
+/// Allocates an empty `Decl` with room for `cap` nodes (and `cap * 32` text
+/// bytes, saturating).
+pub fn Decl.new(cap: u64) -> Decl {
+    const text_cap: u64 = decl_text_cap(cap);
+    const sub: u64 = if cap < 16 { 16 } else { cap / 4 };
+    return Decl {
+        id: vec.Vec(nid.Id).with_capacity(cap as usize),
+        kind: vec.Vec(NodeKind).with_capacity(cap as usize),
+        parent: vec.Vec(u32).with_capacity(cap as usize),
+        first_child: vec.Vec(u32).with_capacity(cap as usize),
+        last_child: vec.Vec(u32).with_capacity(cap as usize),
+        next_sibling: vec.Vec(u32).with_capacity(cap as usize),
+        style: vec.Vec(packed.TuiStyle).with_capacity(cap as usize),
+        w: vec.Vec(sty.Sizing).with_capacity(cap as usize),
+        h: vec.Vec(sty.Sizing).with_capacity(cap as usize),
+        min_w: vec.Vec(u16).with_capacity(cap as usize),
+        max_w: vec.Vec(u16).with_capacity(cap as usize),
+        min_h: vec.Vec(u16).with_capacity(cap as usize),
+        max_h: vec.Vec(u16).with_capacity(cap as usize),
+        text_off: vec.Vec(u32).with_capacity(cap as usize),
+        text_len: vec.Vec(u32).with_capacity(cap as usize),
+        span_off: vec.Vec(u32).with_capacity(cap as usize),
+        span_len: vec.Vec(u32).with_capacity(cap as usize),
+        aux_color: vec.Vec(u32).with_capacity(cap as usize),
+        slot: vec.Vec(u32).with_capacity(cap as usize),
+        msg_idx: vec.Vec(i32).with_capacity(cap as usize),
+        hover_msg_idx: vec.Vec(i32).with_capacity(cap as usize),
+        pad_sides: vec.Vec(u32).with_capacity(cap as usize),
+        focus_flags: vec.Vec(u8).with_capacity(cap as usize),
+        text: text.String.with_capacity(text_cap as usize),
+        spans: vec.Vec(RichSpan).with_capacity(sub as usize),
+        span_attr: vec.Vec(u16).with_capacity(sub as usize),
+        link_text: text.String.new(),
+        span_links: vec.Vec(SpanLink).new(),
+        canvases: vec.Vec(CanvasSlot).with_capacity(8),
+        active_canvas_slot: NO_NODE,
+        inputs: vec.Vec(InputSlot).with_capacity(8),
+        scrolls: vec.Vec(ScrollSlot).with_capacity(8),
+        overlays: vec.Vec(OverlaySlot).with_capacity(8),
+    };
+}
+
+/// Number of declared nodes in this frame.
+pub fn Decl.len(self: ref(Decl)) -> u64 {
+    return self.kind.len() as u64;
+}
+
+/// Clears every column while keeping allocated capacity (zero heap
+/// allocations).
+pub fn Decl.clear(self: ^Decl) {
+    self.id.clear();
+    self.kind.clear();
+    self.parent.clear();
+    self.first_child.clear();
+    self.last_child.clear();
+    self.next_sibling.clear();
+    self.style.clear();
+    self.w.clear();
+    self.h.clear();
+    self.min_w.clear();
+    self.max_w.clear();
+    self.min_h.clear();
+    self.max_h.clear();
+    self.text_off.clear();
+    self.text_len.clear();
+    self.span_off.clear();
+    self.span_len.clear();
+    self.aux_color.clear();
+    self.slot.clear();
+    self.msg_idx.clear();
+    self.hover_msg_idx.clear();
+    self.pad_sides.clear();
+    self.focus_flags.clear();
+    self.text.clear();
+    self.spans.clear();
+    self.span_attr.clear();
+    self.link_text.clear();
+    self.span_links.clear();
+    self.canvases.clear();
+    self.active_canvas_slot = NO_NODE;
+    self.inputs.clear();
+    self.scrolls.clear();
+    self.overlays.clear();
+}
+
+/// Resolves node `i`'s `(top, right, bottom, left)` padding in cells, or
+/// `(0, 0, 0, 0)` when `i` is out of bounds.
+pub fn Decl.node_pad_sides(self: ref(Decl), i: usize) -> (u8, u8, u8, u8) {
+    if i >= self.pad_sides.len() {
+        return (0, 0, 0, 0);
+    }
+    const p: u32 = self.pad_sides.get(i);
+    return (
+        ((p >> 24) & 0xff) as u8,
+        ((p >> 16) & 0xff) as u8,
+        ((p >> 8) & 0xff) as u8,
+        (p & 0xff) as u8,
+    );
+}
+
+/// Finds the first node index matching `target`, or `NO_NODE`.
+pub fn Decl.find(self: ref(Decl), target: nid.Id) -> u32 {
+    if nid.Id.is_none(target) {
+        return NO_NODE;
+    }
+    var i: usize = 0;
+    while i < self.id.len() {
+        if self.id.get(i) == target {
+            return i as u32;
+        }
+        i = i + 1;
+    }
+    return NO_NODE;
+}
+
+// ---- Laid ----------------------------------------------------------------------
+
+/// Phase-2 whole-cell layout output, parallel to `Decl`. `width_method`
+/// selects the token width/cluster model for text measurement (assigned per
+/// frame by the runtime; Upstream's `Laid.width_method`).
+pub struct Laid {
+    pub rect: vec.Vec(area.Area),
+    pub inner: vec.Vec(area.Area),
+    pub pos_x: vec.Vec(i64),
+    pub pos_y: vec.Vec(i64),
+    pub in_x: vec.Vec(i64),
+    pub in_y: vec.Vec(i64),
+    pub pref_w: vec.Vec(u16),
+    pub pref_h: vec.Vec(u16),
+    pub content_w: vec.Vec(u64),
+    pub content_h: vec.Vec(u64),
+    pub main_sz: vec.Vec(u64),
+    pub main_frozen: vec.Vec(u8),
+    pub scroll_bar: vec.Vec(u8),
+    pub w_dep_h: vec.Vec(u8),
+    pub base_pref_w: vec.Vec(u16),
+    pub rem_node: vec.Vec(u32),
+    pub rem_val: vec.Vec(u64),
+    pub rem_ord: vec.Vec(u32),
+    pub probe_keys: vec.Vec(u64),
+    pub probe_vals: vec.Vec(u64),
+    pub probe_gens: vec.Vec(u32),
+    pub overlays: vec.Vec(u32),
+    pub ov_stack: vec.Vec(u32),
+    pub cols: u16,
+    pub rows: u16,
+    pub place_visits: u64,
+    pub probe_gen: u32,
+    pub probe_len: u64,
+    pub probe_on: bool,
+    pub probe_truncated: bool,
+    pub reprobe_steps: u64,
+    pub width_method: meas.WidthMethod,
+}
+
+/// Allocates an empty `Laid` buffer with room for `cap` nodes.
+pub fn Laid.new(cap: u64) -> Laid {
+    return Laid {
+        rect: vec.Vec(area.Area).with_capacity(cap as usize),
+        inner: vec.Vec(area.Area).with_capacity(cap as usize),
+        pos_x: vec.Vec(i64).with_capacity(cap as usize),
+        pos_y: vec.Vec(i64).with_capacity(cap as usize),
+        in_x: vec.Vec(i64).with_capacity(cap as usize),
+        in_y: vec.Vec(i64).with_capacity(cap as usize),
+        pref_w: vec.Vec(u16).with_capacity(cap as usize),
+        pref_h: vec.Vec(u16).with_capacity(cap as usize),
+        content_w: vec.Vec(u64).with_capacity(cap as usize),
+        content_h: vec.Vec(u64).with_capacity(cap as usize),
+        main_sz: vec.Vec(u64).with_capacity(cap as usize),
+        main_frozen: vec.Vec(u8).with_capacity(cap as usize),
+        scroll_bar: vec.Vec(u8).with_capacity(cap as usize),
+        w_dep_h: vec.Vec(u8).with_capacity(cap as usize),
+        base_pref_w: vec.Vec(u16).with_capacity(cap as usize),
+        rem_node: vec.Vec(u32).with_capacity(cap as usize),
+        rem_val: vec.Vec(u64).with_capacity(cap as usize),
+        rem_ord: vec.Vec(u32).with_capacity(cap as usize),
+        probe_keys: vec.Vec(u64).new(),
+        probe_vals: vec.Vec(u64).new(),
+        probe_gens: vec.Vec(u32).new(),
+        overlays: vec.Vec(u32).with_capacity(8),
+        ov_stack: vec.Vec(u32).new(),
+        cols: 0,
+        rows: 0,
+        place_visits: 0,
+        probe_gen: 1,
+        probe_len: 0,
+        probe_on: false,
+        probe_truncated: false,
+        reprobe_steps: 0,
+        width_method: meas.WidthMethod.Unicode,
+    };
+}
+
+fn laid_clear_nodes(l: ^Laid) {
+    l.rect.clear();
+    l.inner.clear();
+    l.pos_x.clear();
+    l.pos_y.clear();
+    l.in_x.clear();
+    l.in_y.clear();
+    l.pref_w.clear();
+    l.pref_h.clear();
+    l.content_w.clear();
+    l.content_h.clear();
+    l.main_sz.clear();
+    l.main_frozen.clear();
+    l.scroll_bar.clear();
+    l.w_dep_h.clear();
+    l.base_pref_w.clear();
+    l.rem_node.clear();
+    l.rem_val.clear();
+    l.rem_ord.clear();
+    l.overlays.clear();
+    l.ov_stack.clear();
+    l.place_visits = 0;
+}
+
+/// Invalidates `Laid`'s probe memo for a new frame while retaining its
+/// backing table.
+fn laid_reset_probe_memo(l: ^Laid) {
+    if l.probe_gen == 0xFFFF_FFFF {
+        var i: usize = 0;
+        while i < l.probe_gens.len() {
+            l.probe_gens.set(i, 0);
+            i = i + 1;
+        }
+        l.probe_gen = 1;
+    } else {
+        l.probe_gen = l.probe_gen + 1;
+    }
+    l.probe_len = 0;
+    l.probe_on = false;
+    l.probe_truncated = false;
+    l.reprobe_steps = 0;
+}
+
+/// Clears `Laid` while keeping capacity and probe-memo backing storage
+/// (zero heap allocations).
+pub fn Laid.clear(self: ^Laid) {
+    laid_clear_nodes(self);
+    laid_reset_probe_memo(self);
+}
+
+/// Resizes `Laid` to `n` zeroed entries while keeping capacity on warm
+/// frames.
+pub fn Laid.prepare(self: ^Laid, n: u64, cols: u16, rows: u16) {
+    laid_clear_nodes(self);
+    laid_reset_probe_memo(self);
+    self.rem_node.reserve(n as usize);
+    self.rem_val.reserve(n as usize);
+    self.rem_ord.reserve(n as usize);
+    self.cols = cols;
+    self.rows = rows;
+    const z: area.Area = area.Area.zero();
+    var i: u64 = 0;
+    while i < n {
+        self.rect.push(z);
+        self.inner.push(z);
+        self.pos_x.push(0);
+        self.pos_y.push(0);
+        self.in_x.push(0);
+        self.in_y.push(0);
+        self.pref_w.push(0);
+        self.pref_h.push(0);
+        self.content_w.push(0);
+        self.content_h.push(0);
+        self.main_sz.push(0);
+        self.main_frozen.push(0);
+        self.scroll_bar.push(0);
+        self.w_dep_h.push(0);
+        self.base_pref_w.push(0);
+        i = i + 1;
+    }
+}
+
+// ---- Hit ------------------------------------------------------------------------
+
+/// Pointer hit-test result.
+pub struct Hit {
+    pub node: u32,
+    pub id: nid.Id,
+    pub local_x: u16,
+    pub local_y: u16,
+}
+derive.derive_eq(Hit);

@@ -1,0 +1,225 @@
+// theme.craft — port of the upstream ui/tokens/theme.
+// Semantic surface (Tone) and ink (Ink) theme tables for dark and light modes,
+// designed in OKLCH and stored per terminal colour depth.
+
+use derive = include(std/derive.craft);
+
+// Surface roles, darkest to most raised in the dark theme. Inherit paints nothing.
+pub enum Tone {
+    Inherit,
+    Sunken,
+    Base,
+    Raised,
+    Overlay,
+    Selected,
+}
+
+// Code token roles. Each borrows an ink's colour, never a new one.
+pub enum Tok {
+    Plain,
+    Keyword,
+    Type,
+    Literal,
+    Str,
+    Comment,
+}
+
+// Text treatments: the theme decides colour, weight and slant per role.
+pub enum Ink {
+    Title,
+    Text,
+    Quiet,
+    Faint,
+    Accent,
+    Link,
+    Ok,
+    Warn,
+    Danger,
+    Code(Tok),
+}
+derive.derive_eq(Ink);
+
+// An ink with only the terminal's 16 colours: default, dimmed (SGR 2), or ANSI colour n.
+pub enum Pen16 {
+    Default,
+    Dim,
+    Ansi(u8, bool),
+}
+derive.derive_eq(Pen16);
+
+// One surface, designed in OKLCH and stored with the colour each terminal depth draws.
+pub struct ToneRow {
+    pub l: f32,
+    pub c: f32,
+    pub h: f32,
+    pub rgb: u32,
+    pub c256: u8,
+}
+
+// One ink, with its columns as for ToneRow plus weight and slant every depth draws.
+pub struct InkRow {
+    pub l: f32,
+    pub c: f32,
+    pub h: f32,
+    pub rgb: u32,
+    pub c256: u8,
+    pub c16: Pen16,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+pub enum Theme {
+    Dark,
+    Light,
+}
+
+pub fn DARK_TONES() -> [5]ToneRow {
+    return [
+    ToneRow { l: 0.148, c: 0.010, h: 255.0, rgb: 0x080b0f, c256: 232 },
+    ToneRow { l: 0.180, c: 0.010, h: 255.0, rgb: 0x0f1216, c256: 233 },
+    ToneRow { l: 0.212, c: 0.011, h: 255.0, rgb: 0x15191e, c256: 234 },
+    ToneRow { l: 0.245, c: 0.012, h: 255.0, rgb: 0x1d2126, c256: 235 },
+    ToneRow { l: 0.278, c: 0.016, h: 255.0, rgb: 0x232930, c256: 236 },
+    ];
+}
+
+pub fn DARK_INKS() -> [8]InkRow {
+    return [
+    InkRow { l: 0.910, c: 0.008, h: 255.0, rgb: 0xdee2e7, c256: 254, c16: Pen16.Default, bold: false, italic: false },
+    InkRow { l: 0.700, c: 0.012, h: 255.0, rgb: 0x9a9fa6, c256: 247, c16: Pen16.Dim, bold: false, italic: false },
+    InkRow { l: 0.570, c: 0.012, h: 255.0, rgb: 0x73787f, c256: 244, c16: Pen16.Dim, bold: false, italic: false },
+    InkRow { l: 0.720, c: 0.130, h: 55.0, rgb: 0xe8a33d, c256: 172, c16: Pen16.Ansi(3, false), bold: false, italic: false },
+    InkRow { l: 0.780, c: 0.085, h: 255.0, rgb: 0x93baed, c256: 110, c16: Pen16.Ansi(4, false), bold: false, italic: false },
+    InkRow { l: 0.780, c: 0.120, h: 150.0, rgb: 0x7ccd8e, c256: 114, c16: Pen16.Ansi(2, true), bold: false, italic: false },
+    InkRow { l: 0.780, c: 0.120, h: 80.0, rgb: 0xe0ae57, c256: 179, c16: Pen16.Ansi(3, true), bold: false, italic: false },
+    InkRow { l: 0.780, c: 0.120, h: 25.0, rgb: 0xfb9890, c256: 210, c16: Pen16.Ansi(1, true), bold: false, italic: false },
+    ];
+}
+
+pub fn LIGHT_TONES() -> [5]ToneRow {
+    return [
+    ToneRow { l: 1.000, c: 0.000, h: 255.0, rgb: 0xffffff, c256: 231 },
+    ToneRow { l: 0.975, c: 0.006, h: 255.0, rgb: 0xf4f7fb, c256: 255 },
+    ToneRow { l: 0.950, c: 0.008, h: 255.0, rgb: 0xebeff4, c256: 254 },
+    ToneRow { l: 0.925, c: 0.010, h: 255.0, rgb: 0xe2e7ed, c256: 253 },
+    ToneRow { l: 0.890, c: 0.016, h: 255.0, rgb: 0xd4dbe5, c256: 252 },
+    ];
+}
+
+pub fn LIGHT_INKS() -> [8]InkRow {
+    return [
+    InkRow { l: 0.250, c: 0.012, h: 255.0, rgb: 0x1e2227, c256: 235, c16: Pen16.Default, bold: false, italic: false },
+    InkRow { l: 0.440, c: 0.012, h: 255.0, rgb: 0x4e5359, c256: 239, c16: Pen16.Dim, bold: false, italic: false },
+    InkRow { l: 0.570, c: 0.012, h: 255.0, rgb: 0x73787f, c256: 242, c16: Pen16.Dim, bold: false, italic: false },
+    InkRow { l: 0.500, c: 0.130, h: 55.0, rgb: 0xb45309, c256: 130, c16: Pen16.Ansi(3, false), bold: false, italic: false },
+    InkRow { l: 0.480, c: 0.130, h: 255.0, rgb: 0x215da5, c256: 24, c16: Pen16.Ansi(4, false), bold: false, italic: false },
+    InkRow { l: 0.470, c: 0.110, h: 150.0, rgb: 0x206b38, c256: 22, c16: Pen16.Ansi(2, true), bold: false, italic: false },
+    InkRow { l: 0.470, c: 0.100, h: 70.0, rgb: 0x7e4f04, c256: 58, c16: Pen16.Ansi(3, true), bold: false, italic: false },
+    InkRow { l: 0.470, c: 0.110, h: 25.0, rgb: 0x8e3e3a, c256: 124, c16: Pen16.Ansi(1, true), bold: false, italic: false },
+    ];
+}
+
+// The ink a token borrows its colour from.
+pub fn Tok.ink(t: Tok) -> Ink {
+    return match t {
+        Tok.Plain => Ink.Text,
+        Tok.Keyword => Ink.Link,
+        Tok.Type => Ink.Link,
+        Tok.Literal => Ink.Warn,
+        Tok.Str => Ink.Ok,
+        Tok.Comment => Ink.Quiet,
+    };
+}
+
+pub const TONE_SLOTS: [5]Tone = [Tone.Sunken, Tone.Base, Tone.Raised, Tone.Overlay, Tone.Selected];
+
+// A tone's row in DARK_TONES and LIGHT_TONES. Inherit is Base's row.
+pub fn Tone.slot(t: Tone) -> u64 {
+    return match t {
+        Tone.Sunken => 0,
+        Tone.Inherit => 1,
+        Tone.Base => 1,
+        Tone.Raised => 2,
+        Tone.Overlay => 3,
+        Tone.Selected => 4,
+    };
+}
+
+// An ink's row in DARK_INKS and LIGHT_INKS.
+pub fn Ink.row(i: Ink) -> u64 {
+    return match i {
+        Ink.Quiet => 1,
+        Ink.Faint => 2,
+        Ink.Accent => 3,
+        Ink.Link => 4,
+        Ink.Ok => 5,
+        Ink.Warn => 6,
+        Ink.Danger => 7,
+        Ink.Text => 0,
+        Ink.Title => 0,
+        Ink.Code(tok) => Ink.row(Tok.ink(tok)),
+    };
+}
+
+// The tone row for a theme; Inherit resolves to Base.
+pub fn Theme.tone(th: Theme, t: Tone) -> ToneRow {
+    const row: u64 = Tone.slot(t);
+    return match th {
+        Theme.Dark => DARK_TONES()[row as usize],
+        Theme.Light => LIGHT_TONES()[row as usize],
+    };
+}
+
+fn treated(th: Theme, base: Ink, bold: bool, italic: bool) -> InkRow {
+    const row: u64 = Ink.row(base);
+    const r: InkRow = match th {
+        Theme.Dark => DARK_INKS()[row as usize],
+        Theme.Light => LIGHT_INKS()[row as usize],
+    };
+    return InkRow { l: r.l, c: r.c, h: r.h, rgb: r.rgb, c256: r.c256, c16: r.c16, bold: bold, italic: italic };
+}
+
+// The ink row for a theme; Title is Text in bold; a code token is the ink it borrows.
+pub fn Theme.ink(th: Theme, i: Ink) -> InkRow {
+    return match i {
+        Ink.Title => treated(th, Ink.Text, true, false),
+        Ink.Code(tok) => {
+            var bold: bool = false;
+            var italic: bool = false;
+            if tok == Tok.Keyword {
+                bold = true;
+            }
+            if tok == Tok.Comment {
+                italic = true;
+            }
+            treated(th, Tok.ink(tok), bold, italic)
+        }
+        _ => treated(th, i, false, false),
+    };
+}
+
+// Color token identifier used by styled text runs.
+pub struct TokColor {
+    pub ix: u16,
+}
+derive.derive_eq(TokColor);
+
+pub const TOK_INK_TEXT: TokColor = TokColor { ix: 5 };
+pub const TOK_INK_QUIET: TokColor = TokColor { ix: 6 };
+pub const TOK_INK_FAINT: TokColor = TokColor { ix: 7 };
+pub const TOK_INK_ACCENT: TokColor = TokColor { ix: 8 };
+pub const TOK_INK_LINK: TokColor = TokColor { ix: 9 };
+pub const TOK_INK_OK: TokColor = TokColor { ix: 10 };
+pub const TOK_INK_WARN: TokColor = TokColor { ix: 11 };
+pub const TOK_INK_DANGER: TokColor = TokColor { ix: 12 };
+
+// Semantic font slot for styled text runs.
+pub enum FontSlot {
+    Ui,
+    Display,
+    Mono,
+    Numeric,
+    Serif,
+    App(u8),
+}
+derive.derive_eq(FontSlot);

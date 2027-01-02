@@ -1,0 +1,294 @@
+// theme.craft — pre-resolved semantic `Theme`, adapting the tokens theme tables
+// to a terminal colour depth.
+//
+// Port of the upstream tui/theme (121 lines) with the tiny
+// the upstream tui/color (9 lines) folded in as `to_term_style`.
+//
+// Port notes (Upstream -> Craft):
+//   * Upstream's `std.sys.ColorDepth` has no Craft equivalent, so a minimal
+//     equivalent (`Mono`, `C16`, `C256`, `Truecolor` — same variants and order
+//     as Upstream's) is defined here.
+//   * Upstream routes colours through `terminal.Color` + `pack_color` /
+//     `unpack_color`. This port keeps `PackedColor` (packages/tokens
+//     cell_bits) end-to-end: it already carries the same four lanes
+//     (default / ANSI-16 / xterm-256 / 24-bit RGB), so the intermediate
+//     `terminal.Color` enum is unnecessary. `terminal.pack_color` is the
+//     identity on those lanes.
+//   * `terminal.Ground` is ported minimally: only the `follow` flag. Upstream's
+//     Ground additionally tracks the terminal's reported background (`rgb`,
+//     per-slot `tones` / `c256`, filled by `Ground.heard` via OKLCH surface
+//     stepping in the upstream terminal/color_caps). TODO(P12.4): port
+//     color_caps' heard/ground_step machinery when the terminal package
+//     deepens; until then `from_ground` honours `follow` with the
+//     no-reply-yet behaviour (theme tones as designed, `Base` defaulting).
+//   * `terminal.Look` is not ported; `Theme.from_ground` takes
+//     (mode, depth, ground) directly instead of a `Look` record.
+//   * `InkPen` already lives in src/style.craft (ported alongside the upstream style
+//     in P1.1); it is reused here rather than redefined.
+
+use color = include(../tokens/src/cell_bits.craft);
+use tokens = include(../tokens/src/theme.craft);
+use style = include(./style.craft);
+
+// ---- ColorDepth ---------------------------------------------------------------
+
+// Terminal colour capability, minimal port of Upstream's `std.sys.ColorDepth`
+// (the upstream std/sys/color). Ordered weakest to strongest, as in Upstream.
+pub enum ColorDepth {
+    Mono,
+    C16,
+    C256,
+    Truecolor,
+}
+
+// ---- Ground ---------------------------------------------------------------------
+
+// Whose colour the root surface is. Minimal port of Upstream's `terminal.Ground`:
+// only the `follow` flag is carried. See the file header for the unported
+// terminal-reported-background fields (TODO P12.4).
+pub struct Ground {
+    pub follow: bool,
+}
+
+// The default ground: the theme owns the root surface colour.
+pub fn Ground.none() -> Ground {
+    return Ground { follow: false };
+}
+
+// ---- xterm-256 palette ----------------------------------------------------------
+
+// The RGB of xterm-256 palette entry `i` (port of the private `cap_rgb` in
+// the upstream terminal/color_caps). At C256 depth Upstream resolves
+// theme colours to `Color.Rgb` of the palette entry so the encoder can
+// quantize against the active palette; the same value is kept as a packed RGB
+// here.
+fn cap_rgb(i: u32) -> u32 {
+    if i < 16 {
+        const ansi: [16]u32 = [
+            0, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0,
+            0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff,
+        ];
+        return ansi[i as usize];
+    }
+    if i < 232 {
+        const n: u32 = i - 16;
+        const r: u32 = n / 36;
+        const g: u32 = (n / 6) % 6;
+        const b: u32 = n % 6;
+        return (cap_cube(r) << 16) | (cap_cube(g) << 8) | cap_cube(b);
+    }
+    const v: u32 = 8 + 10 * (i - 232);
+    return (v << 16) | (v << 8) | v;
+}
+
+fn cap_cube(i: u32) -> u32 {
+    if i == 0 {
+        return 0;
+    }
+    return 55 + 40 * i;
+}
+
+// ---- resolution helpers -----------------------------------------------------------
+
+// One surface at `(mode, depth)` on `ground`. Mirrors Upstream's `theme_tone` +
+// `terminal.tone_color` / `ground_tone` with the ground-follow no-reply path.
+fn tone_at(mode: tokens.Theme, depth: ColorDepth, t: tokens.Tone, ground: Ground) -> color.PackedColor {
+    if ground_follows(ground) {
+        // On a following ground, `Base` (slot 1) is the terminal's own
+        // background: drawn as the default colour, never as a copy of it.
+        // C16/Mono grounds collapse every surface to the default colour.
+        const slot: u64 = tokens.Tone.slot(t);
+        if slot == 1 || depth == ColorDepth.C16 || depth == ColorDepth.Mono {
+            return color.PackedColor.default();
+        }
+        // TODO(P12.4): when the terminal has reported its background, Upstream
+        // uses `ground.tones[slot]` here; not ported yet.
+    }
+    const row: tokens.ToneRow = tokens.Theme.tone(mode, t);
+    return match depth {
+        ColorDepth.Truecolor => { color.PackedColor.hex(row.rgb) }
+        ColorDepth.C256 => { color.PackedColor.hex(cap_rgb(row.c256 as u32)) }
+        ColorDepth.C16 => { color.PackedColor.default() }
+        ColorDepth.Mono => { color.PackedColor.default() }
+    };
+}
+
+fn ground_follows(ground: Ground) -> bool {
+    return ground.follow;
+}
+
+// One ink at `(mode, depth)` with no caller flags. Mirrors Upstream's
+// `theme_ink` + `terminal.ink_pen` with `flags = 0`: bold/italic come from the
+// tokens row (Title is bold Text; Keyword/Comment code tokens), and at C16 /
+// Mono the row's 16-colour pen decides ANSI index vs default + dim/bold.
+fn ink_pen_at(mode: tokens.Theme, depth: ColorDepth, ink: tokens.Ink) -> style.InkPen {
+    const row: tokens.InkRow = tokens.Theme.ink(mode, ink);
+    var bits: u16 = 0;
+    if row.bold {
+        bits = bits | color.ATTR_BOLD;
+    }
+    if row.italic {
+        bits = bits | color.ATTR_ITALIC;
+    }
+    var fg: color.PackedColor = color.PackedColor.default();
+    match depth {
+        ColorDepth.Truecolor => {
+            fg = color.PackedColor.hex(row.rgb);
+        }
+        ColorDepth.C256 => {
+            fg = color.PackedColor.hex(cap_rgb(row.c256 as u32));
+        }
+        ColorDepth.C16 => {
+            match row.c16 {
+                tokens.Pen16.Default => {
+                    fg = color.PackedColor.default();
+                }
+                tokens.Pen16.Dim => {
+                    fg = color.PackedColor.default();
+                    bits = bits | color.ATTR_DIM;
+                }
+                tokens.Pen16.Ansi(n, bold) => {
+                    fg = color.PackedColor.ansi(n);
+                    if bold {
+                        bits = bits | color.ATTR_BOLD;
+                    }
+                }
+            }
+        }
+        ColorDepth.Mono => {
+            match row.c16 {
+                tokens.Pen16.Default => {
+                    fg = color.PackedColor.default();
+                }
+                tokens.Pen16.Dim => {
+                    fg = color.PackedColor.default();
+                    bits = bits | color.ATTR_DIM;
+                }
+                tokens.Pen16.Ansi(_, bold) => {
+                    fg = color.PackedColor.default();
+                    if bold {
+                        bits = bits | color.ATTR_BOLD;
+                    }
+                }
+            }
+        }
+    }
+    return style.InkPen { foreground: fg, attributes: bits };
+}
+
+// ---- Theme ------------------------------------------------------------------------
+
+// Resolved semantic surface and ink colours for one
+// `(tokens.Theme, ColorDepth[, Ground])` triple. All fields are values; build
+// with `Theme.from` / `Theme.dark` / `Theme.light` / `Theme.from_ground`.
+pub struct Theme {
+    pub sunken: color.PackedColor,
+    pub base: color.PackedColor,
+    pub raised: color.PackedColor,
+    pub overlay: color.PackedColor,
+    pub selected: color.PackedColor,
+    pub text: style.InkPen,
+    pub title: style.InkPen,
+    pub quiet: style.InkPen,
+    pub faint: style.InkPen,
+    pub accent: style.InkPen,
+    pub link: style.InkPen,
+    pub ok: style.InkPen,
+    pub warn: style.InkPen,
+    pub danger: style.InkPen,
+    pub border: color.PackedColor,
+    pub border_focus: color.PackedColor,
+    pub depth: ColorDepth,
+    pub mode: tokens.Theme,
+}
+
+// Resolves all semantic surface and ink tokens for `(mode, depth, ground)`.
+pub fn Theme.from_ground(mode: tokens.Theme, depth: ColorDepth, ground: Ground) -> Theme {
+    const faint: style.InkPen = ink_pen_at(mode, depth, tokens.Ink.Faint);
+    const accent: style.InkPen = ink_pen_at(mode, depth, tokens.Ink.Accent);
+    return Theme {
+        sunken: tone_at(mode, depth, tokens.Tone.Sunken, ground),
+        base: tone_at(mode, depth, tokens.Tone.Base, ground),
+        raised: tone_at(mode, depth, tokens.Tone.Raised, ground),
+        overlay: tone_at(mode, depth, tokens.Tone.Overlay, ground),
+        selected: tone_at(mode, depth, tokens.Tone.Selected, ground),
+        text: ink_pen_at(mode, depth, tokens.Ink.Text),
+        title: ink_pen_at(mode, depth, tokens.Ink.Title),
+        quiet: ink_pen_at(mode, depth, tokens.Ink.Quiet),
+        faint: faint,
+        accent: accent,
+        link: ink_pen_at(mode, depth, tokens.Ink.Link),
+        ok: ink_pen_at(mode, depth, tokens.Ink.Ok),
+        warn: ink_pen_at(mode, depth, tokens.Ink.Warn),
+        danger: ink_pen_at(mode, depth, tokens.Ink.Danger),
+        border: faint.foreground,
+        border_focus: accent.foreground,
+        depth: depth,
+        mode: mode,
+    };
+}
+
+// Resolves all semantic surface and ink tokens for `(mode, depth)` on the
+// default (theme-owned) ground.
+pub fn Theme.from(mode: tokens.Theme, depth: ColorDepth) -> Theme {
+    return Theme.from_ground(mode, depth, Ground.none());
+}
+
+// Resolves the default dark theme for `depth`.
+pub fn Theme.dark(depth: ColorDepth) -> Theme {
+    return Theme.from(tokens.Theme.Dark, depth);
+}
+
+// Resolves the default light theme for `depth`.
+pub fn Theme.light(depth: ColorDepth) -> Theme {
+    return Theme.from(tokens.Theme.Light, depth);
+}
+
+// Resolves a `tokens.Ink` (including `Ink.Code { tok }`) from `t`'s stored
+// pens, honouring the extra attribute bits code tokens carry.
+pub fn Theme.ink(t: Theme, ink: tokens.Ink) -> style.InkPen {
+    return match ink {
+        tokens.Ink.Title => { t.title }
+        tokens.Ink.Text => { t.text }
+        tokens.Ink.Quiet => { t.quiet }
+        tokens.Ink.Faint => { t.faint }
+        tokens.Ink.Accent => { t.accent }
+        tokens.Ink.Link => { t.link }
+        tokens.Ink.Ok => { t.ok }
+        tokens.Ink.Warn => { t.warn }
+        tokens.Ink.Danger => { t.danger }
+        tokens.Ink.Code(tok) => {
+            const base: style.InkPen = Theme.ink(t, tokens.Tok.ink(tok));
+            var extra: u16 = 0;
+            if tok == tokens.Tok.Keyword { extra = extra | color.ATTR_BOLD; }
+            if tok == tokens.Tok.Comment { extra = extra | color.ATTR_ITALIC; }
+            style.InkPen { foreground: base.foreground, attributes: base.attributes | extra }
+        }
+    };
+}
+
+// Resolves a `tokens.Tone` on `t` (`Inherit` returns the default colour).
+pub fn Theme.tone(t: Theme, tone: tokens.Tone) -> color.PackedColor {
+    return match tone {
+        tokens.Tone.Inherit => { color.PackedColor.default() }
+        tokens.Tone.Sunken => { t.sunken }
+        tokens.Tone.Base => { t.base }
+        tokens.Tone.Raised => { t.raised }
+        tokens.Tone.Overlay => { t.overlay }
+        tokens.Tone.Selected => { t.selected }
+    };
+}
+
+// ---- the upstream color fold-in ----------------------------------------------------------
+
+// Port of `tui.to_term_style` (the upstream tui/color): the packed
+// fg/bg lanes plus attribute bits assembled into a `style.Style`. Upstream
+// unpacked each lane through `terminal.unpack_color`; since `PackedColor`
+// already is the lane representation here, the conversion only reassembles.
+pub fn to_term_style(foreground: color.PackedColor, background: color.PackedColor, attributes: u16) -> style.Style {
+    var s: style.Style = style.Style.plain();
+    s.foreground = foreground;
+    s.background = background;
+    s.attributes = attributes;
+    return s;
+}

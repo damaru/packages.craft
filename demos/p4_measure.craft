@@ -1,0 +1,603 @@
+// p4_measure.craft — P4.2 demo: post-order intrinsic measure pass,
+// height-for-width solver, and width-for-height scrollbar probing
+// (src/engine/measure.craft, port of the upstream engine/measure).
+//
+// Builds Decl/Laid trees (nested containers, mixed sizings, wrapped and
+// multi-line content, borders/padding, scroll and input slots), runs the
+// measure pass, and asserts measured sizes/heights against hand-computed
+// expectations, including height-for-width cases (same tree, different
+// allocated widths -> different wrapped heights) and the width-for-height
+// scrollbar reservation case. Prints PASS and exits 0, or prints FAIL lines
+// and exits non-zero.
+
+use io = include(std/io.craft);
+use meas = include(../src/engine/measure.craft);
+use slab = include(../src/engine/slab.craft);
+use sty = include(../src/style.craft);
+use packed = include(../src/engine/packed.craft);
+use met = include(../src/engine/metrics.craft);
+use nid = include(../src/id.craft);
+use vec = include(std/vec.craft);
+
+// Labelled check: prints FAIL with the description when `ok` is false.
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn opt_or(o: Option(u64), dft: u64) -> u64 {
+    match o {
+        Some(v) => {
+            return v;
+        }
+        None => {
+            return dft;
+        }
+    }
+}
+
+// ---- tree builders ----------------------------------------------------------------
+
+// Pushes one node with all per-node Decl columns filled. Returns its index.
+fn push_node(
+    d: ^slab.Decl,
+    kind: slab.NodeKind,
+    w: sty.Sizing,
+    h: sty.Sizing,
+    min_w: u16,
+    max_w: u16,
+    min_h: u16,
+    max_h: u16,
+) -> u32 {
+    d.id.push(nid.Id.none());
+    d.kind.push(kind);
+    d.parent.push(slab.NO_NODE);
+    d.first_child.push(slab.NO_NODE);
+    d.last_child.push(slab.NO_NODE);
+    d.next_sibling.push(slab.NO_NODE);
+    d.style.push(packed.TuiStyle.zero());
+    d.w.push(w);
+    d.h.push(h);
+    d.min_w.push(min_w);
+    d.max_w.push(max_w);
+    d.min_h.push(min_h);
+    d.max_h.push(max_h);
+    d.text_off.push(0);
+    d.text_len.push(0);
+    d.span_off.push(0);
+    d.span_len.push(0);
+    d.aux_color.push(0);
+    d.slot.push(0);
+    d.msg_idx.push(slab.NO_MSG);
+    d.hover_msg_idx.push(slab.NO_MSG);
+    d.pad_sides.push(0);
+    d.focus_flags.push(0);
+    return d.kind.len() as u32 - 1;
+}
+
+// Appends a child after `root`, wiring parent/first/last/next.
+fn add_child(
+    d: ^slab.Decl,
+    root: u32,
+    kind: slab.NodeKind,
+    w: sty.Sizing,
+    h: sty.Sizing,
+    min_w: u16,
+    max_w: u16,
+    min_h: u16,
+    max_h: u16,
+) -> u32 {
+    const idx: u32 = push_node(d, kind, w, h, min_w, max_w, min_h, max_h);
+    d.parent.set(idx as usize, root);
+    if d.first_child.get(root as usize) == slab.NO_NODE {
+        d.first_child.set(root as usize, idx);
+    } else {
+        d.next_sibling.set(d.last_child.get(root as usize) as usize, idx);
+    }
+    d.last_child.set(root as usize, idx);
+    return idx;
+}
+
+// Appends `s` to the shared text buffer and points node `i` at it.
+fn set_text(d: ^slab.Decl, i: u32, s: str) {
+    const off: u32 = d.text.len() as u32;
+    d.text.push_str(s);
+    d.text_off.set(i as usize, off);
+    d.text_len.set(i as usize, s.len as u32);
+}
+
+// Packs (top, right, bottom, left) padding into Decl.pad_sides.
+fn set_pad(d: ^slab.Decl, i: u32, t: u8, r: u8, b: u8, l: u8) {
+    d.pad_sides.set(i as usize, ((t as u32) << 24) | ((r as u32) << 16) | ((b as u32) << 8) | (l as u32));
+}
+
+fn style_of(gap: u8, align: u8, flags: u8, border: u8) -> packed.TuiStyle {
+    return packed.TuiStyle { fg: 0, bg: 0, attr: 0, border: border, gap: gap, align: align, flags: flags };
+}
+
+// Registers a scrollbar-enabled scroll slot for node `node`.
+fn scroll_slot(d: ^slab.Decl, node: u32) {
+    d.scrolls.push(slab.ScrollSlot { id: nid.Id.none(), node: node, offset_y: 0, offset_x: 0, scrollbar: true });
+    d.slot.set(node as usize, (d.scrolls.len() - 1) as u32);
+}
+
+fn input_slot(d: ^slab.Decl, node: u32, multiline: bool, scroll_y: u32) {
+    d.inputs.push(
+        slab.InputSlot {
+            id: nid.Id.none(),
+            node: node,
+            cursor_col: 0,
+            cursor_row: 0,
+            scroll_x: 0,
+            scroll_y: scroll_y,
+            multiline: multiline,
+            is_placeholder: false,
+        },
+    );
+    d.slot.set(node as usize, (d.inputs.len() - 1) as u32);
+}
+
+// ---- cases --------------------------------------------------------------------------
+
+// Intrinsic text measurement, Fixed overrides, and min/max clamping.
+fn case_text_intrinsic() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const t: u32 = push_node(^d, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, t, "hello");
+    const tf: u32 = push_node(^d, slab.NodeKind.Text, sty.Sizing.fixed(3), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, tf, "hello");
+    const tc: u32 = push_node(^d, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 4, 0, 65535);
+    set_text(^d, tc, "hello");
+    const tm: u32 = push_node(^d, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 2, 65535);
+    set_text(^d, tm, "hello");
+    const tn: u32 = push_node(^d, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, tn, "a\nbb");
+    l.prepare(d.len(), 80, 24);
+    meas.layout_measure(&d, ^l, t as u64, 0);
+    meas.layout_measure(&d, ^l, tf as u64, 0);
+    meas.layout_measure(&d, ^l, tc as u64, 0);
+    meas.layout_measure(&d, ^l, tm as u64, 0);
+    meas.layout_measure(&d, ^l, tn as u64, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.pref_w.get(t as usize) == 5 && l.pref_h.get(t as usize) == 1, "text: intrinsic 5x1");
+    fails = fails + check(l.pref_w.get(tf as usize) == 3 && l.pref_h.get(tf as usize) == 1, "text: Fixed(3) overrides width");
+    fails = fails + check(l.pref_w.get(tc as usize) == 4, "text: max_w clamps to 4");
+    fails = fails + check(l.pref_h.get(tm as usize) == 2, "text: min_h lifts to 2");
+    fails = fails + check(l.pref_w.get(tn as usize) == 2 && l.pref_h.get(tn as usize) == 2, "text: multiline 2x2");
+    return fails;
+}
+
+// Container aggregation: Col sums heights, Row sums widths, Box takes max;
+// gaps join the sums.
+fn case_containers() -> u32 {
+    var d: slab.Decl = slab.Decl.new(16);
+    var l: slab.Laid = slab.Laid.new(16);
+    const col: u32 = push_node(^d, slab.NodeKind.Col, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    d.style.set(col as usize, style_of(1, 0, 0, 0));
+    const a: u32 = add_child(^d, col, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, a, "abc");
+    const b: u32 = add_child(^d, col, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, b, "de");
+    const row: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    d.style.set(row as usize, style_of(1, 0, 0, 0));
+    const e: u32 = add_child(^d, row, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, e, "abc");
+    const f: u32 = add_child(^d, row, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, f, "de");
+    const bx: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    const g: u32 = add_child(^d, bx, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, g, "abc");
+    const h: u32 = add_child(^d, bx, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, h, "de");
+    l.prepare(d.len(), 80, 24);
+    meas.layout_measure(&d, ^l, col as u64, 0);
+    meas.layout_measure(&d, ^l, row as u64, 0);
+    meas.layout_measure(&d, ^l, bx as u64, 0);
+    var fails: u32 = 0;
+    // Col: width = max(3, 2) = 3; height = 1 + 1 + gap 1 = 3.
+    fails = fails + check(l.pref_w.get(col as usize) == 3, "col: width is max child");
+    fails = fails + check(l.pref_h.get(col as usize) == 3, "col: height sums rows + gap");
+    // Row: width = 3 + 2 + gap 1 = 6; height = max = 1.
+    fails = fails + check(l.pref_w.get(row as usize) == 6, "row: width sums children + gap");
+    fails = fails + check(l.pref_h.get(row as usize) == 1, "row: height is max child");
+    // Box: max of both axes = 3 x 1.
+    fails = fails + check(l.pref_w.get(bx as usize) == 3 && l.pref_h.get(bx as usize) == 1, "box: max of both axes");
+    return fails;
+}
+
+// Borders, padding, and the fixed-size leaf kinds.
+fn case_chrome() -> u32 {
+    var d: slab.Decl = slab.Decl.new(24);
+    var l: slab.Laid = slab.Laid.new(24);
+    // Box: border single (1/side) + pad left 1 -> insets t1 r1 b1 l2.
+    const bx: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    d.style.set(bx as usize, packed.TuiStyle { fg: 0, bg: 0, attr: 0, border: packed.BORDER_SINGLE, gap: 0, align: 0, flags: 0 });
+    set_pad(^d, bx, 0, 0, 0, 1);
+    const tx: u32 = add_child(^d, bx, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, tx, "abc");
+    // Divider / DividerV / Progress.
+    const dv: u32 = push_node(^d, slab.NodeKind.Divider, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    const dh: u32 = push_node(^d, slab.NodeKind.DividerV, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    const pg: u32 = push_node(^d, slab.NodeKind.Progress, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    // Spacer with pad (t=1, r=2, b=3, l=4): cw = 6, ch = 4.
+    const sp: u32 = push_node(^d, slab.NodeKind.Spacer, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_pad(^d, sp, 1, 2, 3, 4);
+    // Button: border single + text "abcd" -> 4 + 2 by 1 + 2.
+    const bt: u32 = push_node(^d, slab.NodeKind.Button, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    d.style.set(bt as usize, style_of(0, 0, 0, packed.BORDER_SINGLE));
+    set_text(^d, bt, "abcd");
+    // Badge: text "abcd" + pad (t0 r2 b0 l1) -> 4 + 1 + 2 by 1.
+    const bd: u32 = push_node(^d, slab.NodeKind.Badge, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_pad(^d, bd, 0, 2, 0, 1);
+    set_text(^d, bd, "abcd");
+    l.prepare(d.len(), 80, 24);
+    meas.layout_measure(&d, ^l, bx as u64, 0);
+    meas.layout_measure(&d, ^l, dv as u64, 0);
+    meas.layout_measure(&d, ^l, dh as u64, 0);
+    meas.layout_measure(&d, ^l, pg as u64, 0);
+    meas.layout_measure(&d, ^l, sp as u64, 0);
+    meas.layout_measure(&d, ^l, bt as u64, 0);
+    meas.layout_measure(&d, ^l, bd as u64, 0);
+    var fails: u32 = 0;
+    // Border single (1/side) + pad left 1: cw = 1 + 2 = 3, ch = 1 + 1 = 2.
+    fails = fails + check(l.pref_w.get(bx as usize) == 6, "chrome: box width = text + chrome");
+    fails = fails + check(l.pref_h.get(bx as usize) == 3, "chrome: box height = text + chrome");
+    fails = fails + check(l.pref_w.get(dv as usize) == 1 && l.pref_h.get(dv as usize) == 1, "divider: 1x1");
+    fails = fails + check(l.pref_w.get(dh as usize) == 1 && l.pref_h.get(dh as usize) == 1, "divider v: 1x1");
+    fails = fails + check(l.pref_w.get(pg as usize) == 10 && l.pref_h.get(pg as usize) == 1, "progress: 10x1");
+    fails = fails + check(l.pref_w.get(sp as usize) == 6 && l.pref_h.get(sp as usize) == 4, "spacer: pad-driven 6x4");
+    fails = fails + check(l.pref_w.get(bt as usize) == 6 && l.pref_h.get(bt as usize) == 3, "button: text + border 6x3");
+    fails = fails + check(l.pref_w.get(bd as usize) == 7 && l.pref_h.get(bd as usize) == 1, "badge: text + pad 7x1");
+    return fails;
+}
+
+// Input leaves: single-line targeted scroll line, multiline full metrics.
+fn case_input() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    // Single-line, no border: text "abcd", target line 0 -> 4 + 1 by 1.
+    const s1: u32 = push_node(^d, slab.NodeKind.Input, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, s1, "abcd");
+    input_slot(^d, s1, false, 0);
+    // Single-line, targeted line 1 of "aa\nbbbb\ncc" -> width 4.
+    const s2: u32 = push_node(^d, slab.NodeKind.Input, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, s2, "aa\nbbbb\ncc");
+    input_slot(^d, s2, false, 1);
+    // Multiline, border single: text metrics (2 wide, 2 lines) + 1 + chrome.
+    const m1: u32 = push_node(^d, slab.NodeKind.Input, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    d.style.set(m1 as usize, style_of(0, 0, 0, packed.BORDER_SINGLE));
+    set_text(^d, m1, "ab\ncd");
+    input_slot(^d, m1, true, 0);
+    l.prepare(d.len(), 80, 24);
+    meas.layout_measure(&d, ^l, s1 as u64, 0);
+    meas.layout_measure(&d, ^l, s2 as u64, 0);
+    meas.layout_measure(&d, ^l, m1 as u64, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.pref_w.get(s1 as usize) == 5 && l.pref_h.get(s1 as usize) == 1, "input: single line width + 1");
+    fails = fails + check(l.pref_w.get(s2 as usize) == 5 && l.pref_h.get(s2 as usize) == 1, "input: targeted scroll line");
+    fails = fails + check(l.pref_w.get(m1 as usize) == 5 && l.pref_h.get(m1 as usize) == 4, "input: multiline text + 1 + chrome");
+    return fails;
+}
+
+// Height-for-width on text nodes: wrapped line counts at allocated widths.
+fn case_hfw_text() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(16);
+    const ten: str = "aaaaaaaaaa";
+    const tw: u32 = push_node(^d, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    d.style.set(tw as usize, style_of(0, 0, packed.SFLAG_WRAP, 0));
+    set_text(^d, tw, ten);
+    const tn: u32 = push_node(^d, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, tn, ten);
+    // Border single: inner width = alloc - 2.
+    const tb: u32 = push_node(^d, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    d.style.set(tb as usize, style_of(0, 0, packed.SFLAG_WRAP, packed.BORDER_SINGLE));
+    set_text(^d, tb, ten);
+    l.prepare(d.len(), 80, 24);
+    meas.layout_measure(&d, ^l, tw as u64, 0);
+    meas.layout_measure(&d, ^l, tn as u64, 0);
+    meas.layout_measure(&d, ^l, tb as u64, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.pref_w.get(tw as usize) == 10 && l.pref_h.get(tw as usize) == 1, "hfw: wrap text intrinsic 10x1");
+    // Height-for-width: 10 cells at widths 4/5/10/12 -> 3/2/1/1 lines.
+    fails = fails + check(meas.height_for_width(&d, ^l, tw as u64, 4, 0) == 3, "hfw: width 4 -> 3 lines");
+    fails = fails + check(meas.height_for_width(&d, ^l, tw as u64, 5, 0) == 2, "hfw: width 5 -> 2 lines");
+    fails = fails + check(meas.height_for_width(&d, ^l, tw as u64, 10, 0) == 1, "hfw: width 10 -> 1 line");
+    fails = fails + check(meas.height_for_width(&d, ^l, tw as u64, 12, 0) == 1, "hfw: width 12 -> 1 line");
+    fails = fails + check(meas.height_for_width(&d, ^l, tw as u64, 0, 0) == 0, "hfw: width 0 -> 0 lines");
+    // No wrap flag: intrinsic height regardless of width.
+    fails = fails + check(meas.height_for_width(&d, ^l, tn as u64, 4, 0) == 1, "hfw: no-wrap ignores width");
+    // Border single: inner width 6 - 2 = 4 -> 3 lines.
+    fails = fails + check(meas.height_for_width(&d, ^l, tb as u64, 6, 0) == 3, "hfw: border eats width");
+    // Depth guard returns the recorded preference.
+    fails = fails + check(meas.height_for_width(&d, ^l, tw as u64, 4, slab.MAX_TREE_DEPTH) == 1, "hfw: depth guard -> pref_h");
+    return fails;
+}
+
+// Container height-for-width: Box child resolution, Col cross clamp, Row
+// overflow scaling through the reprobe loop, and the no-dependent-child
+// early return.
+fn case_hfw_containers() -> u32 {
+    var d: slab.Decl = slab.Decl.new(16);
+    var l: slab.Laid = slab.Laid.new(16);
+    const ten: str = "aaaaaaaaaa";
+    // Box with a wrapping Text child.
+    const bx: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    const t1: u32 = add_child(^d, bx, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    d.style.set(t1 as usize, style_of(0, 0, packed.SFLAG_WRAP, 0));
+    set_text(^d, t1, ten);
+    // Col with the same child.
+    const cl: u32 = push_node(^d, slab.NodeKind.Col, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    const t2: u32 = add_child(^d, cl, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    d.style.set(t2 as usize, style_of(0, 0, packed.SFLAG_WRAP, 0));
+    set_text(^d, t2, ten);
+    // Row with the same child (exercises solve_main_axis overflow scaling).
+    const rw: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    const t3: u32 = add_child(^d, rw, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    d.style.set(t3 as usize, style_of(0, 0, packed.SFLAG_WRAP, 0));
+    set_text(^d, t3, ten);
+    // Row without a width-dependent child (early pref_h return).
+    const rw2: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    const t4: u32 = add_child(^d, rw2, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, t4, ten);
+    l.prepare(d.len(), 80, 24);
+    meas.layout_measure(&d, ^l, bx as u64, 0);
+    meas.layout_measure(&d, ^l, cl as u64, 0);
+    meas.layout_measure(&d, ^l, rw as u64, 0);
+    meas.layout_measure(&d, ^l, rw2 as u64, 0);
+    var fails: u32 = 0;
+    // Box: child resolves to min(pref, inner) then wraps.
+    fails = fails + check(l.pref_w.get(bx as usize) == 10 && l.pref_h.get(bx as usize) == 1, "hfw box: intrinsic 10x1");
+    fails = fails + check(meas.height_for_width(&d, ^l, bx as u64, 20, 0) == 1, "hfw box: wide -> 1 line");
+    fails = fails + check(meas.height_for_width(&d, ^l, bx as u64, 5, 0) == 2, "hfw box: narrow -> 2 lines");
+    fails = fails + check(meas.height_for_width(&d, ^l, bx as u64, 0, 0) == 0, "hfw box: zero width -> 0");
+    // Col: cross span clamps the child to the allocated width.
+    fails = fails + check(meas.height_for_width(&d, ^l, cl as u64, 6, 0) == 2, "hfw col: clamped cross -> 2 lines");
+    fails = fails + check(meas.height_for_width(&d, ^l, cl as u64, 20, 0) == 1, "hfw col: wide -> 1 line");
+    // Row: overflow scaling gives the wrapped child 6 cells -> 2 lines.
+    fails = fails + check(meas.height_for_width(&d, ^l, rw as u64, 6, 0) == 2, "hfw row: overflow-scaled -> 2 lines");
+    // Row without a width-dependent child returns the recorded height.
+    fails = fails + check(meas.height_for_width(&d, ^l, rw2 as u64, 6, 0) == 1, "hfw row: plain child -> pref_h");
+    return fails;
+}
+
+// Scrollbar reservation: width_for_height adds a scrollbar column when the
+// content overflows the allocated height, and layout_measure feeds that back
+// into pref_w under a height cap.
+fn case_scroll() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const sc: u32 = push_node(^d, slab.NodeKind.Scroll, sty.Sizing.hug(), sty.Sizing.fixed(2), 0, 65535, 0, 65535);
+    const tx: u32 = add_child(^d, sc, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, tx, "aaaaaaaaaa\nbbbbbbbbbb\ncc");
+    scroll_slot(^d, sc);
+    l.prepare(d.len(), 80, 24);
+    l.probe_on = true;
+    meas.layout_measure(&d, ^l, sc as u64, 0);
+    var fails: u32 = 0;
+    // Text: 3 lines of max width 10.
+    fails = fails + check(l.pref_w.get(tx as usize) == 10 && l.pref_h.get(tx as usize) == 3, "scroll: text pref 10x3");
+    // layout_measure: raw width 10, then the w_dep height-cap probe
+    // (height_cap = Fixed(2)) widens it to 10 + 1 scrollbar column.
+    fails = fails + check(l.pref_w.get(sc as usize) == 11, "scroll: width_for_height adds scrollbar column");
+    fails = fails + check(l.pref_h.get(sc as usize) == 2, "scroll: Fixed(2) height");
+    fails = fails + check(l.base_pref_w.get(sc as usize) == 10, "scroll: base_pref_w keeps unexpanded width");
+    fails = fails + check(l.w_dep_h.get(sc as usize) == 1, "scroll: w_dep_h flagged");
+    // The probe memoized (is_wfh, node, alloc_h=2, depth=0) -> 11.
+    const pk: Option(u64) = met.probe_key(true, sc as u64, 2, 0);
+    const memo: u64 = opt_or(met.probe_get(&l, opt_or(pk, 0)), 0);
+    fails = fails + check(memo == 11, "scroll: probe memo hit for width_for_height");
+    // height_for_width at a generous width: content height 3 (no bar probe).
+    fails = fails + check(meas.height_for_width(&d, ^l, sc as u64, 20, 0) == 3, "scroll: hfw -> content height 3");
+    return fails;
+}
+
+// Overlay children are queued into ov_stack instead of measured inline, and
+// reverse_u32 restores DFS declaration order for the placement driver.
+fn case_overlay() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    const t1: u32 = add_child(^d, root, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, t1, "ab");
+    const ov: u32 = add_child(^d, root, slab.NodeKind.Overlay, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    const inner: u32 = add_child(^d, ov, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, inner, "cd");
+    l.prepare(d.len(), 80, 24);
+    meas.layout_measure(&d, ^l, root as u64, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.ov_stack.len() == 1 && l.ov_stack.get(0) == ov, "overlay: queued on ov_stack");
+    fails = fails + check(l.pref_w.get(t1 as usize) == 2 && l.pref_h.get(t1 as usize) == 1, "overlay: sibling measured 2x1");
+    fails = fails + check(l.pref_w.get(inner as usize) == 0, "overlay: nested text unmeasured");
+    fails = fails + check(l.pref_w.get(root as usize) == 2 && l.pref_h.get(root as usize) == 1, "overlay: root skips overlay child");
+    // Measuring the overlay at depth 0 fills its subtree.
+    meas.layout_measure(&d, ^l, ov as u64, 0);
+    fails = fails + check(l.pref_w.get(inner as usize) == 2 && l.pref_h.get(inner as usize) == 1, "overlay: deferred measure 2x1");
+    fails = fails + check(l.pref_w.get(ov as usize) == 2 && l.pref_h.get(ov as usize) == 1, "overlay: overlay container 2x1");
+    // reverse_u32: in-place range reversal for the ov_stack driver.
+    var v: vec.Vec(u32) = vec.Vec(u32).new();
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    v.push(40);
+    meas.reverse_u32(^v, 1, 3);
+    fails = fails + check(v.get(0) == 10 && v.get(1) == 30 && v.get(2) == 20 && v.get(3) == 40, "reverse_u32: range 1..3");
+    meas.reverse_u32(^v, 0, 4);
+    fails = fails + check(v.get(0) == 40 && v.get(1) == 20 && v.get(2) == 30 && v.get(3) == 10, "reverse_u32: full range");
+    meas.reverse_u32(^v, 2, 2);
+    meas.reverse_u32(^v, 0, 1);
+    fails = fails + check(v.get(0) == 40 && v.get(1) == 20, "reverse_u32: empty ranges are no-ops");
+    return fails;
+}
+
+// Rich text: contiguous span ranges measure as one slice; gapped spans sum
+// per-span widths on a single line; wrapping flows through the rich path.
+fn case_rich() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const rt1: u32 = push_node(^d, slab.NodeKind.RichText, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, rt1, "hello");
+    d.spans.push(slab.RichSpan { off: 0, len: 5, fg: 0, bg: 0 });
+    d.span_off.set(rt1 as usize, 0);
+    d.span_len.set(rt1 as usize, 1);
+    // Gapped layout: text "abXXcd", spans cover 0..2 and 4..6.
+    const rt2: u32 = push_node(^d, slab.NodeKind.RichText, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, rt2, "abXXcd");
+    d.spans.push(slab.RichSpan { off: 0, len: 2, fg: 0, bg: 0 });
+    d.spans.push(slab.RichSpan { off: 4, len: 2, fg: 0, bg: 0 });
+    d.span_off.set(rt2 as usize, 1);
+    d.span_len.set(rt2 as usize, 2);
+    // Wrapping rich text.
+    const rt3: u32 = push_node(^d, slab.NodeKind.RichText, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    d.style.set(rt3 as usize, style_of(0, 0, packed.SFLAG_WRAP, 0));
+    set_text(^d, rt3, "aaaaaaaaaa");
+    d.spans.push(slab.RichSpan { off: 0, len: 10, fg: 0, bg: 0 });
+    d.span_off.set(rt3 as usize, 3);
+    d.span_len.set(rt3 as usize, 1);
+    l.prepare(d.len(), 80, 24);
+    meas.layout_measure(&d, ^l, rt1 as u64, 0);
+    meas.layout_measure(&d, ^l, rt2 as u64, 0);
+    meas.layout_measure(&d, ^l, rt3 as u64, 0);
+    var fails: u32 = 0;
+    fails = fails + check(l.pref_w.get(rt1 as usize) == 5 && l.pref_h.get(rt1 as usize) == 1, "rich: contiguous span range 5x1");
+    fails = fails + check(l.pref_w.get(rt2 as usize) == 4 && l.pref_h.get(rt2 as usize) == 1, "rich: gapped spans sum to 4x1");
+    fails = fails + check(l.pref_w.get(rt3 as usize) == 10 && l.pref_h.get(rt3 as usize) == 1, "rich: wrap-flag intrinsic 10x1");
+    fails = fails + check(meas.height_for_width(&d, ^l, rt3 as u64, 4, 0) == 3, "rich: hfw wraps at width 4 -> 3 lines");
+    return fails;
+}
+
+// Direct unit checks of the resolution helpers.
+fn case_units() -> u32 {
+    var fails: u32 = 0;
+    // resolve_child_axis over every sizing.
+    fails = fails + check(meas.resolve_child_axis(sty.Sizing.hug(), 9, 20, 0, 65535) == 9, "units: hug takes pref");
+    fails = fails + check(meas.resolve_child_axis(sty.Sizing.fixed(7), 0, 20, 0, 65535) == 7, "units: fixed takes cells");
+    fails = fails + check(meas.resolve_child_axis(sty.Sizing.percent(25), 0, 20, 0, 65535) == 5, "units: percent of avail");
+    fails = fails + check(meas.resolve_child_axis(sty.Sizing.fill(), 0, 20, 0, 65535) == 20, "units: fill takes avail");
+    fails = fails + check(meas.resolve_child_axis(sty.Sizing.fill_weight(3), 0, 20, 0, 65535) == 20, "units: fill weight takes avail");
+    fails = fails + check(meas.resolve_child_axis(sty.Sizing.fixed(100), 0, 0, 0, 50) == 50, "units: fixed clamped by max");
+    fails = fails + check(meas.resolve_child_axis(sty.Sizing.fixed(1), 0, 0, 5, 65535) == 5, "units: fixed clamped by min");
+    // resolve_node_w / resolve_node_h cap at avail.
+    var d: slab.Decl = slab.Decl.new(4);
+    const n: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    var l: slab.Laid = slab.Laid.new(4);
+    l.prepare(d.len(), 10, 10);
+    fails = fails + check(meas.resolve_node_w(&d, n as u64, 10, 6) == 6, "units: resolve_node_w caps at avail");
+    fails = fails + check(meas.resolve_node_w(&d, n as u64, 3, 10) == 3, "units: resolve_node_w keeps pref");
+    fails = fails + check(meas.resolve_node_h(&d, n as u64, 10, 6) == 6, "units: resolve_node_h caps at avail");
+    fails = fails + check(meas.resolve_node_h(&d, n as u64, 3, 10) == 3, "units: resolve_node_h keeps pref");
+    // cross_align_offset.
+    fails = fails + check(meas.cross_align_offset(10, 4, packed.ALIGN_CENTER) == 3, "units: center offset");
+    fails = fails + check(meas.cross_align_offset(10, 4, packed.ALIGN_END) == 6, "units: end offset");
+    fails = fails + check(meas.cross_align_offset(10, 4, packed.ALIGN_START) == 0, "units: start offset");
+    // height_cap.
+    var d2: slab.Decl = slab.Decl.new(8);
+    const hf: u32 = push_node(^d2, slab.NodeKind.Box, sty.Sizing.hug(), sty.Sizing.fixed(4), 0, 65535, 0, 65535);
+    const hm: u32 = push_node(^d2, slab.NodeKind.Box, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 10);
+    const hn: u32 = push_node(^d2, slab.NodeKind.Box, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    const hb: u32 = push_node(^d2, slab.NodeKind.Box, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 5, 3);
+    fails = fails + check(opt_or(meas.height_cap(&d2, hf as u64), 0) == 4, "units: height_cap fixed");
+    fails = fails + check(opt_or(meas.height_cap(&d2, hm as u64), 0) == 10, "units: height_cap max_h");
+    fails = fails + check(height_cap_none(meas.height_cap(&d2, hn as u64)), "units: height_cap 65535 -> None");
+    fails = fails + check(opt_or(meas.height_cap(&d2, hb as u64), 0) == 5, "units: height_cap malformed bounds collapse to min");
+    // layout_base_pref_w reads the unexpanded width.
+    var l2: slab.Laid = slab.Laid.new(4);
+    l2.prepare(2, 10, 10);
+    l2.base_pref_w.set(0, 7);
+    l2.pref_w.set(0, 9);
+    l2.pref_w.set(1, 5);
+    fails = fails + check(meas.layout_base_pref_w(&l2, 0) == 7, "units: base_pref_w wins");
+    fails = fails + check(meas.layout_base_pref_w(&l2, 1) == 0, "units: base_pref_w zero when unset");
+    // scroll_w_expands / scroll_has_definite_h.
+    var d3: slab.Decl = slab.Decl.new(4);
+    const s1: u32 = push_node(^d3, slab.NodeKind.Scroll, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    scroll_slot(^d3, s1);
+    const s2: u32 = push_node(^d3, slab.NodeKind.Scroll, sty.Sizing.fixed(8), sty.Sizing.fixed(2), 0, 65535, 0, 65535);
+    scroll_slot(^d3, s2);
+    const s3: u32 = push_node(^d3, slab.NodeKind.Scroll, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    d3.slot.set(s3 as usize, 99);
+    fails = fails + check(meas.scroll_w_expands(&d3, s1 as u64), "units: scroll_w_expands hug + bar");
+    fails = fails + check(!meas.scroll_w_expands(&d3, s2 as u64), "units: scroll_w_expands fixed width");
+    fails = fails + check(!meas.scroll_w_expands(&d3, s3 as u64), "units: scroll_w_expands no bar");
+    fails = fails + check(meas.scroll_has_definite_h(&d3, s2 as u64), "units: definite h for fixed");
+    fails = fails + check(!meas.scroll_has_definite_h(&d3, s1 as u64), "units: indefinite h for hug");
+    // col_auto_height / row_child_height through wrapped content.
+    var d4: slab.Decl = slab.Decl.new(8);
+    var l4: slab.Laid = slab.Laid.new(8);
+    const ca: u32 = push_node(^d4, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    d4.style.set(ca as usize, style_of(0, 0, packed.SFLAG_WRAP, 0));
+    set_text(^d4, ca, "aaaaaaaaaaaaaaaaaaaaaaaaa");
+    l4.prepare(d4.len(), 80, 24);
+    meas.layout_measure(&d4, ^l4, ca as u64, 0);
+    fails = fails + check(l4.pref_w.get(ca as usize) == 25, "units: 25-cell text pref width");
+    fails = fails + check(meas.col_auto_height(&d4, ^l4, ca as u64, 20, packed.ALIGN_START, 0) == 2, "units: col_auto_height clamps cross -> 2 lines");
+    fails = fails + check(meas.col_auto_height(&d4, ^l4, ca as u64, 30, packed.ALIGN_START, 0) == 1, "units: col_auto_height wide -> 1 line");
+    var d5: slab.Decl = slab.Decl.new(8);
+    const rc: u32 = push_node(^d5, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    d5.style.set(rc as usize, style_of(0, 0, packed.SFLAG_WRAP, 0));
+    set_text(^d5, rc, "aaaaaaaaaa");
+    var l5: slab.Laid = slab.Laid.new(8);
+    l5.prepare(d5.len(), 80, 24);
+    meas.layout_measure(&d5, ^l5, rc as u64, 0);
+    fails = fails + check(meas.row_child_height(&d5, ^l5, rc as u64, 5, 10, packed.ALIGN_START, 0) == 2, "units: row_child_height wrapped at probe width");
+    fails = fails + check(l5.pref_h.get(rc as usize) == 1, "units: row child pref_h baseline");
+    // cross_span_opt: horizontal parent + center alignment.
+    var d6: slab.Decl = slab.Decl.new(8);
+    const ch1: u32 = push_node(^d6, slab.NodeKind.Box, sty.Sizing.fixed(4), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    const ch2: u32 = push_node(^d6, slab.NodeKind.Box, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    const ch3: u32 = push_node(^d6, slab.NodeKind.Box, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    var l6: slab.Laid = slab.Laid.new(8);
+    l6.prepare(d6.len(), 80, 24);
+    l6.pref_h.set(ch1 as usize, 2);
+    l6.pref_w.set(ch3 as usize, 20);
+    const cs1: (i64, u64) = meas.cross_span_opt(&d6, &l6, ch1 as u64, 10, 0, packed.ALIGN_CENTER, true, true);
+    fails = fails + check(cs1.0 == 4 && cs1.1 == 2, "units: cross_span horizontal center offset");
+    // STRETCH stretches a container child across the cross axis.
+    const cs2: (i64, u64) = meas.cross_span_opt(&d6, &l6, ch2 as u64, 10, 0, packed.ALIGN_STRETCH, false, true);
+    fails = fails + check(cs2.0 == 0 && cs2.1 == 10, "units: cross_span stretch fills container");
+    // clamp_cross false keeps the logical width (horizontal scrolling).
+    l6.pref_w.set(ch3 as usize, 20);
+    const cs3: (i64, u64) = meas.cross_span_opt(&d6, &l6, ch3 as u64, 10, 0, packed.ALIGN_START, false, false);
+    fails = fails + check(cs3.1 == 20, "units: cross_span unclamped keeps logical width");
+    const cs4: (i64, u64) = meas.cross_span_opt(&d6, &l6, ch3 as u64, 10, 0, packed.ALIGN_START, false, true);
+    fails = fails + check(cs4.1 == 10, "units: cross_span clamped to inner");
+    return fails;
+
+}
+
+fn height_cap_none(o: Option(u64)) -> bool {
+    match o {
+        Some(_) => {
+            return false;
+        }
+        None => {
+            return true;
+        }
+    }
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+    fails = fails + case_text_intrinsic();
+    fails = fails + case_containers();
+    fails = fails + case_chrome();
+    fails = fails + case_input();
+    fails = fails + case_hfw_text();
+    fails = fails + case_hfw_containers();
+    fails = fails + case_scroll();
+    fails = fails + case_overlay();
+    fails = fails + case_rich();
+    fails = fails + case_units();
+
+    // ---- verdict --------------------------------------------------------------------
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

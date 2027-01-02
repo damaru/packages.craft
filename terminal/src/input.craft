@@ -1,0 +1,153 @@
+// input.craft — terminal input model surface (task P6.3).
+//
+// Port of the parts of the upstream terminal/input that the P6.1
+// escape decoder does not already carry: the KEY_*/MOD_* key vocabulary
+// re-exported for consumers (Upstream the upstream input re-exports `ui.tokens.KEY_*`),
+// the key-kind / mouse / paste constants, the terminal size caps, and the
+// startup probe writers (`write_probe`, `write_probe_options`,
+// `write_kitty_keyboard`).
+//
+// The Event/Key decoder model itself — the `Event` enum (incl. the P6.3 reply
+// variants), `InputForm`, the mouse/kitty/modifier decoding (`ti_mouse`,
+// `ti_kitty_key`, `ti_mods`, `ti_control`, `ti_plain`) — lives in
+// `escape.craft` (P6.1): Upstream's flat `terminal` namespace has no include
+// cycle, Craft's does, so this module is the consumer-facing vocabulary +
+// probe side of the upstream input rather than a second Event definition.
+//
+// Deviations from upstream (see also PORT-PLAN.md P6.3):
+//   * `write_probe*`/`write_kitty_keyboard` append to a `std/str.String`
+//     where Upstream grows a `std.bytes.Bytes` (the Craft owned-buffer idiom).
+//   * `HostOptions` carries only the fields the probe writers read (`probes`,
+//     `kitty`); Upstream's full `HostOptions` also has `mouse` and `inline`,
+//     which belong to the host layer (P9/P12) and are not ported here.
+//   * Upstream's `$$` string interpolation escape becomes a literal `$` byte in
+//     the Craft DECRQM request (`CSI ? 2026 $ p`).
+
+use text = include(std/str.craft);
+use keys = include(../../tokens/src/keys.craft);
+use esc = include(./escape.craft);
+
+// ---- key vocabulary (Upstream the upstream input re-exports from ui.tokens) -----------
+
+pub const KEY_TAB: u32 = keys.KEY_TAB;
+pub const KEY_ENTER: u32 = keys.KEY_ENTER;
+pub const KEY_ESCAPE: u32 = keys.KEY_ESCAPE;
+pub const KEY_BACKSPACE: u32 = keys.KEY_BACKSPACE;
+pub const KEY_INSERT: u32 = keys.KEY_INSERT;
+pub const KEY_DELETE: u32 = keys.KEY_DELETE;
+pub const KEY_LEFT: u32 = keys.KEY_LEFT;
+pub const KEY_RIGHT: u32 = keys.KEY_RIGHT;
+pub const KEY_UP: u32 = keys.KEY_UP;
+pub const KEY_DOWN: u32 = keys.KEY_DOWN;
+pub const KEY_PAGE_UP: u32 = keys.KEY_PAGE_UP;
+pub const KEY_PAGE_DOWN: u32 = keys.KEY_PAGE_DOWN;
+pub const KEY_HOME: u32 = keys.KEY_HOME;
+pub const KEY_END: u32 = keys.KEY_END;
+/// Kitty keyboard protocol key code for Menu.
+pub const KEY_MENU: u32 = keys.KEY_MENU;
+/// F1; F2..F35 follow in order.
+pub const KEY_F1: u32 = keys.KEY_F1;
+/// Kitty keyboard protocol code for keypad Begin (also CSI E / rxvt CSI e).
+pub const KEY_KP_BEGIN: u32 = keys.KEY_KP_BEGIN;
+
+pub const MOD_SHIFT: u8 = keys.MOD_SHIFT;
+pub const MOD_ALT: u8 = keys.MOD_ALT;
+pub const MOD_CTRL: u8 = keys.MOD_CTRL;
+pub const MOD_SUPER: u8 = keys.MOD_SUPER;
+/// Kitty's hyper modifier bit.
+pub const MOD_HYPER: u8 = keys.MOD_HYPER;
+/// Kitty's meta modifier bit.
+pub const MOD_META: u8 = keys.MOD_META;
+/// Kitty's caps lock modifier bit.
+pub const MOD_CAPS_LOCK: u8 = keys.MOD_CAPS_LOCK;
+/// Kitty's num lock modifier bit.
+pub const MOD_NUM_LOCK: u8 = keys.MOD_NUM_LOCK;
+
+// ---- key kinds, mouse, paste (re-exported from escape.craft) ------------------
+
+pub const KEY_PRESS: u8 = esc.KEY_PRESS;
+pub const KEY_REPEAT: u8 = esc.KEY_REPEAT;
+pub const KEY_RELEASE: u8 = esc.KEY_RELEASE;
+
+pub const MOUSE_PRESS: u8 = esc.MOUSE_PRESS;
+pub const MOUSE_RELEASE: u8 = esc.MOUSE_RELEASE;
+pub const MOUSE_DRAG: u8 = esc.MOUSE_DRAG;
+pub const MOUSE_MOVE: u8 = esc.MOUSE_MOVE;
+pub const MOUSE_SCROLL_UP: u8 = esc.MOUSE_SCROLL_UP;
+pub const MOUSE_SCROLL_DOWN: u8 = esc.MOUSE_SCROLL_DOWN;
+pub const MOUSE_SCROLL_LEFT: u8 = esc.MOUSE_SCROLL_LEFT;
+pub const MOUSE_SCROLL_RIGHT: u8 = esc.MOUSE_SCROLL_RIGHT;
+/// The pointer left the window (kitty, in the pixel form only).
+pub const MOUSE_LEAVE: u8 = esc.MOUSE_LEAVE;
+
+/// Set on the first chunk of a streaming bracketed paste.
+pub const PASTE_START: u8 = esc.PASTE_START;
+/// Set on the final chunk of a streaming bracketed paste.
+pub const PASTE_END: u8 = esc.PASTE_END;
+
+// ---- size caps ----
+/// Maximum terminal columns accepted from size reports.
+pub const MAX_TERM_COLS: u32 = esc.MAX_TERM_COLS;
+/// Maximum terminal rows accepted from size reports.
+pub const MAX_TERM_ROWS: u32 = esc.MAX_TERM_ROWS;
+
+// ---- probe writers -------------------------------------------------------------
+
+/// Probe gating for `write_probe_options` (Upstream `HostOptions`, probe fields
+/// only — see the module header).
+pub struct HostOptions {
+    pub probes: bool,
+    pub kitty: bool,
+}
+
+/// All-default probe options (Upstream `HostOptions {}` defaults).
+pub fn host_options_base() -> HostOptions {
+    return HostOptions { probes: true, kitty: true };
+}
+
+/// Appends the startup probe: DECRQM for synchronized output (`CSI ? 2026 $ p`),
+/// the Kitty flags query (`CSI ? u`) and DA1 (`CSI c`). Replies arrive as
+/// `Event.Mode`, `Event.KittyFlags` and `Event.DeviceAttrs`; DA1 comes last, so
+/// a terminal that skipped the others doesn't support them.
+pub fn write_probe(out: ^text.String) -> void {
+    write_probe_options(out, host_options_base());
+}
+
+/// `opts` gates the mode and flags questions; DA1 always ends whatever was asked.
+pub fn write_probe_options(out: ^text.String, opts: HostOptions) -> void {
+    if opts.probes {
+        out.push_str("\x1b[?2026$p");
+    }
+    if opts.kitty {
+        out.push_str("\x1b[?u");
+    }
+    out.push_str("\x1b[c");
+}
+
+/// Appends `CSI > flags u` (push Kitty keyboard flags; 1 disambiguates escape
+/// codes) or, with `flags == 0`, `CSI < u` (pop them on exit).
+pub fn write_kitty_keyboard(out: ^text.String, flags: u64) -> void {
+    if flags == 0 {
+        out.push_str("\x1b[<u");
+    } else {
+        out.push_str("\x1b[>");
+        push_u64(out, flags);
+        out.push_byte(117);
+    }
+}
+
+fn push_u64(out: ^text.String, v: u64) -> void {
+    if v == 0 {
+        out.push_byte(0x30);
+        return;
+    }
+    var div: u64 = 10000000000000000000;
+    while div > 0 && v / div == 0 {
+        div = div / 10;
+    }
+    while div > 0 {
+        const d: u64 = (v / div) % 10;
+        out.push_byte((0x30 + d) as u8);
+        div = div / 10;
+    }
+}

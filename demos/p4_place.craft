@@ -1,0 +1,363 @@
+// p4_place.craft — P4.3 demo: pre-order placement pass
+// (src/engine/place.craft, port of the upstream engine/place).
+//
+// Builds Decl/Laid trees with stacks, boxes, scrolls, and overlay anchors,
+// runs the full measure+place driver (`place.layout`), and asserts final
+// rectangles, wide logical coordinates, content sizes, scrollbar decisions,
+// and overlay anchor placement against hand-computed expectations.
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use place = include(../src/engine/place.craft);
+use slab = include(../src/engine/slab.craft);
+use sty = include(../src/style.craft);
+use packed = include(../src/engine/packed.craft);
+use nid = include(../src/id.craft);
+
+// Labelled check: prints FAIL with the description when `ok` is false.
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+// ---- tree builders ----------------------------------------------------------------
+
+// Pushes one node with all per-node Decl columns filled. Returns its index.
+fn push_node(
+    d: ^slab.Decl,
+    kind: slab.NodeKind,
+    w: sty.Sizing,
+    h: sty.Sizing,
+    min_w: u16,
+    max_w: u16,
+    min_h: u16,
+    max_h: u16,
+) -> u32 {
+    d.id.push(nid.Id.none());
+    d.kind.push(kind);
+    d.parent.push(slab.NO_NODE);
+    d.first_child.push(slab.NO_NODE);
+    d.last_child.push(slab.NO_NODE);
+    d.next_sibling.push(slab.NO_NODE);
+    d.style.push(packed.TuiStyle.zero());
+    d.w.push(w);
+    d.h.push(h);
+    d.min_w.push(min_w);
+    d.max_w.push(max_w);
+    d.min_h.push(min_h);
+    d.max_h.push(max_h);
+    d.text_off.push(0);
+    d.text_len.push(0);
+    d.span_off.push(0);
+    d.span_len.push(0);
+    d.aux_color.push(0);
+    d.slot.push(0);
+    d.msg_idx.push(slab.NO_MSG);
+    d.hover_msg_idx.push(slab.NO_MSG);
+    d.pad_sides.push(0);
+    d.focus_flags.push(0);
+    return d.kind.len() as u32 - 1;
+}
+
+// Appends a child after `root`, wiring parent/first/last/next.
+fn add_child(
+    d: ^slab.Decl,
+    root: u32,
+    kind: slab.NodeKind,
+    w: sty.Sizing,
+    h: sty.Sizing,
+    min_w: u16,
+    max_w: u16,
+    min_h: u16,
+    max_h: u16,
+) -> u32 {
+    const idx: u32 = push_node(d, kind, w, h, min_w, max_w, min_h, max_h);
+    d.parent.set(idx as usize, root);
+    if d.first_child.get(root as usize) == slab.NO_NODE {
+        d.first_child.set(root as usize, idx);
+    } else {
+        d.next_sibling.set(d.last_child.get(root as usize) as usize, idx);
+    }
+    d.last_child.set(root as usize, idx);
+    return idx;
+}
+
+// Appends `s` to the shared text buffer and points node `i` at it.
+fn set_text(d: ^slab.Decl, i: u32, s: str) {
+    const off: u32 = d.text.len() as u32;
+    d.text.push_str(s);
+    d.text_off.set(i as usize, off);
+    d.text_len.set(i as usize, s.len as u32);
+}
+
+fn style_of(gap: u8, align: u8, flags: u8, border: u8) -> packed.TuiStyle {
+    return packed.TuiStyle { fg: 0, bg: 0, attr: 0, border: border, gap: gap, align: align, flags: flags };
+}
+
+// Registers an overlay slot for node `node` with the given anchor/offsets.
+fn overlay_slot(d: ^slab.Decl, node: u32, anchor: u8, off_x: i16, off_y: i16) {
+    d.overlays.push(
+        slab.OverlaySlot {
+            node: node,
+            anchor: anchor,
+            backdrop_alpha: 0,
+            offset_x: off_x,
+            offset_y: off_y,
+            backdrop_msg_idx: slab.NO_MSG,
+        },
+    );
+    d.slot.set(node as usize, (d.overlays.len() - 1) as u32);
+}
+
+// Registers a scrollbar-enabled scroll slot for node `node`.
+fn scroll_slot(d: ^slab.Decl, node: u32) {
+    d.scrolls.push(slab.ScrollSlot { id: nid.Id.none(), node: node, offset_y: 0, offset_x: 0, scrollbar: true });
+    d.slot.set(node as usize, (d.scrolls.len() - 1) as u32);
+}
+
+// ---- cases --------------------------------------------------------------------------
+
+// Row with justify CENTER: free space split around the two 2-wide children.
+fn case_row_justify_center() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    // align byte: cross STRETCH (0) | justify CENTER (16).
+    const row: u32 = add_child(^d, root, slab.NodeKind.Row, sty.Sizing.fixed(10), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    d.style.set(row as usize, style_of(1, 16, 0, 0));
+    const a: u32 = add_child(^d, row, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, a, "ab");
+    const b: u32 = add_child(^d, row, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, b, "cd");
+    place.layout(&d, 20, 5, ^l);
+    var fails: u32 = 0;
+    // inner 10, children 2+1+2 = 5, extra 5 -> start_off 2.
+    fails = fails + check(l.pos_x.get(a as usize) == 2 && l.pos_y.get(a as usize) == 0, "row center: child0 at x=2");
+    fails = fails + check(l.pos_x.get(b as usize) == 5 && l.pos_y.get(b as usize) == 0, "row center: child1 at x=5");
+    fails = fails + check(l.rect.get(a as usize).w == 2 && l.rect.get(a as usize).h == 1, "row center: child0 rect 2x1");
+    fails = fails + check(l.content_w.get(row as usize) == 5, "row center: content_w 5");
+    fails = fails + check(l.content_h.get(row as usize) == 1, "row center: content_h 1");
+    return fails;
+}
+
+// Row with justify BETWEEN: the single gap absorbs all free space.
+fn case_row_between() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const row: u32 = add_child(^d, root, slab.NodeKind.Row, sty.Sizing.fixed(10), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    // align byte = JUSTIFY_BETWEEN (48).
+    d.style.set(row as usize, style_of(0, 48, 0, 0));
+    const a: u32 = add_child(^d, row, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, a, "ab");
+    const b: u32 = add_child(^d, row, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, b, "cd");
+    place.layout(&d, 20, 5, ^l);
+    var fails: u32 = 0;
+    // inner 10: extra 6 lands between the two children.
+    fails = fails + check(l.pos_x.get(a as usize) == 0, "row between: child0 at x=0");
+    fails = fails + check(l.pos_x.get(b as usize) == 8, "row between: child1 at x=8");
+    return fails;
+}
+
+// Row with justify AROUND: rounded half-spacing offsets per child.
+fn case_row_around() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const row: u32 = add_child(^d, root, slab.NodeKind.Row, sty.Sizing.fixed(10), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    // align byte: cross STRETCH (0) | justify AROUND (64).
+    d.style.set(row as usize, style_of(0, 64, 0, 0));
+    const a: u32 = add_child(^d, row, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, a, "ab");
+    const b: u32 = add_child(^d, row, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, b, "cd");
+    place.layout(&d, 20, 5, ^l);
+    var fails: u32 = 0;
+    // extra 6: around offsets (6*1+2)/4 = 2 and (6*3+2)/4 = 5, added to
+    // the running main position (0, then 2 after child0): x = 2 and 7.
+    fails = fails + check(l.pos_x.get(a as usize) == 2 && l.pos_y.get(a as usize) == 0, "row around: child0 at x=2");
+    fails = fails + check(l.pos_x.get(b as usize) == 7 && l.pos_y.get(b as usize) == 0, "row around: child1 at x=7");
+    return fails;
+}
+
+// Col with cross-axis CENTER alignment: each child gets its own inset.
+fn case_col_center() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    // align byte: cross CENTER (2) | justify START (0).
+    const col: u32 = add_child(^d, root, slab.NodeKind.Col, sty.Sizing.fixed(6), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    d.style.set(col as usize, style_of(0, 2, 0, 0));
+    const a: u32 = add_child(^d, col, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, a, "abcd");
+    const b: u32 = add_child(^d, col, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, b, "ab");
+    place.layout(&d, 20, 5, ^l);
+    var fails: u32 = 0;
+    // inner width 6: (6-4)/2 = 1 and (6-2)/2 = 2 leading insets.
+    fails = fails + check(l.pos_x.get(a as usize) == 1 && l.pos_y.get(a as usize) == 0, "col center: child0 at x=1");
+    fails = fails + check(l.pos_x.get(b as usize) == 2 && l.pos_y.get(b as usize) == 1, "col center: child1 at (2,1)");
+    fails = fails + check(l.rect.get(a as usize).w == 4 && l.rect.get(b as usize).w == 2, "col center: widths 4/2");
+    fails = fails + check(l.content_w.get(col as usize) == 4 && l.content_h.get(col as usize) == 2, "col center: content 4x2");
+    return fails;
+}
+
+// Box with justify CENTER + align END: both offsets resolve.
+fn case_box_center_end() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    // align byte: cross END (3) | justify CENTER (16) = 19.
+    const root: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    d.style.set(root as usize, style_of(0, 19, 0, 0));
+    const t: u32 = add_child(^d, root, slab.NodeKind.Text, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    set_text(^d, t, "abcd");
+    place.layout(&d, 8, 3, ^l);
+    var fails: u32 = 0;
+    // justify center: (8-4)/2 = 2; align end: 3-1 = 2.
+    fails = fails + check(l.pos_x.get(t as usize) == 2 && l.pos_y.get(t as usize) == 2, "box center/end: child at (2,2)");
+    fails = fails + check(l.rect.get(t as usize).w == 4 && l.rect.get(t as usize).h == 1, "box center/end: rect 4x1");
+    return fails;
+}
+
+// Padding insets shift the child origin; inner area shrinks accordingly.
+fn case_box_padding() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    d.pad_sides.set(root as usize, 0x0101_0101);
+    const t: u32 = add_child(^d, root, slab.NodeKind.Text, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    set_text(^d, t, "abcd");
+    place.layout(&d, 6, 4, ^l);
+    var fails: u32 = 0;
+    fails = fails + check(l.inner.get(root as usize).x == 1 && l.inner.get(root as usize).y == 1, "pad: inner origin (1,1)");
+    fails = fails + check(l.inner.get(root as usize).w == 4 && l.inner.get(root as usize).h == 2, "pad: inner 4x2");
+    fails = fails + check(l.pos_x.get(t as usize) == 1 && l.pos_y.get(t as usize) == 1, "pad: child at (1,1)");
+    // Fill height resolves against the inner height (2), not the text pref.
+    fails = fails + check(l.rect.get(t as usize).w == 4 && l.rect.get(t as usize).h == 2, "pad: child rect 4x2");
+    return fails;
+}
+
+// Scroll with overflow: scrollbar column reserved, children unshifted and
+// never shrunk, full content height recorded.
+fn case_scroll_bar() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Scroll, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    scroll_slot(^d, root);
+    const k0: u32 = add_child(^d, root, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, k0, "ab");
+    const k1: u32 = add_child(^d, root, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, k1, "ab");
+    const k2: u32 = add_child(^d, root, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, k2, "ab");
+    place.layout(&d, 4, 2, ^l);
+    var fails: u32 = 0;
+    fails = fails + check(l.pos_y.get(k0 as usize) == 0 && l.pos_y.get(k1 as usize) == 1, "scroll: children at y=0,1");
+    fails = fails + check(l.pos_y.get(k2 as usize) == 2, "scroll: child2 y=2 (overflow kept)");
+    fails = fails + check(l.scroll_bar.get(root as usize) == place.SCROLL_BAR_ON, "scroll: bar ON");
+    fails = fails + check(l.content_h.get(root as usize) == 3, "scroll: content_h 3");
+    fails = fails + check(l.rect.get(k0 as usize).w == 2, "scroll: child width kept (unclamped)");
+    return fails;
+}
+
+// Scroll with room to spare: no bar, justify CENTER shifts content down.
+fn case_scroll_center() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Scroll, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    scroll_slot(^d, root);
+    // align byte: cross STRETCH (0) | justify CENTER (16).
+    d.style.set(root as usize, style_of(0, 16, 0, 0));
+    const k0: u32 = add_child(^d, root, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, k0, "ab");
+    const k1: u32 = add_child(^d, root, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, k1, "cd");
+    place.layout(&d, 4, 5, ^l);
+    var fails: u32 = 0;
+    // content 2 in inner 5 -> center start_off (5-2)/2 = 1.
+    fails = fails + check(l.pos_y.get(k0 as usize) == 1 && l.pos_y.get(k1 as usize) == 2, "scroll center: y=1,2");
+    fails = fails + check(l.scroll_bar.get(root as usize) == place.SCROLL_BAR_OFF, "scroll center: no bar");
+    fails = fails + check(l.content_h.get(root as usize) == 2, "scroll center: content_h 2");
+    return fails;
+}
+
+// Overlay anchors: TOP_RIGHT with offset, ABS offset, and CENTER default.
+fn case_overlay_anchors() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const ov1: u32 = add_child(^d, root, slab.NodeKind.Overlay, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    const t1: u32 = add_child(^d, ov1, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, t1, "abcd");
+    overlay_slot(^d, ov1, packed.OVERLAY_TOP_RIGHT, 1, 0);
+    const ov2: u32 = add_child(^d, root, slab.NodeKind.Overlay, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    const t2: u32 = add_child(^d, ov2, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, t2, "abcd");
+    overlay_slot(^d, ov2, packed.OVERLAY_ABS, 3, 2);
+    place.layout(&d, 20, 5, ^l);
+    var fails: u32 = 0;
+    // TOP_RIGHT: x = 20 - 4 - 1 = 15, y = off_y = 0.
+    fails = fails + check(l.pos_x.get(ov1 as usize) == 15 && l.pos_y.get(ov1 as usize) == 0, "overlay top-right: (15,0)");
+    fails = fails + check(l.rect.get(ov1 as usize).w == 4 && l.rect.get(ov1 as usize).h == 1, "overlay top-right: rect 4x1");
+    fails = fails + check(l.pos_x.get(t1 as usize) == 15 && l.pos_y.get(t1 as usize) == 0, "overlay top-right: child at (15,0)");
+    // ABS: exact offsets.
+    fails = fails + check(l.pos_x.get(ov2 as usize) == 3 && l.pos_y.get(ov2 as usize) == 2, "overlay abs: (3,2)");
+    return fails;
+}
+
+// Overlay without a slot falls back to CENTER anchoring.
+fn case_overlay_center_default() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const ov: u32 = add_child(^d, root, slab.NodeKind.Overlay, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    const t: u32 = add_child(^d, ov, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, t, "abcd");
+    place.layout(&d, 20, 5, ^l);
+    var fails: u32 = 0;
+    // CENTER default: ((20-4)/2, (5-1)/2) = (8, 2).
+    fails = fails + check(l.pos_x.get(ov as usize) == 8 && l.pos_y.get(ov as usize) == 2, "overlay center default: (8,2)");
+    fails = fails + check(l.pos_x.get(t as usize) == 8 && l.pos_y.get(t as usize) == 2, "overlay center default: child follows");
+    return fails;
+}
+
+// Child wider than the container clamps to the available width.
+fn case_overflow_clamp() -> u32 {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const t: u32 = add_child(^d, root, slab.NodeKind.Text, sty.Sizing.fixed(10), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, t, "abcd");
+    place.layout(&d, 4, 2, ^l);
+    var fails: u32 = 0;
+    fails = fails + check(l.pos_x.get(t as usize) == 0 && l.pos_y.get(t as usize) == 0, "clamp: child at origin");
+    fails = fails + check(l.rect.get(t as usize).w == 4, "clamp: width clamped to 4");
+    fails = fails + check(l.content_w.get(root as usize) == 4, "box: content_w 4");
+    return fails;
+}
+
+fn main() {
+    var fails: u32 = 0;
+    fails = fails + case_row_justify_center();
+    fails = fails + case_row_between();
+    fails = fails + case_row_around();
+    fails = fails + case_col_center();
+    fails = fails + case_box_center_end();
+    fails = fails + case_box_padding();
+    fails = fails + case_scroll_bar();
+    fails = fails + case_scroll_center();
+    fails = fails + case_overlay_anchors();
+    fails = fails + case_overlay_center_default();
+    fails = fails + case_overflow_clamp();
+
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

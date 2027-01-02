@@ -1,0 +1,14 @@
+// lib.craft — root of the `fuzzy` package (port of Upstream's pkg/fuzzy).
+//
+// A pure, allocation-light fuzzy matcher for pickers: Smith-Waterman / Gotoh scoring with
+// boundary, camelCase, delimiter and gap bonuses, Unicode-aware subsequence matching, the
+// fzf extended query syntax (`'exact`, `'boundary'`, `^prefix`, `suffix$`, `!inverse`,
+// `^whole$`), and multi-term line ranking.
+//
+// Consumers include the root and reach the API through the two submodules, e.g.
+//   use fuzzy = include(<...>/packages/fuzzy/src/lib.craft);
+// or include a submodule directly:
+//   use fuzzy = include(<...>/packages/fuzzy/src/fuzzy.craft);
+
+use _fuzzy = include(./fuzzy.craft);
+use _fuzzy_query = include(./fuzzy_query.craft);

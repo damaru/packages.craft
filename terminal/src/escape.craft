@@ -1,0 +1,1568 @@
+// escape.craft — terminal escape-sequence decoder (task P6.1).
+//
+// Port of the upstream terminal/input/escape: the CSI / SS3 / ESC
+// decoder that turns terminal input bytes into `Event`s — cursor and function
+// keys (CSI/SS3 with modifier fields), SGR 1006 and X10 mouse reports, Kitty
+// keyboard keys, focus in/out, CPR/F3, resize reports, bracketed-paste
+// delimiters, plain UTF-8 text and C0/DEL control bytes (as ctrl+letter etc.),
+// `ESC x` as Alt+x, and Alt+Escape disambiguation.
+//
+// This module also frames OSC / DCS / APC / PM / SOS control strings
+// (`ESC ]`, `ESC P`, `ESC _`, `ESC ^`, `ESC X`) as one `Event.Unknown` span —
+// Upstream performs that framing in the replies/stream layers (the upstream replies
+// `ti_lead`, the upstream stream); P6.1 folds a minimal version in so this is a
+// complete "escape-sequence decoder". Decoding the *payload* of recognised
+// replies (OSC 10/11/4 colour reports, DCS XTGETTCAP/XTVERSION) is P6.3
+// (the upstream replies) and is intentionally not done here.
+//
+// Deviations from upstream (see also PORT-PLAN.md):
+//   * The streaming bracketed-paste assembler (`ti_paste`, `ti_stream_paste`,
+//     `ti_stream_paste_held`, `ti_find_paste_stop`/`_end`, the `Decoder` state
+//     machine) lives in the upstream stream's job — PORT-PLAN assigns "bracketed
+//     paste" assembly to P6.2 — and is NOT ported here. The paste *markers*
+//     (`CSI 200 ~` -> empty `Event.Paste`, `CSI 201 ~` -> Unknown) are part of
+//     `ti_escape`/`ti_csi_event` and ARE ported.
+//   * `std.bytes.Span` does not exist in Craft; a local `Span { off, len }`
+//     (u32 fields, clamped to `TI_SPAN_MAX`) replaces it.
+//   * Upstream's named-field enum payloads are positional Craft variants
+//     (`Event.Key(code, mods, kind, key, us_key)` etc.).
+//   * Upstream's `Event.types` / `Event.at_us_key` / `Event.binding` are Craft
+//     functions (`ev_types(ev, c)`, `ev_at_us_key(ev, at)`, `ev_binding(...)`).
+//   * `Option<u32>` is `Option(u32)`; `mut` out-params are `^T` borrows
+//     (`ti_plain`'s `at: ^u64`).
+//   * `@derive(Copy)` has no Craft counterpart (value structs are Copy);
+//     `@inline` has no counterpart either.
+//   * `std.bytes.find_byte*` scans are local scalar loops.
+
+use str_std = include(std/str.craft);
+use vec = include(std/vec.craft);
+use keys = include(../../tokens/src/keys.craft);
+
+// ---- constants ---------------------------------------------------------------
+
+/// A CSI sequence longer than this is drained through its final byte as
+/// `Event.Unknown` (Upstream `TI_CSI_MAX`).
+pub const TI_CSI_MAX: u64 = 256;
+/// Parameter values saturate here, so digits never overflow (Upstream `TI_PARAM_MAX`).
+pub const TI_PARAM_MAX: u64 = 1000000000;
+/// Maximum offset or length representable in one `Span` (Upstream `TI_SPAN_MAX`).
+pub const TI_SPAN_MAX: u64 = 0xffff_ffff;
+/// Maximum terminal columns accepted from size reports (Upstream `MAX_TERM_COLS`).
+pub const MAX_TERM_COLS: u32 = 1024;
+/// Maximum terminal rows accepted from size reports (Upstream `MAX_TERM_ROWS`).
+pub const MAX_TERM_ROWS: u32 = 512;
+
+pub const KEY_PRESS: u8 = 1;
+pub const KEY_REPEAT: u8 = 2;
+pub const KEY_RELEASE: u8 = 3;
+
+pub const MOUSE_PRESS: u8 = 0;
+pub const MOUSE_RELEASE: u8 = 1;
+pub const MOUSE_DRAG: u8 = 2;
+pub const MOUSE_MOVE: u8 = 3;
+pub const MOUSE_SCROLL_UP: u8 = 4;
+pub const MOUSE_SCROLL_DOWN: u8 = 5;
+pub const MOUSE_SCROLL_LEFT: u8 = 6;
+pub const MOUSE_SCROLL_RIGHT: u8 = 7;
+/// The pointer left the window (kitty, pixel form only).
+pub const MOUSE_LEAVE: u8 = 8;
+
+/// Set in paste chunk flags on the first chunk of a streaming paste.
+pub const PASTE_START: u8 = 1;
+/// Set in paste chunk flags on the final chunk of a streaming paste.
+pub const PASTE_END: u8 = 2;
+
+const MOD_BASE_MASK: u64 = (keys.MOD_SHIFT | keys.MOD_ALT | keys.MOD_CTRL | keys.MOD_SUPER | keys.MOD_HYPER | keys.MOD_META) as u64;
+const MOD_ALL_MASK: u64 = (MOD_BASE_MASK | (keys.MOD_CAPS_LOCK | keys.MOD_NUM_LOCK) as u64);
+
+fn umin(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+// ---- model -------------------------------------------------------------------
+
+/// A byte range in the caller's input buffer (Upstream `std.bytes.Span`).
+pub struct Span {
+    pub off: u32,
+    pub len: u32,
+}
+
+/// One decoded input event (Upstream `terminal.Event`, subset reachable from the
+/// escape decoder). Field order per variant:
+/// - `Key(code, mods, kind, key, us_key)`
+/// - `Mouse(kind, button, col, row, mods, sub_x, sub_y)`
+/// - `Mode(mode, value)`
+/// - `Background(light, rgb)`
+/// - `Resize(cols, rows, width, height, inband)`
+/// - `Frames(n, mark)`
+/// - `Foreground(rgb)` / `Palette(slot, rgb)` / `Truecolor` / `TermVersion(kind, major, minor, patch)`
+pub enum Event {
+    /// Nothing complete yet: read more input (or pass `final = true`).
+    None,
+    /// A key. `code` is what it types (or a `KEY_*` code), `key` the unshifted
+    /// key, `kind` `KEY_PRESS`/`KEY_REPEAT`/`KEY_RELEASE`, `us_key` the key's
+    /// place on a US layout when the terminal reports one.
+    Key(u32, u8, u8, u32, Option(u32)),
+    /// A mouse report. `col`/`row` are 0-based cells; `sub_x`/`sub_y` the
+    /// position inside the cell in 256ths (cell form puts both at 128).
+    Mouse(u8, u8, u32, u32, u8, u8, u8),
+    /// Bracketed-paste bytes (`CSI 200 ~` .. `CSI 201 ~`).
+    Paste(Span),
+    /// Focus gained (`CSI I`) or lost (`CSI O`).
+    Focus(bool),
+    /// A DECRQM reply: DEC private `mode`, `value` 0..=4.
+    Mode(u32, u8),
+    /// The Kitty keyboard flags in effect (reply to `CSI ? u`).
+    KittyFlags(u32),
+    /// The terminal's ground: `rgb` when known, else light/dark only.
+    Background(bool, Option(u32)),
+    /// A DA1 reply (`CSI ? .. c`).
+    DeviceAttrs,
+    /// A sequence or byte the decoder does not know, skipped whole.
+    Unknown(Span),
+    /// The text area is now `cols` x `rows` cells, `width` x `height` pixels.
+    Resize(u32, u32, u32, u32, bool),
+    /// `CSI = n ; mark w`: run `n` frames before decoding the rest.
+    Frames(u32, u32),
+    /// The terminal's default foreground colour (reply to `OSC 10 ; ?`; P6.3).
+    Foreground(u32),
+    /// What palette slot `slot` holds, 24-bit `rgb` (reply to `OSC 4 ; slot ; ?`; P6.3).
+    Palette(u8, u32),
+    /// The terminal answered a truecolour capability query (XTGETTCAP; P6.3).
+    Truecolor,
+    /// Parsed XTVERSION reply (`DCS >| name version ST`; P6.3): terminal kind
+    /// and the numeric version triple.
+    TermVersion(TermKind, u16, u16, u16),
+}
+
+/// Escape sequence family that produced an event (Upstream `RawProtocol`).
+pub enum RawProtocol {
+    Csi,
+    Ss3,
+    Osc,
+    Dcs,
+    Apc,
+}
+
+
+/// Known terminal emulators and multiplexers, classified from XTVERSION or
+/// environment names (Upstream `terminal.Kind`, the upstream color_caps). Defined here so
+/// `Event.TermVersion` can carry it: Craft gives a cross-module type no
+/// visibility the declaring unit lacks, and `replies.craft` includes this unit,
+/// so the kind cannot live in `replies.craft` without an include cycle.
+/// P12.4 (color_caps.craft) should converge this with the full `Kind` surface.
+pub enum TermKind {
+    Unknown,
+    Ghostty,
+    Libghostty,
+    Kitty,
+    WezTerm,
+    Foot,
+    ITerm2,
+    Tmux,
+    Screen,
+    Zellij,
+    Alacritty,
+    Vte,
+    XTerm,
+    XTermJs,
+    VSCode,
+    WindowsTerminal,
+    AppleTerminal,
+    Konsole,
+    Rxvt,
+}
+
+/// Lower-case name of a `TermKind`, for `describe` and debugging.
+pub fn term_kind_name(kind: TermKind) -> str(static) {
+    match kind {
+        TermKind.Unknown => { return "unknown"; }
+        TermKind.Ghostty => { return "ghostty"; }
+        TermKind.Libghostty => { return "libghostty"; }
+        TermKind.Kitty => { return "kitty"; }
+        TermKind.WezTerm => { return "wezterm"; }
+        TermKind.Foot => { return "foot"; }
+        TermKind.ITerm2 => { return "iterm2"; }
+        TermKind.Tmux => { return "tmux"; }
+        TermKind.Screen => { return "screen"; }
+        TermKind.Zellij => { return "zellij"; }
+        TermKind.Alacritty => { return "alacritty"; }
+        TermKind.Vte => { return "vte"; }
+        TermKind.XTerm => { return "xterm"; }
+        TermKind.XTermJs => { return "xterm.js"; }
+        TermKind.VSCode => { return "vscode"; }
+        TermKind.WindowsTerminal => { return "windows_terminal"; }
+        TermKind.AppleTerminal => { return "apple_terminal"; }
+        TermKind.Konsole => { return "konsole"; }
+        TermKind.Rxvt => { return "rxvt"; }
+    }
+}
+
+/// What form the terminal's reports take (Upstream `InputForm`).
+pub struct InputForm {
+    pub pixels: bool,
+    pub w: u32,
+    pub h: u32,
+    pub us_keys: bool,
+    pub kitty_active: bool,
+    pub expect_cpr: bool,
+    pub held_buttons: u8,
+}
+
+/// A decoded piece: the event, bytes consumed, protocol family, drain family,
+/// CPR flag, and Kitty text-field bounds (Upstream `TiPiece`).
+pub struct TiPiece {
+    pub ev: Event,
+    pub n: u64,
+    pub proto: Option(RawProtocol),
+    pub drain_proto: Option(RawProtocol),
+    pub is_cpr: bool,
+    pub kitty_text_off: u64,
+    pub kitty_text_end: u64,
+    pub kitty_more_text: bool,
+}
+
+/// A parsed CSI sequence (Upstream `TiCsi`).
+pub struct TiCsi {
+    pub marker: u8,
+    pub inter: u8,
+    pub fin: u8,
+    pub extra_nonzero: bool,
+    pub has_semi: bool,
+    pub p0: u64,
+    pub p1: u64,
+    pub p2: u64,
+    pub p3: u64,
+    pub p4: u64,
+    pub sub1: u64,
+    pub shifted: u64,
+    pub base: u64,
+    pub text_off: u64,
+    pub text_end: u64,
+    pub has_more_text: bool,
+    pub end: u64,
+}
+
+/// Result of scanning for a cursor-position report (Upstream `TiCprScan`).
+pub enum TiCprScan {
+    NotCpr,
+    Partial,
+    Complete(u64),
+}
+
+/// Optional decode behaviour (Upstream `Decoder.Options`).
+pub struct Options {
+    pub esc_timeout_ns: u64,
+    pub max_string_bytes: u64,
+    pub streaming_paste: bool,
+    pub eight_bit_meta: bool,
+    pub preserve_kitty_code: bool,
+    pub keep_lock_mods: bool,
+    pub menu_on_29: bool,
+}
+
+/// One key binding (Upstream `KeyBind`): by the character a key types
+/// (`Types(c)`), or by its place on a US layout (`AtUsKey(at)`).
+pub enum KeyBind {
+    Types(u32),
+    AtUsKey(u32),
+}
+
+/// An all-default `InputForm`.
+pub fn input_form_base() -> InputForm {
+    return InputForm { pixels: false, w: 0, h: 0, us_keys: false, kitty_active: false, expect_cpr: false, held_buttons: 0 };
+}
+
+/// An all-default `Options` (Upstream `Decoder.Options {}`).
+pub fn options_base() -> Options {
+    return Options { esc_timeout_ns: 25000000, max_string_bytes: 128, streaming_paste: false, eight_bit_meta: false, preserve_kitty_code: false, keep_lock_mods: false, menu_on_29: false };
+}
+
+fn ti_csi_base() -> TiCsi {
+    return TiCsi { marker: 0, inter: 0, fin: 0, extra_nonzero: false, has_semi: false, p0: 0, p1: 0, p2: 0, p3: 0, p4: 0, sub1: 0, shifted: 0, base: 0, text_off: 0, text_end: 0, has_more_text: false, end: 0 };
+}
+
+fn ti_piece(ev: Event, n: u64, proto: Option(RawProtocol)) -> TiPiece {
+    return TiPiece { ev: ev, n: n, proto: proto, drain_proto: Option.None, is_cpr: false, kitty_text_off: 0, kitty_text_end: 0, kitty_more_text: false };
+}
+
+// ---- span + event helpers ----------------------------------------------------
+
+fn ti_span(off: u64, end: u64) -> Span {
+    const o: u64 = umin(off, TI_SPAN_MAX);
+    const l: u64 = if end > off { umin(end - off, TI_SPAN_MAX) } else { 0 };
+    return Span { off: o as u32, len: l as u32 };
+}
+
+fn ti_key(code: u32, mods: u8) -> Event {
+    return Event.Key(code, mods, KEY_PRESS, code, Option.None);
+}
+
+/// A scalar typed in the legacy encoding: an ASCII capital's key is its small
+/// letter, as the Kitty protocol reports it.
+fn ti_typed(s: u32, mods: u8) -> Event {
+    const k: u32 = if s >= 65 && s <= 90 { s + 32 } else { s };
+    return Event.Key(s, mods, KEY_PRESS, k, Option.None);
+}
+
+/// Kitty modifier parameter `p` (1 + bits, 0 when absent) as `MOD_*` bits.
+fn ti_mods(p: u64, opts: Options) -> u8 {
+    if p > 1 && p <= 256 {
+        const mask: u64 = if opts.keep_lock_mods { MOD_ALL_MASK } else { MOD_BASE_MASK };
+        return ((p - 1) & mask) as u8;
+    }
+    return 0;
+}
+
+/// The Kitty keypad Enter / keypad cursor keys as the legacy keys.
+fn ti_keypad(k: u32) -> u32 {
+    if k == 57414 {
+        return keys.KEY_ENTER;
+    } else if k >= 57417 && k <= 57424 {
+        return k - 67;
+    } else if k == 57425 || k == 57426 {
+        return k - 77;
+    }
+    return k;
+}
+
+/// Whether `v` is a valid Unicode scalar value.
+fn ti_is_scalar(v: u64) -> bool {
+    return v <= 0x10ffff && (v < 0xd800 || v > 0xdfff);
+}
+
+/// Whether `v` is a printable scalar permitted in Kitty associated text.
+fn ti_is_text_scalar(v: u64) -> bool {
+    return v >= 32 && v != 127 && (v < 0x80 || v >= 0xa0) && ti_is_scalar(v);
+}
+
+/// A key's place on a US layout (Upstream `ti_us_key`).
+fn ti_us_key(key: u32, base: u64, form: InputForm) -> Option(u32) {
+    if base > 0 && ti_is_scalar(base) {
+        return Option.Some(base as u32);
+    } else if form.us_keys && key != 0 {
+        return Option.Some(key);
+    }
+    return Option.None;
+}
+
+/// A Kitty `CSI key : shifted : base ; mods : kind ; text u` key.
+fn ti_kitty_key(c: TiCsi, form: InputForm, opts: Options) -> Event {
+    const key: u32 = c.p0 as u32;
+    const mods: u8 = ti_mods(c.p1, opts);
+    if opts.preserve_kitty_code {
+        return Event.Key(key, mods, ti_kind(c.sub1), key, ti_us_key(key, c.base, form));
+    }
+    const text: u32 = if ti_is_text_scalar(c.p2) {
+        c.p2 as u32
+    } else if (mods & keys.MOD_SHIFT) != 0 && ti_is_text_scalar(c.shifted) {
+        c.shifted as u32
+    } else {
+        0
+    };
+    const code: u32 = if text != 0 { text } else { ti_keypad(key) };
+    return Event.Key(code, mods, ti_kind(c.sub1), key, ti_us_key(key, c.base, form));
+}
+
+/// A C0 control or DEL byte as a key (Upstream `ti_control`).
+fn ti_control(b: u8) -> Event {
+    const c: u32 = b as u32;
+    if c == 9 {
+        return ti_key(keys.KEY_TAB, 0);
+    } else if c == 13 || c == 10 {
+        return ti_key(keys.KEY_ENTER, 0);
+    } else if c == 8 || c == 127 {
+        return ti_key(keys.KEY_BACKSPACE, 0);
+    } else if c == 27 {
+        return ti_key(keys.KEY_ESCAPE, 0);
+    } else if c == 0 {
+        return ti_key(32, keys.MOD_CTRL);
+    } else if c <= 26 {
+        return ti_key(c + 96, keys.MOD_CTRL);
+    }
+    return ti_key(c + 64, keys.MOD_CTRL);
+}
+
+/// Decodes one RFC 3629 UTF-8 scalar at `input[at..]` as `(scalar, len, valid)`.
+fn ti_decode_scalar(input: str, at: u64) -> (u32, u64, bool) {
+    const n: u64 = input.len as u64;
+    if at >= n {
+        return (0, 1, false);
+    }
+    const b0: u8 = input[at as usize];
+    if b0 < 0x80 {
+        return (b0 as u32, 1, true);
+    }
+    if b0 >= 0xc2 && b0 <= 0xdf {
+        if at + 1 >= n {
+            return (b0 as u32, 1, false);
+        }
+        const b1: u8 = input[(at + 1) as usize];
+        if (b1 & 0xc0) != 0x80 {
+            return (b0 as u32, 1, false);
+        }
+        const cp: u32 = (((b0 as u32) & 0x1f) << 6) | ((b1 as u32) & 0x3f);
+        return (cp, 2, true);
+    }
+    if b0 >= 0xe0 && b0 <= 0xef {
+        if at + 2 >= n {
+            return (b0 as u32, 1, false);
+        }
+        const b1: u8 = input[(at + 1) as usize];
+        const b2: u8 = input[(at + 2) as usize];
+        if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 {
+            return (b0 as u32, 1, false);
+        }
+        const cp: u32 = (((b0 as u32) & 0x0f) << 12) | (((b1 as u32) & 0x3f) << 6) | ((b2 as u32) & 0x3f);
+        if cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff) {
+            return (b0 as u32, 1, false);
+        }
+        return (cp, 3, true);
+    }
+    if b0 >= 0xf0 && b0 <= 0xf4 {
+        if at + 3 >= n {
+            return (b0 as u32, 1, false);
+        }
+        const b1: u8 = input[(at + 1) as usize];
+        const b2: u8 = input[(at + 2) as usize];
+        const b3: u8 = input[(at + 3) as usize];
+        if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80 {
+            return (b0 as u32, 1, false);
+        }
+        const cp: u32 = (((b0 as u32) & 0x07) << 18) | (((b1 as u32) & 0x3f) << 12) | (((b2 as u32) & 0x3f) << 6) | ((b3 as u32) & 0x3f);
+        if cp < 0x10000 || cp > 0x10fffd {
+            return (b0 as u32, 1, false);
+        }
+        return (cp, 4, true);
+    }
+    return (b0 as u32, 1, false);
+}
+
+/// Expected UTF-8 scalar length from a lead byte in `0xc2..=0xf4`.
+fn scalar_len(b: u8) -> u64 {
+    if b < 0xe0 {
+        return 2;
+    } else if b < 0xf0 {
+        return 3;
+    }
+    return 4;
+}
+
+/// Whether `b1` is a valid first continuation byte after UTF-8 lead `b0`.
+fn ti_utf8_first_cont(b0: u8, b1: u8) -> bool {
+    const lo: u8 = if b0 == 0xe0 { 0xa0 } else if b0 == 0xf0 { 0x90 } else { 0x80 };
+    const hi: u8 = if b0 == 0xed { 0x9f } else if b0 == 0xf4 { 0x8f } else { 0xbf };
+    return b1 >= lo && b1 <= hi;
+}
+
+/// Whether the truncated slice `input[at..]` is a valid prefix of a UTF-8 scalar.
+fn ti_utf8_prefix_valid(input: str, at: u64) -> bool {
+    const n: u64 = input.len as u64;
+    const avail: u64 = n - at;
+    if avail >= 2 && !ti_utf8_first_cont(input[at as usize], input[(at + 1) as usize]) {
+        return false;
+    }
+    if avail >= 3 && (input[(at + 2) as usize] & 0xc0) != 0x80 {
+        return false;
+    }
+    return true;
+}
+
+/// Decodes a non-UTF-8 high-bit byte as Alt+ASCII (eight-bit Meta mode).
+fn ti_alt_ascii(b: u8, mods: u8) -> Event {
+    const ascii: u8 = b & 0x7f;
+    const m: u8 = mods | keys.MOD_ALT;
+    if ascii < 0x20 || ascii == 0x7f {
+        const ev: Event = ti_control(ascii);
+        return match ev {
+            Event.Key(code, cm, kind, key, us_key) => Event.Key(code, cm | m, kind, key, us_key),
+            _ => ev,
+        };
+    }
+    return ti_typed(ascii as u32, m);
+}
+
+/// One key from the plain byte or UTF-8 scalar at `*at`, with `mods` added;
+/// `*at` moves past it. `Event.None` when the scalar is cut off.
+fn ti_plain(input: str, at: ^u64, mods: u8, final: bool, opts: Options) -> Event {
+    const in_len: u64 = input.len as u64;
+    const b: u8 = input[*at as usize];
+    if b < 0x20 || b == 0x7f {
+        *at = *at + 1;
+        const ev: Event = ti_control(b);
+        return match ev {
+            Event.Key(code, m, kind, key, us_key) => Event.Key(code, m | mods, kind, key, us_key),
+            _ => ev,
+        };
+    } else if b < 0x80 {
+        *at = *at + 1;
+        return ti_typed(b as u32, mods);
+    } else if b < 0xc2 || b >= 0xf5 {
+        *at = *at + 1;
+        if opts.eight_bit_meta {
+            return ti_alt_ascii(b, mods);
+        }
+        return Event.Unknown(ti_span(*at - 1, *at));
+    }
+    const n: u64 = scalar_len(b);
+    if *at + n > in_len {
+        if !ti_utf8_prefix_valid(input, *at) {
+            *at = *at + 1;
+            if opts.eight_bit_meta {
+                return ti_alt_ascii(b, mods);
+            }
+            return Event.Unknown(ti_span(*at - 1, *at));
+        } else if final {
+            if opts.eight_bit_meta {
+                *at = *at + 1;
+                return ti_alt_ascii(b, mods);
+            }
+            const from: u64 = *at;
+            *at = in_len;
+            return Event.Unknown(ti_span(from, in_len));
+        }
+        return Event.None;
+    }
+    const dec: (u32, u64, bool) = ti_decode_scalar(input, *at);
+    if !dec.2 || dec.1 != n {
+        *at = *at + 1;
+        if opts.eight_bit_meta {
+            return ti_alt_ascii(b, mods);
+        }
+        return Event.Unknown(ti_span(*at - 1, *at));
+    }
+    const s: u32 = dec.0;
+    const from: u64 = *at;
+    *at = *at + n;
+    if s >= 0x80 && s <= 0x9f {
+        return Event.Unknown(ti_span(from, *at));
+    }
+    return ti_typed(s, mods);
+}
+
+// ---- CSI parsing -------------------------------------------------------------
+
+/// Scans `input[at..]` (within `TI_CSI_MAX` bytes) for an xterm cursor-position
+/// report (`CSI row ; col R`, 1-based `1..=65535`).
+fn ti_scan_cpr(input: str, at: u64) -> TiCprScan {
+    const in_len: u64 = input.len as u64;
+    const n: u64 = if in_len > at { in_len - at } else { 0 };
+    if n < 2 || input[at as usize] != 27 || input[(at + 1) as usize] != 0x5b {
+        return TiCprScan.NotCpr;
+    }
+    const limit: u64 = umin(in_len, at + TI_CSI_MAX);
+    var semis: u64 = 0;
+    var field_digits: u64 = 0;
+    var row: u64 = 0;
+    var col: u64 = 0;
+    var i: u64 = at + 2;
+    while i < limit {
+        const b: u8 = input[i as usize];
+        if str_std.is_ascii_digit(b) {
+            const d: u64 = (b - 48) as u64;
+            if semis == 0 {
+                row = if row > 65535 { 65536 } else { row * 10 + d };
+            } else {
+                col = if col > 65535 { 65536 } else { col * 10 + d };
+            }
+            field_digits = field_digits + 1;
+        } else if b == 0x3b {
+            if field_digits == 0 || semis != 0 || row == 0 || row > 65535 {
+                return TiCprScan.NotCpr;
+            }
+            semis = 1;
+            field_digits = 0;
+        } else if b == 0x52 {
+            if semis == 1 && field_digits > 0 && col >= 1 && col <= 65535 {
+                return TiCprScan.Complete(i + 1);
+            }
+            return TiCprScan.NotCpr;
+        } else {
+            return TiCprScan.NotCpr;
+        }
+        i = i + 1;
+    }
+    if n < TI_CSI_MAX && ((semis == 0 && row <= 65535) || (semis == 1 && col <= 65535)) {
+        return TiCprScan.Partial;
+    }
+    return TiCprScan.NotCpr;
+}
+
+/// Parses the CSI whose parameters start at `from` with exclusive bound `limit`.
+/// `fin` is 0 when the input ends first, 1 when a non-CSI byte interrupts, and 2
+/// when `i >= limit` (the caller drains the rest through the final byte).
+fn ti_parse_csi_bounded(input: str, from: u64, limit: u64) -> TiCsi {
+    const in_len: u64 = input.len as u64;
+    const first: u8 = if from < in_len { input[from as usize] } else { 0 };
+    const marker: u8 = if first >= 0x3c && first <= 0x3f { first } else { 0 };
+    const start: u64 = if marker != 0 { from + 1 } else { from };
+    var c: TiCsi = ti_csi_base();
+    c.marker = marker;
+    c.end = in_len;
+    var i: u64 = start;
+    var field: u64 = 0;
+    var sub: u64 = 0;
+    var cur: u64 = 0;
+    var neg: bool = false;
+    var has_digit: bool = false;
+    while true {
+        if i >= in_len {
+            break;
+        } else if i >= limit {
+            c.fin = 2;
+            c.end = i;
+            break;
+        }
+        const b: u8 = input[i as usize];
+        if b >= 0x30 && b <= 0x39 {
+            if c.inter != 0 {
+                c.inter = 0xff;
+                i = i + 1;
+                has_digit = true;
+            } else {
+                const grown: u64 = cur * 10 + ((b - 48) as u64);
+                cur = if grown > TI_PARAM_MAX { TI_PARAM_MAX } else { grown };
+                i = i + 1;
+                has_digit = true;
+            }
+        } else if b == 0x2d && marker == 0x3c && c.inter == 0 && (field == 1 || field == 2) && sub == 0 && !neg && !has_digit {
+            // SGR mouse leading '-' on coordinate fields 1 and 2 clamps to 0.
+            i = i + 1;
+            cur = 0;
+            neg = true;
+            has_digit = false;
+        } else if b == 0x3b || b == 0x3a || (b >= 0x40 && b <= 0x7e) {
+            if marker == 0x3c && (!has_digit || b == 0x3a || (b == 0x3b && field >= 2) || (b >= 0x40 && field != 2)) {
+                c.inter = 0xff;
+            }
+            const val: u64 = if neg { 0 } else { cur };
+            if (b != 0x3b && b != 0x3a) || c.inter == 0 {
+                if sub == 0 {
+                    if field == 0 {
+                        c.p0 = val;
+                    } else if field == 1 {
+                        c.p1 = val;
+                    } else if field == 2 {
+                        c.p2 = val;
+                    } else if field == 3 {
+                        c.p3 = val;
+                    } else if field == 4 {
+                        c.p4 = val;
+                    } else if val != 0 {
+                        c.extra_nonzero = true;
+                    }
+                } else if sub == 1 && field == 1 {
+                    c.sub1 = val;
+                } else if field == 0 && sub == 1 {
+                    c.shifted = val;
+                } else if field == 0 && sub == 2 {
+                    c.base = val;
+                } else if val != 0 {
+                    c.extra_nonzero = true;
+                }
+            } else {
+                c.inter = 0xff;
+            }
+            if b == 0x3b {
+                if field == 1 {
+                    c.text_off = i + 1;
+                } else if field == 2 {
+                    c.text_end = i;
+                }
+                c.has_semi = true;
+                i = i + 1;
+                field = field + 1;
+                sub = 0;
+                cur = 0;
+                neg = false;
+                has_digit = false;
+            } else if b == 0x3a {
+                if field == 2 {
+                    c.has_more_text = true;
+                }
+                i = i + 1;
+                sub = sub + 1;
+                cur = 0;
+                neg = false;
+                has_digit = false;
+            } else {
+                if field == 2 {
+                    c.text_end = i;
+                }
+                c.fin = b;
+                c.end = i + 1;
+                break;
+            }
+        } else if b == 0x24 && marker == 0 && c.inter == 0 && field == 0 && sub == 0 && has_digit && !neg && ti_tilde_key(cur, options_base()) != 0 {
+            // rxvt marks Shift+key on single-parameter tilde keys with '$'.
+            c.p0 = cur;
+            c.fin = b;
+            c.end = i + 1;
+            break;
+        } else if b >= 0x20 && b <= 0x2f {
+            c.inter = if c.inter == 0 { b } else { 0xff };
+            i = i + 1;
+        } else if b >= 0x3c && b <= 0x3f {
+            c.inter = 0xff;
+            i = i + 1;
+        } else {
+            c.fin = 1;
+            c.end = i;
+            break;
+        }
+    }
+    return c;
+}
+
+/// Parses a standard `ESC [` CSI whose parameters start at `from` (`esc + 2`).
+fn ti_parse_csi(input: str, from: u64) -> TiCsi {
+    return ti_parse_csi_bounded(input, from, from - 2 + TI_CSI_MAX);
+}
+
+/// Key for a `CSI n ~` code; 0 when unknown.
+fn ti_tilde_key(n: u64, opts: Options) -> u32 {
+    if n == 1 || n == 7 {
+        return keys.KEY_HOME;
+    } else if n == 2 {
+        return keys.KEY_INSERT;
+    } else if n == 3 {
+        return keys.KEY_DELETE;
+    } else if n == 4 || n == 8 {
+        return keys.KEY_END;
+    } else if n == 5 {
+        return keys.KEY_PAGE_UP;
+    } else if n == 6 {
+        return keys.KEY_PAGE_DOWN;
+    } else if n >= 11 && n <= 15 {
+        return keys.KEY_F1 + ((n - 11) as u32);
+    } else if n >= 17 && n <= 21 {
+        return keys.KEY_F1 + ((n - 12) as u32);
+    } else if n >= 23 && n <= 26 {
+        return keys.KEY_F1 + ((n - 13) as u32);
+    } else if n == 28 {
+        return keys.KEY_F1 + 14;
+    } else if n == 29 {
+        if opts.menu_on_29 {
+            return keys.KEY_MENU;
+        }
+        return keys.KEY_F1 + 15;
+    } else if n >= 31 && n <= 34 {
+        return keys.KEY_F1 + ((n - 15) as u32);
+    } else if n == (keys.KEY_KP_BEGIN as u64) {
+        return keys.KEY_KP_BEGIN;
+    }
+    return 0;
+}
+
+/// Decodes xterm `modifyOtherKeys` `CSI 27 ; mods ; code ~`.
+fn ti_code_key(code: u64, mods: u8, unknown: Event) -> Event {
+    if code == 27 {
+        return ti_key(keys.KEY_ESCAPE, mods);
+    }
+    if code == 13 {
+        return ti_key(keys.KEY_ENTER, mods);
+    }
+    if code == 9 {
+        return ti_key(keys.KEY_TAB, mods);
+    }
+    if code == 8 || code == 127 {
+        return ti_key(keys.KEY_BACKSPACE, mods);
+    }
+    if code == 0 || !ti_is_scalar(code) || code < 32 || (code >= 0x80 && code <= 0x9f) {
+        return unknown;
+    }
+    return ti_typed(code as u32, mods);
+}
+
+/// Lowest pressed mouse button bit (0..2 or 4..7) in `held`, or 3 if none.
+fn ti_lowest_held(held: u8) -> u8 {
+    const active: u8 = held & 0xf7;
+    if active == 0 {
+        return 3;
+    }
+    return ((active as u64).trailing_zeros()) as u8;
+}
+
+/// Key for a letter-final CSI or SS3 key; 0 when unknown.
+fn ti_letter_key(f: u8) -> u32 {
+    if f == 0x41 {
+        return keys.KEY_UP;
+    } else if f == 0x42 {
+        return keys.KEY_DOWN;
+    } else if f == 0x43 {
+        return keys.KEY_RIGHT;
+    } else if f == 0x44 {
+        return keys.KEY_LEFT;
+    } else if f == 0x45 {
+        return keys.KEY_KP_BEGIN;
+    } else if f == 0x48 {
+        return keys.KEY_HOME;
+    } else if f == 0x46 {
+        return keys.KEY_END;
+    } else if f >= 0x50 && f <= 0x53 {
+        return keys.KEY_F1 + ((f as u32) - 80);
+    } else if f == 0x4d {
+        return keys.KEY_ENTER;
+    }
+    return 0;
+}
+
+fn ti_kind(sub: u64) -> u8 {
+    if sub >= 1 && sub <= 3 {
+        return sub as u8;
+    }
+    return KEY_PRESS;
+}
+
+// ---- Event matchers ----------------------------------------------------------
+
+fn ev_is_unknown(ev: Event) -> bool {
+    match ev {
+        Event.Unknown(_) => {
+            return true;
+        }
+        _ => {
+            return false;
+        }
+    }
+}
+
+fn ev_is_key(ev: Event) -> bool {
+    match ev {
+        Event.Key(_, _, _, _, _) => {
+            return true;
+        }
+        _ => {
+            return false;
+        }
+    }
+}
+
+/// Whether `ev` is a key that types `c` in the active layout (`q` for quit).
+pub fn ev_types(ev: Event, c: u32) -> bool {
+    match ev {
+        Event.Key(code, _, kind, key, _) => {
+            if kind == KEY_RELEASE {
+                const norm: u32 = ti_keypad(key);
+                return norm == c || (c >= 65 && c <= 90 && norm == c + 32);
+            }
+            return code == c;
+        }
+        _ => {
+            return false;
+        }
+    }
+}
+
+/// Whether `ev` is the key at the place `at` has on a US layout.
+pub fn ev_at_us_key(ev: Event, at: u32) -> bool {
+    match ev {
+        Event.Key(_, _, _, _, us_key) => {
+            match us_key {
+                Option.Some(value) => {
+                    return value == at;
+                }
+                Option.None => {
+                    return false;
+                }
+            }
+        }
+        _ => {
+            return false;
+        }
+    }
+}
+
+/// The index of the binding in `binds` that `ev` takes, `None` for none.
+/// Bindings by place come first.
+pub fn ev_binding(ev: Event, binds: []KeyBind) -> Option(u64) {
+    var i: usize = 0;
+    while i < binds.len {
+        const bind: KeyBind = binds[i];
+        match bind {
+            KeyBind.AtUsKey(at) => {
+                if ev_at_us_key(ev, at) {
+                    return Option.Some(i as u64);
+                }
+            }
+            KeyBind.Types(_) => {
+                // handled in the second pass below
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < binds.len {
+        const bind: KeyBind = binds[i];
+        match bind {
+            KeyBind.Types(c) => {
+                if ev_types(ev, c) {
+                    return Option.Some(i as u64);
+                }
+            }
+            KeyBind.AtUsKey(_) => {
+                // handled in the first pass above
+            }
+        }
+        i = i + 1;
+    }
+    return Option.None;
+}
+
+// ---- mouse -------------------------------------------------------------------
+
+/// An SGR 1006 report to an `Event.Mouse` (Upstream `ti_mouse`).
+fn ti_mouse(cb: u64, col: u64, row: u64, release: bool, form: InputForm, unknown: Event) -> Event {
+    const low: u64 = cb & 3;
+    var mods: u8 = 0;
+    if (cb & 4) != 0 {
+        mods = mods | keys.MOD_SHIFT;
+    }
+    if (cb & 8) != 0 {
+        mods = mods | keys.MOD_ALT;
+    }
+    if (cb & 16) != 0 {
+        mods = mods | keys.MOD_CTRL;
+    }
+    const extra: bool = (cb & 128) != 0;
+    const wheel: bool = !extra && (cb & 64) != 0;
+    var button: u8 = (if extra { low + 4 } else { low }) as u8;
+    var kind: u8 = MOUSE_PRESS;
+    if (cb & 256) != 0 {
+        kind = MOUSE_LEAVE;
+    } else if (cb & 32) != 0 {
+        // Check motion before wheel: URxvt keeps the wheel bit set during motion.
+        if wheel {
+            const held: u8 = ti_lowest_held(form.held_buttons);
+            if held < 3 {
+                kind = MOUSE_DRAG;
+                button = held;
+            } else {
+                kind = MOUSE_MOVE;
+                button = 3;
+            }
+        } else if !extra && low == 3 {
+            kind = MOUSE_MOVE;
+        } else {
+            kind = MOUSE_DRAG;
+        }
+    } else if wheel {
+        // A wheel release carries no scroll action.
+        if release {
+            return unknown;
+        }
+        kind = MOUSE_SCROLL_UP + (low as u8);
+    } else if !extra && low == 3 {
+        // X10 and ConEmu encode release with button 3; resolve to lowest held.
+        const held: u8 = ti_lowest_held(form.held_buttons);
+        if release && held != 3 {
+            kind = MOUSE_RELEASE;
+            button = held;
+        } else {
+            return unknown;
+        }
+    } else if release {
+        kind = MOUSE_RELEASE;
+    } else {
+        kind = MOUSE_PRESS;
+    }
+    const c: u64 = if col > 0 { col - 1 } else { 0 };
+    const r: u64 = if row > 0 { row - 1 } else { 0 };
+    if !form.pixels {
+        return Event.Mouse(kind, button, c as u32, r as u32, mods, 128, 128);
+    }
+    const w: u64 = form.w as u64;
+    const h: u64 = form.h as u64;
+    const mc: u32 = if w == 0 { 0 } else { (c / w) as u32 };
+    const mr: u32 = if h == 0 { 0 } else { (r / h) as u32 };
+    const sx: u8 = if w == 0 { 128 } else { ((c % w) * 256 / w) as u8 };
+    const sy: u8 = if h == 0 { 128 } else { ((r % h) * 256 / h) as u8 };
+    return Event.Mouse(kind, button, mc, mr, mods, sx, sy);
+}
+
+/// Decodes an X10 mouse report whose 3 raw payload bytes begin at `payload`.
+fn decode_x10_mouse(input: str, start: u64, payload: u64, final: bool, form: InputForm) -> TiPiece {
+    const in_len: u64 = input.len as u64;
+    const have: u64 = in_len - payload;
+    const avail: u64 = payload + umin(have, 3);
+    var k: u64 = payload;
+    while k < avail {
+        const pb: u8 = input[k as usize];
+        if pb <= 0x1f && (pb != 0 || k == payload) {
+            return ti_piece(Event.Unknown(ti_span(start, k)), k - start, Option.Some(RawProtocol.Csi));
+        }
+        k = k + 1;
+    }
+    if have < 3 {
+        if !final {
+            return ti_piece(Event.None, 0, Option.None);
+        }
+        return ti_piece(Event.Unknown(ti_span(start, in_len)), in_len - start, Option.Some(RawProtocol.Csi));
+    }
+    const cb: u64 = ((input[payload as usize] as u64) + 256 - 32) & 0xff;
+    const col: u64 = (((input[(payload + 1) as usize] as u64) + 256 - 33) & 0xff) + 1;
+    const row: u64 = (((input[(payload + 2) as usize] as u64) + 256 - 33) & 0xff) + 1;
+    // Exclude motion (32), wheel (64), extra-button (128) bits so cb=131 stays a press.
+    const release: bool = (cb & 0xe3) == 3;
+    var xf: InputForm = form;
+    xf.pixels = false;
+    if release && ti_lowest_held(xf.held_buttons) == 3 {
+        xf.held_buttons = 1;
+    }
+    const after: u64 = payload + 3;
+    return ti_piece(ti_mouse(cb, col, row, release, xf, Event.Unknown(ti_span(start, after))), after - start, Option.Some(RawProtocol.Csi));
+}
+
+// ---- resize ------------------------------------------------------------------
+
+fn ti_scale_px(px: u64, raw_cells: u64, clamped_cells: u64) -> u32 {
+    if raw_cells <= clamped_cells || raw_cells == 0 {
+        return umin(px, 0xffff_ffff) as u32;
+    } else if px >= raw_cells {
+        return umin((px / raw_cells) * clamped_cells, 0xffff_ffff) as u32;
+    }
+    return 0;
+}
+
+fn ti_resize_event(raw_cols: u64, raw_rows: u64, raw_width: u64, raw_height: u64, inband: bool) -> Event {
+    const cols: u32 = umin(raw_cols, MAX_TERM_COLS as u64) as u32;
+    const rows: u32 = umin(raw_rows, MAX_TERM_ROWS as u64) as u32;
+    const width: u32 = ti_scale_px(raw_width, raw_cols, cols as u64);
+    const height: u32 = ti_scale_px(raw_height, raw_rows, rows as u64);
+    return Event.Resize(cols, rows, width, height, inband);
+}
+
+fn ti_resize(c: TiCsi, inband: bool) -> Event {
+    return ti_resize_event(c.p2, c.p1, c.p4, c.p3, inband);
+}
+
+// ---- CSI event ---------------------------------------------------------------
+
+/// The event of a complete CSI `c` starting at `esc`.
+fn ti_csi_event(c: TiCsi, esc: u64, form: InputForm, trusted_report: bool, opts: Options) -> Event {
+    const mods: u8 = ti_mods(c.p1, opts);
+    const unknown: Event = Event.Unknown(ti_span(esc, c.end));
+    if c.marker == 0 && c.inter == 0 {
+        if c.fin == 0x75 { // 'u'
+            if !ti_is_scalar(c.p0) || (c.p0 >= 0x80 && c.p0 <= 0x9f) || (c.p0 == 0 && !ti_is_text_scalar(c.p2)) {
+                return unknown;
+            }
+            return ti_kitty_key(c, form, opts);
+        } else if c.fin == 0x7e { // '~'
+            if c.p0 == 27 && c.p2 != 0 {
+                return ti_code_key(c.p2, mods, unknown);
+            }
+            const k: u32 = ti_tilde_key(c.p0, opts);
+            if k == 0 {
+                return unknown;
+            }
+            return Event.Key(k, mods, ti_kind(c.sub1), k, ti_us_key(k, 0, form));
+        } else if (c.fin == 0x24 || c.fin == 0x5e || c.fin == 0x40) && c.p1 == 0 && c.p2 == 0 { // '$' '^' '@'
+            const k: u32 = ti_tilde_key(c.p0, opts);
+            const rm: u8 = if c.fin == 0x24 { keys.MOD_SHIFT } else if c.fin == 0x5e { keys.MOD_CTRL } else { keys.MOD_SHIFT | keys.MOD_CTRL };
+            if k == 0 {
+                return unknown;
+            }
+            return Event.Key(k, rm, KEY_PRESS, k, ti_us_key(k, 0, form));
+        } else if c.fin == 0x5a { // 'Z'
+            const lmods: u8 = if c.has_semi { mods } else { ti_mods(c.p0, opts) };
+            return ti_key(keys.KEY_TAB, keys.MOD_SHIFT | lmods);
+        } else if c.fin == 0x49 || c.fin == 0x4f { // 'I' 'O'
+            if c.end == esc + 3 {
+                return Event.Focus(c.fin == 0x49);
+            }
+            return unknown;
+        } else if c.fin == 0x74 { // 't'
+            if c.p0 == 48 {
+                return ti_resize(c, true);
+            }
+            return unknown;
+        } else if c.fin == 0x52 { // 'R'
+            if !form.kitty_active && ((c.p0 <= 256 && !c.has_semi) || (!form.expect_cpr && c.p0 == 1 && c.p1 >= 2 && c.p1 <= 256)) {
+                const k: u32 = keys.KEY_F1 + 2;
+                const lmods: u8 = if c.has_semi { mods } else { ti_mods(c.p0, opts) };
+                return Event.Key(k, lmods, ti_kind(c.sub1), k, ti_us_key(k, 0, form));
+            }
+            return unknown;
+        } else if c.fin >= 0x61 && c.fin <= 0x65 { // 'a'..'e'
+            const mfield: u64 = if c.has_semi { c.p1 } else { c.p0 };
+            const k: u32 = ti_letter_key((c.fin - 32) as u8);
+            return Event.Key(k, ti_mods(mfield, opts) | keys.MOD_SHIFT, ti_kind(c.sub1), k, ti_us_key(k, 0, form));
+        }
+        const k: u32 = ti_letter_key(c.fin);
+        if k == 0 || k == keys.KEY_ENTER {
+            return unknown;
+        }
+        const lmods: u8 = if c.has_semi { mods } else { ti_mods(c.p0, opts) };
+        return Event.Key(k, lmods, ti_kind(c.sub1), k, ti_us_key(k, 0, form));
+    } else if c.marker == 0x3c && c.inter == 0 && (c.fin == 0x4d || c.fin == 0x6d) { // '<' M/m
+        return ti_mouse(c.p0, c.p1, c.p2, c.fin == 0x6d, form, unknown);
+    } else if c.marker == 0x3f && c.inter == 0 && c.fin == 0x75 { // '? u'
+        return Event.KittyFlags(c.p0 as u32);
+    } else if c.marker == 0x3f && c.inter == 0 && c.fin == 0x63 { // '? c'
+        return Event.DeviceAttrs;
+    } else if c.marker == 0x3f && c.inter == 0 && c.fin == 0x6e && c.p0 == 997 && (c.p1 == 1 || c.p1 == 2) { // '? n'
+        return Event.Background(c.p1 == 2, Option.None);
+    } else if c.marker == 0x3f && c.inter == 0x24 && c.fin == 0x79 && c.p1 <= 4 { // '? $ y'
+        return Event.Mode(c.p0 as u32, c.p1 as u8);
+    } else if c.marker == 61 && c.inter == 0 && c.fin == 119 { // '=' w'
+        return Event.Frames(c.p0 as u32, c.p1 as u32);
+    } else if trusted_report && c.marker == 61 && c.inter == 0 && c.fin == 0x74 && (c.p0 == 48 || c.p0 == 49) { // '=' t'
+        return ti_resize(c, false);
+    }
+    return unknown;
+}
+
+// ---- the escape dispatcher ---------------------------------------------------
+
+/// Decodes the escape sequence starting at `esc`.
+fn ti_escape(input: str, esc: u64, final: bool, form: InputForm, trusted_report: bool, opts: Options) -> TiPiece {
+    const in_len: u64 = input.len as u64;
+    if esc + 1 >= in_len {
+        if final {
+            return ti_piece(ti_key(keys.KEY_ESCAPE, 0), 1, Option.None);
+        }
+        return ti_piece(Event.None, 0, Option.None);
+    }
+    const b: u8 = input[(esc + 1) as usize];
+    if b == 0x5b { // '['
+        // Linux console F1..F5: ESC [ [ A..E, and PuTTY's ESC [ [ n ~ keys.
+        if esc + 2 < in_len && input[(esc + 2) as usize] == 0x5b {
+            if esc + 3 >= in_len {
+                if final {
+                    return ti_piece(Event.Unknown(ti_span(esc, in_len)), in_len - esc, Option.Some(RawProtocol.Csi));
+                }
+                return ti_piece(Event.None, 0, Option.None);
+            }
+            const fb: u8 = input[(esc + 3) as usize];
+            if fb >= 0x41 && fb <= 0x45 { // 'A'..'E'
+                return ti_piece(ti_key(keys.KEY_F1 + ((fb - 0x41) as u32), 0), 4, Option.Some(RawProtocol.Csi));
+            }
+            if fb < 0x20 || fb == 0x7f {
+                return ti_piece(Event.Unknown(ti_span(esc, esc + 3)), 3, Option.Some(RawProtocol.Csi));
+            }
+            if str_std.is_ascii_digit(fb) || fb == 0x3b {
+                const bc: TiCsi = ti_parse_csi_bounded(input, esc + 3, esc + TI_CSI_MAX);
+                if bc.fin == 0 {
+                    if !final {
+                        return ti_piece(Event.None, 0, Option.None);
+                    }
+                    return ti_piece(Event.Unknown(ti_span(esc, in_len)), in_len - esc, Option.Some(RawProtocol.Csi));
+                } else if bc.fin == 1 {
+                    const after: u64 = if bc.end > esc + 3 { bc.end } else { esc + 3 };
+                    return ti_piece(Event.Unknown(ti_span(esc, after)), after - esc, Option.Some(RawProtocol.Csi));
+                } else if bc.fin == 2 {
+                    var p: TiPiece = ti_piece(Event.Unknown(ti_span(esc, bc.end)), bc.end - esc, Option.Some(RawProtocol.Csi));
+                    p.drain_proto = Option.Some(RawProtocol.Csi);
+                    return p;
+                }
+                if bc.marker == 0 && bc.inter == 0 && bc.fin == 0x7e {
+                    const k: u32 = ti_tilde_key(bc.p0, opts);
+                    if k != 0 {
+                        return ti_piece(Event.Key(k, ti_mods(bc.p1, opts), ti_kind(bc.sub1), k, ti_us_key(k, 0, form)), bc.end - esc, Option.Some(RawProtocol.Csi));
+                    }
+                }
+                return ti_piece(Event.Unknown(ti_span(esc, bc.end)), bc.end - esc, Option.Some(RawProtocol.Csi));
+            }
+            return ti_piece(Event.Unknown(ti_span(esc, esc + 4)), 4, Option.Some(RawProtocol.Csi));
+        }
+        const c: TiCsi = ti_parse_csi(input, esc + 2);
+        if c.fin == 0 {
+            if !final {
+                return ti_piece(Event.None, 0, Option.None);
+            } else if esc + 2 == in_len {
+                return ti_piece(ti_key(91, keys.MOD_ALT), in_len - esc, Option.None);
+            }
+            return ti_piece(Event.Unknown(ti_span(esc, in_len)), in_len - esc, Option.Some(RawProtocol.Csi));
+        } else if c.fin == 1 {
+            const after: u64 = if c.end > esc + 2 { c.end } else { esc + 2 };
+            return ti_piece(Event.Unknown(ti_span(esc, after)), after - esc, Option.Some(RawProtocol.Csi));
+        } else if c.fin == 2 {
+            var p: TiPiece = ti_piece(Event.Unknown(ti_span(esc, c.end)), c.end - esc, Option.Some(RawProtocol.Csi));
+            p.drain_proto = Option.Some(RawProtocol.Csi);
+            return p;
+        } else if c.marker == 0 && c.inter == 0 && c.fin == 0x7e && c.p0 == 200
+            && !c.extra_nonzero && c.p1 == 0 && c.p2 == 0 && c.p3 == 0 && c.p4 == 0 && c.sub1 == 0 && c.shifted == 0 && c.base == 0 {
+            // Bracketed-paste open: CSI 200 ~
+            return ti_piece(Event.Paste(ti_span(c.end, c.end)), c.end - esc, Option.Some(RawProtocol.Csi));
+        } else if c.marker == 0 && c.inter == 0 && c.fin == 0x4d && c.end == esc + 3 { // 'M'
+            return decode_x10_mouse(input, esc, c.end, final, form);
+        }
+        const ev: Event = ti_csi_event(c, esc, form, trusted_report, opts);
+        var is_cpr: bool = false;
+        if c.marker == 0 && c.inter == 0 && c.fin == 0x52 && ev_is_unknown(ev) {
+            match ti_scan_cpr(input, esc) {
+                TiCprScan.Complete(end) => {
+                    is_cpr = end == c.end;
+                }
+                _ => {
+                    is_cpr = false;
+                }
+            }
+        }
+        const is_kitty: bool = c.marker == 0 && c.inter == 0 && c.fin == 0x75 && ev_is_key(ev);
+        var p: TiPiece = ti_piece(ev, c.end - esc, Option.Some(RawProtocol.Csi));
+        p.is_cpr = is_cpr;
+        if is_kitty && c.text_end > c.text_off {
+            p.kitty_text_off = c.text_off - esc;
+            p.kitty_text_end = c.text_end - esc;
+        }
+        p.kitty_more_text = is_kitty && c.has_more_text;
+        return p;
+    } else if b == 0x4f { // 'O'
+        if esc + 2 >= in_len {
+            if final {
+                return ti_piece(ti_typed(79, keys.MOD_ALT), in_len - esc, Option.None);
+            }
+            return ti_piece(Event.None, 0, Option.None);
+        }
+        // SS3: ESC O [mods] final (accepts optional digits and ';' modifier).
+        var i: u64 = esc + 2;
+        const p_limit: u64 = esc + 18;
+        var p0: u64 = 0;
+        var p1: u64 = 0;
+        var seen_semi: bool = false;
+        while i < in_len && i < p_limit {
+            const ch: u8 = input[i as usize];
+            if ch >= 48 && ch <= 57 {
+                if seen_semi {
+                    if p1 < 1000 {
+                        p1 = p1 * 10 + ((ch - 48) as u64);
+                    }
+                } else {
+                    if p0 < 1000 {
+                        p0 = p0 * 10 + ((ch - 48) as u64);
+                    }
+                }
+                i = i + 1;
+            } else if ch == 0x3b && !seen_semi {
+                seen_semi = true;
+                i = i + 1;
+            } else {
+                break;
+            }
+        }
+        if i >= p_limit {
+            var p: TiPiece = ti_piece(Event.Unknown(ti_span(esc, i)), i - esc, Option.Some(RawProtocol.Ss3));
+            p.drain_proto = Option.Some(RawProtocol.Ss3);
+            return p;
+        } else if i >= in_len {
+            if !final {
+                return ti_piece(Event.None, 0, Option.None);
+            }
+            return ti_piece(Event.Unknown(ti_span(esc, in_len)), in_len - esc, Option.Some(RawProtocol.Ss3));
+        }
+        const fin: u8 = input[i as usize];
+        if fin >= 0x20 && fin <= 0x3f {
+            var p: TiPiece = ti_piece(Event.Unknown(ti_span(esc, i)), i - esc, Option.Some(RawProtocol.Ss3));
+            p.drain_proto = Option.Some(RawProtocol.Ss3);
+            return p;
+        } else if fin < 0x40 || fin > 0x7e {
+            return ti_piece(Event.Unknown(ti_span(esc, i)), i - esc, Option.Some(RawProtocol.Ss3));
+        }
+        const after: u64 = i + 1;
+        const mods: u8 = ti_mods(if seen_semi { p1 } else { p0 }, opts);
+        const kp: u32 = if fin == 0x58 {
+            61
+        } else if fin == 0x6a {
+            42
+        } else if fin == 0x6b {
+            43
+        } else if fin == 0x6c {
+            44
+        } else if fin == 0x6d {
+            45
+        } else if fin == 0x6e {
+            46
+        } else if fin == 0x6f {
+            47
+        } else if fin >= 0x70 && fin <= 0x79 {
+            48 + ((fin - 0x70) as u32)
+        } else {
+            0
+        };
+        const ev: Event = if kp != 0 {
+            ti_typed(kp, mods)
+        } else if fin >= 0x61 && fin <= 0x65 {
+            ti_key(ti_letter_key((fin - 32) as u8), mods | keys.MOD_CTRL)
+        } else {
+            const k: u32 = ti_letter_key(fin);
+            if k == 0 {
+                Event.Unknown(ti_span(esc, after))
+            } else {
+                ti_key(k, mods)
+            }
+        };
+        return ti_piece(ev, after - esc, Option.Some(RawProtocol.Ss3));
+    } else if b == 27 && esc + 2 < in_len && (input[(esc + 2) as usize] == 0x5b || input[(esc + 2) as usize] == 0x4f) {
+        // Split off the first ESC once a CSI or SS3 body byte follows.
+        if esc + 3 >= in_len && !final {
+            return ti_piece(Event.None, 0, Option.None);
+        } else if esc + 3 < in_len && input[(esc + 3) as usize] >= 0x20 && input[(esc + 3) as usize] <= 0x7e {
+            return ti_piece(ti_key(keys.KEY_ESCAPE, 0), 1, Option.None);
+        }
+        return ti_piece(ti_key(keys.KEY_ESCAPE, keys.MOD_ALT), 2, Option.None);
+    }
+    var at: u64 = esc + 1;
+    const ev: Event = ti_plain(input, ^at, keys.MOD_ALT, final, opts);
+    const after: u64 = if at > esc + 1 { at } else { esc };
+    const out_ev: Event = if ev_is_unknown(ev) { Event.Unknown(ti_span(esc, after)) } else { ev };
+    return ti_piece(out_ev, after - esc, Option.None);
+}
+
+// ---- OSC / DCS / APC framing (P6.1-local; reply payloads are P6.3) ----------
+
+/// Whether `b` introduces a control string (OSC/DCS/APC/PM/SOS).
+fn is_string_intro(b: u8) -> bool {
+    return b == 0x5d || b == 0x50 || b == 0x5f || b == 0x5e || b == 0x58; // ] P _ ^ X
+}
+
+/// Raw protocol family for a control-string introducer.
+fn string_proto(b: u8) -> RawProtocol {
+    if b == 0x5d {
+        return RawProtocol.Osc;
+    }
+    if b == 0x50 {
+        return RawProtocol.Dcs;
+    }
+    return RawProtocol.Apc;
+}
+
+/// Frames the control string at `esc` (ESC + introducer at `esc`/`esc+1`).
+/// Returns the exclusive end offset and whether a terminator was found. OSC
+/// (BEL-allowed) ends at BEL, ETX, or ST (`ESC \`); DCS/APC end at ETX or ST.
+/// A bare `ESC` not followed by `\` ends the frame there (left for the caller).
+fn frame_control_string(input: str, esc: u64, allow_bel: bool) -> (u64, bool) {
+    const n: u64 = input.len as u64;
+    var i: u64 = esc + 2;
+    while i < n {
+        const b: u8 = input[i as usize];
+        if b == 0x03 {
+            // ETX aborts.
+            return (i + 1, true);
+        }
+        if allow_bel && b == 0x07 {
+            return (i + 1, true);
+        }
+        if b == 0x1b {
+            if i + 1 < n && input[(i + 1) as usize] == 0x5c {
+                // ST = ESC \
+                return (i + 2, true);
+            }
+            // Bare ESC: end the frame here, leaving the ESC for the caller.
+            return (i, false);
+        }
+        i = i + 1;
+    }
+    return (n, false);
+}
+
+// ---- public decode entry -----------------------------------------------------
+
+/// Decodes one event from the front of `input`, returning the piece (event,
+/// bytes consumed, protocol). Mirrors Upstream's `ti_piece` dispatch, extended to
+/// frame OSC/DCS/APC/PM/SOS control strings as one `Event.Unknown` span.
+///
+/// `final` says no more input is coming: an incomplete sequence then resolves
+/// (Alt+ESC, Alt+[ for a bare `ESC [`, Unknown over the tail) instead of
+/// returning `Event.None`.
+pub fn decode(input: str, final: bool, form: InputForm, trusted_report: bool, opts: Options) -> TiPiece {
+    const n: u64 = input.len as u64;
+    if n == 0 {
+        return ti_piece(Event.None, 0, Option.None);
+    }
+    if input[0] == 27 {
+        if n >= 2 && is_string_intro(input[1]) {
+            const fr: (u64, bool) = frame_control_string(input, 0, input[1] == 0x5d);
+            const proto: RawProtocol = string_proto(input[1]);
+            if fr.1 {
+                return ti_piece(Event.Unknown(ti_span(0, fr.0)), fr.0, Option.Some(proto));
+            }
+            if final {
+                return ti_piece(Event.Unknown(ti_span(0, n)), n, Option.Some(proto));
+            }
+            return ti_piece(Event.None, 0, Option.None);
+        }
+        return ti_escape(input, 0, final, form, trusted_report, opts);
+    }
+    var at: u64 = 0;
+    const ev: Event = ti_plain(input, ^at, 0, final, opts);
+    return ti_piece(ev, at, Option.None);
+}
+
+/// Decodes every event in `input` until it is exhausted or an incomplete
+/// sequence is hit (which stops decoding, leaving the unconsumed prefix).
+/// Appends each event to `out`.
+pub fn decode_all(input: str, final: bool, form: InputForm, opts: Options, out: ^vec.Vec(Event)) -> void {
+    var off: u64 = 0;
+    const n: u64 = input.len as u64;
+    while off < n {
+        const rest: str = input[off as usize..];
+        const piece: TiPiece = decode(rest, final, form, false, opts);
+        if piece.n == 0 {
+            break;
+        }
+        out.push(piece.ev);
+        off = off + piece.n;
+    }
+}
+
+// ---- debugging ---------------------------------------------------------------
+
+fn push_u64(out: ^str_std.String, v: u64) -> void {
+    if v == 0 {
+        out.push_byte(0x30);
+        return;
+    }
+    var div: u64 = 10000000000000000000;
+    while div > 0 && v / div == 0 {
+        div = div / 10;
+    }
+    while div > 0 {
+        const d: u64 = (v / div) % 10;
+        out.push_byte((0x30 + d) as u8);
+        div = div / 10;
+    }
+}
+
+/// A canonical printable rendering of an event, for tests and debugging.
+pub fn describe(ev: Event) -> str_std.String {
+    var out: str_std.String = str_std.String.new();
+    match ev {
+        Event.None => {
+            out.push_str("None");
+        }
+        Event.Key(code, mods, kind, key, us) => {
+            out.push_str("Key(");
+            push_u64(^out, code as u64);
+            out.push_str(",");
+            push_u64(^out, mods as u64);
+            out.push_str(",");
+            push_u64(^out, kind as u64);
+            out.push_str(",");
+            push_u64(^out, key as u64);
+            out.push_str(",");
+            match us {
+                Option.Some(v) => {
+                    push_u64(^out, v as u64);
+                }
+                Option.None => {
+                    out.push_str("-");
+                }
+            }
+            out.push_str(")");
+        }
+        Event.Mouse(kind, button, col, row, mods, sx, sy) => {
+            out.push_str("Mouse(");
+            push_u64(^out, kind as u64);
+            out.push_str(",");
+            push_u64(^out, button as u64);
+            out.push_str(",");
+            push_u64(^out, col as u64);
+            out.push_str(",");
+            push_u64(^out, row as u64);
+            out.push_str(",");
+            push_u64(^out, mods as u64);
+            out.push_str(",");
+            push_u64(^out, sx as u64);
+            out.push_str(",");
+            push_u64(^out, sy as u64);
+            out.push_str(")");
+        }
+        Event.Paste(sp) => {
+            out.push_str("Paste(");
+            push_u64(^out, sp.off as u64);
+            out.push_str(",");
+            push_u64(^out, sp.len as u64);
+            out.push_str(")");
+        }
+        Event.Focus(g) => {
+            out.push_str("Focus(");
+            push_u64(^out, if g { 1 } else { 0 });
+            out.push_str(")");
+        }
+        Event.Mode(mode, value) => {
+            out.push_str("Mode(");
+            push_u64(^out, mode as u64);
+            out.push_str(",");
+            push_u64(^out, value as u64);
+            out.push_str(")");
+        }
+        Event.KittyFlags(flags) => {
+            out.push_str("KittyFlags(");
+            push_u64(^out, flags as u64);
+            out.push_str(")");
+        }
+        Event.Background(light, rgb) => {
+            out.push_str("Background(");
+            push_u64(^out, if light { 1 } else { 0 });
+            out.push_str(",");
+            match rgb {
+                Option.Some(v) => {
+                    push_u64(^out, v as u64);
+                }
+                Option.None => {
+                    out.push_str("-");
+                }
+            }
+            out.push_str(")");
+        }
+        Event.DeviceAttrs => {
+            out.push_str("DeviceAttrs");
+        }
+        Event.Unknown(sp) => {
+            out.push_str("Unknown(");
+            push_u64(^out, sp.off as u64);
+            out.push_str(",");
+            push_u64(^out, sp.len as u64);
+            out.push_str(")");
+        }
+        Event.Resize(cols, rows, w, h, inband) => {
+            out.push_str("Resize(");
+            push_u64(^out, cols as u64);
+            out.push_str(",");
+            push_u64(^out, rows as u64);
+            out.push_str(",");
+            push_u64(^out, w as u64);
+            out.push_str(",");
+            push_u64(^out, h as u64);
+            out.push_str(",");
+            push_u64(^out, if inband { 1 } else { 0 });
+            out.push_str(")");
+        }
+        Event.Frames(nn, mark) => {
+            out.push_str("Frames(");
+            push_u64(^out, nn as u64);
+            out.push_str(",");
+            push_u64(^out, mark as u64);
+            out.push_str(")");
+        }
+        Event.Foreground(rgb) => {
+            out.push_str("Foreground(");
+            push_u64(^out, rgb as u64);
+            out.push_str(")");
+        }
+        Event.Palette(slot, rgb) => {
+            out.push_str("Palette(");
+            push_u64(^out, slot as u64);
+            out.push_str(",");
+            push_u64(^out, rgb as u64);
+            out.push_str(")");
+        }
+        Event.Truecolor => {
+            out.push_str("Truecolor");
+        }
+        Event.TermVersion(kind, major, minor, patch) => {
+            out.push_str("TermVersion(");
+            out.push_str(term_kind_name(kind));
+            out.push_str(",");
+            push_u64(^out, major as u64);
+            out.push_str(",");
+            push_u64(^out, minor as u64);
+            out.push_str(",");
+            push_u64(^out, patch as u64);
+            out.push_str(")");
+        }
+    }
+    return out;
+}

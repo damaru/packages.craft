@@ -1,0 +1,565 @@
+// p12_color_caps.craft — P12.4(b) demo: terminal capability detection/mapping.
+//
+// Builds `Caps` states from env/term names (caps_for / caps_for_env /
+// caps_from_term_env / caps_from_remote_env_snapshot) and from scripted
+// capability queries (write_caps_probe* byte streams answered through
+// caps_replies.apply_reply_raw), then asserts the mapped capabilities
+// (depth, glyphs, osc8/osc52, rep, bce, mux, notify, width_method, image
+// protocol, sync policy, palette quantizer, OSC 11 ground) against
+// hand-computed expectations.
+//
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use text = include(std/str.craft);
+use cc = include(../terminal/src/color_caps.craft);
+use cr = include(../terminal/src/caps_replies.craft);
+use esc = include(../terminal/src/escape.craft);
+use enc = include(../terminal/src/encode.craft);
+use sub = include(../terminal/src/subcell.craft);
+use meas = include(../tokens/src/measure.craft);
+use th = include(../tokens/src/theme.craft);
+
+// Report one failing assertion; returns 1 when cond is false, else 0.
+fn check(label: str, cond: bool) -> u32 {
+    if !cond {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+// Naive substring test over bytes.
+fn has(hay: str, needle: str) -> bool {
+    if needle.len > hay.len {
+        return false;
+    }
+    var i: usize = 0;
+    while i <= hay.len - needle.len {
+        var k: usize = 0;
+        var ok: bool = true;
+        while k < needle.len {
+            if hay[i + k] != needle[k] {
+                ok = false;
+                break;
+            }
+            k = k + 1;
+        }
+        if ok {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+
+    // ---- A: terminal identity mapping ----------------------------------------
+    fails = fails + check("A1 kind kitty", cc.term_kind_from_name("kitty") == esc.TermKind.Kitty);
+    fails = fails + check("A2 kind wezterm ci", cc.term_kind_from_name("WezTerm") == esc.TermKind.WezTerm);
+    fails = fails + check("A2b kind iterm.app", cc.term_kind_from_name("iTerm.app") == esc.TermKind.ITerm2);
+    fails = fails + check("A2c kind bogus", cc.term_kind_from_name("bogus") == esc.TermKind.Unknown);
+    fails = fails + check("A3 canonical WezTerm", cc.cap_kind_canonical_name(esc.TermKind.WezTerm) == "WezTerm");
+    fails = fails + check("A3b canonical unknown", cc.cap_kind_canonical_name(esc.TermKind.Unknown) == "");
+    fails = fails + check("A3c octants kitty", cc.term_kind_supports_octants(esc.TermKind.Kitty));
+    fails = fails + check("A3d no octants vte", !cc.term_kind_supports_octants(esc.TermKind.Vte));
+    fails = fails + check("A4 notify kitty osc99", cc.term_kind_notify(esc.TermKind.Kitty) == cc.NotifyProto.Osc99);
+    fails = fails + check("A3e notify ghostty osc777",
+        cc.term_kind_notify(esc.TermKind.Ghostty) == cc.NotifyProto.Osc777);
+    fails = fails + check("A3f notify iterm osc9",
+        cc.term_kind_notify(esc.TermKind.ITerm2) == cc.NotifyProto.Osc9);
+    fails = fails + check("A3g notify unknown none", cc.term_kind_notify(esc.TermKind.Unknown) == cc.NotifyProto.None);
+    fails = fails + check("A4 truecolor kitty", cc.term_name_is_truecolor("kitty"));
+    fails = fails + check("A4b truecolor dumb false", !cc.term_name_is_truecolor("dumb"));
+    fails = fails + check("A4c warp osc777",
+        cc.term_name_notify_protocol("Warp Terminal") == cc.NotifyProto.Osc777);
+    fails = fails + check("A4d unknown notify none",
+        cc.term_name_notify_protocol("zzzqqq") == cc.NotifyProto.None);
+
+    // ---- B: version parsing and width-class helpers ---------------------------
+    {
+        const t: (u16, u16, u16) = cc.parse_version_triple("1.2.3");
+        fails = fails + check("B1 triple 1.2.3", t.0 == 1 && t.1 == 2 && t.2 == 3);
+        const t2: (u16, u16, u16) = cc.parse_version_triple("0.28");
+        fails = fails + check("B2 triple 0.28", t2.0 == 0 && t2.1 == 28 && t2.2 == 0);
+        const t3: (u16, u16, u16) = cc.parse_version_triple("next-1.4.0rc1");
+        fails = fails + check("B3 triple next-1.4.0rc1", t3.0 == 1 && t3.1 == 4 && t3.2 == 0);
+        const t4: (u16, u16, u16) = cc.parse_version_triple("abc");
+        fails = fails + check("B4 triple abc", t4.0 == 0 && t4.1 == 0 && t4.2 == 0);
+        fails = fails + check("B2 ghostty wide 1.3",
+            cc.ghostty_wide_graphemes(esc.TermKind.Ghostty, 1, 3));
+        fails = fails + check("B1 ghostty narrow 1.2",
+            !cc.ghostty_wide_graphemes(esc.TermKind.Ghostty, 1, 2));
+        fails = fails + check("B1 libghostty always wide",
+            cc.ghostty_wide_graphemes(esc.TermKind.Libghostty, 0, 0));
+        fails = fails + check("B2 tmux graphemes 3.6", cc.tmux_supports_graphemes(3, 6));
+        fails = fails + check("B2 tmux no graphemes 3.5", !cc.tmux_supports_graphemes(3, 5));
+    }
+    {
+        // Saturating decimal parse.
+        var sat: Option(u32) = cc.cap_parse_dec_u32_sat("99999999999");
+        match sat {
+            Option.Some(v) => { fails = fails + check("B2 dec saturates", v == 4294967295); }
+            Option.None => { fails = fails + check("B2 dec saturates", false); }
+        }
+        var dec: Option(u32) = cc.cap_parse_dec_u32_sat("42");
+        match dec {
+            Option.Some(v) => { fails = fails + check("B2b dec 42", v == 42); }
+            Option.None => { fails = fails + check("B2b dec 42", false); }
+        }
+        fails = fails + check("B2c dec rejects letters",
+            match cc.cap_parse_dec_u32_sat("12x") { Option.Some(_) => false, Option.None => true });
+        // UTF-8 safe prefix: "a" + U+00E9 (0xC3 0xA9), cut at 2 must not split.
+        const s: str = "a\xC3\xA9";
+        fails = fails + check("B3 utf8 prefix at 2", cc.utf8_safe_prefix_len(s, 2) == 1);
+        fails = fails + check("B3b utf8 prefix beyond len", cc.utf8_safe_prefix_len(s, 9) == 3);
+    }
+
+    // ---- C: env/term-name -> Caps mapping ------------------------------------
+    // C1: full kitty: TERM_PROGRAM drives identity, REP + octants + links.
+    {
+        const c: cc.Caps = cc.caps_for_env("xterm-kitty", "truecolor", "", "kitty", false);
+        fails = fails + check("C1 depth truecolor", c.color == enc.ColorDepth.Truecolor);
+        fails = fails + check("C1 kind kitty", c.kind == esc.TermKind.Kitty);
+        fails = fails + check("C1 rep", c.rep);
+        fails = fails + check("C1 octant glyphs", c.glyphs == sub.Glyphs.Octant);
+        fails = fails + check("C1 osc8", c.osc8);
+        fails = fails + check("C1 osc52", c.osc52);
+        fails = fails + check("C1 bce", c.bce);
+        fails = fails + check("C1 mux none", c.mux == cc.Mux.None);
+        fails = fails + check("C1 notify osc99", c.notify == cc.NotifyProto.Osc99);
+        fails = fails + check("C1 term_name from program", c.term_name.as_str() == "kitty");
+        fails = fails + check("C1 width unicode (grapheme hint)",
+            c.width_method == meas.WidthMethod.Unicode);
+    }
+    // C2: NO_COLOR forces Mono even with truecolor colorterm.
+    {
+        const c: cc.Caps = cc.caps_for_env("xterm-256color", "truecolor", "", "", true);
+        fails = fails + check("C2 mono under no_color", c.color == enc.ColorDepth.Mono);
+        fails = fails + check("C2 glyphs block", c.glyphs == sub.Glyphs.Block);
+        fails = fails + check("C2 no glyph override", !c.glyph_override);
+    }
+    // C3: dumb terminal: mono, ascii glyphs, no links.
+    {
+        const c: cc.Caps = cc.caps_for("dumb", "", "", "");
+        fails = fails + check("C3 dumb mono", c3_mono(c));
+        fails = fails + check("C3 dumb ascii", c.glyphs == sub.Glyphs.Ascii);
+        fails = fails + check("C3 dumb override", c.glyph_override);
+        fails = fails + check("C3 dumb no osc8", !c.osc8);
+        fails = fails + check("C3 dumb no rep", !c.rep);
+    }
+    // C4: 256color term without program: C256 depth, osc52 via term name.
+    {
+        const c4: cc.Caps = cc.caps_for("xterm-256color", "", "", "");
+        fails = fails + check("C4 depth c256", c4.color == enc.ColorDepth.C256);
+        fails = fails + check("C4 osc52 via 256color", c4.osc52);
+        fails = fails + check("C4 no rep", !c4.rep);
+    }
+    // C5: GNU screen: in-screen clamps depth, kills BCE, forces explicit pos.
+    {
+        const c5: cc.Caps = cc.caps_for("screen", "truecolor", "", "");
+        fails = fails + check("C5 in_screen", c5.in_screen);
+        fails = fails + check("C5 mux screen", c5.mux == cc.Mux.Screen);
+        fails = fails + check("C5 kind screen", c5.kind == esc.TermKind.Screen);
+        fails = fails + check("C5 depth capped c256", c5.color == enc.ColorDepth.C256);
+        fails = fails + check("C5 bce off", !c5.bce);
+        fails = fails + check("C5 osc52 via screen", c5.osc52);
+        fails = fails + check("C5 explicit cursor pos", c5.explicit_cursor_pos);
+        fails = fails + check("C5 width wcwidth", c5.width_method == meas.WidthMethod.Wcwidth);
+    }
+    // C6: tmux mux: explicit positions, tmux identity, wcwidth (0.0 has no
+    //     grapheme clustering).
+    {
+        var e: cc.Env = cc.env_base();
+        e.term_name = text.String.from_str("xterm-256color");
+        e.has_tmux = true;
+        const c6: cc.Caps = cc.caps_from_term_env(e);
+        fails = fails + check("C6 mux tmux", c6.mux == cc.Mux.Tmux);
+        fails = fails + check("C6 kind tmux", c6.kind == esc.TermKind.Tmux);
+        fails = fails + check("C6 explicit cursor pos", c6.explicit_cursor_pos);
+        fails = fails + check("C6 width wcwidth", c6.width_method == meas.WidthMethod.Wcwidth);
+        fails = fails + check("C6 env_tmux_inner", !c6.env_tmux_inner);
+    }
+    // C7: zellij gates OSC 52 off and zeroes notify.
+    {
+        var e: cc.Env = cc.env_base();
+        e.term_name = text.String.from_str("xterm-256color");
+        e.has_zellij = true;
+        const c7: cc.Caps = cc.caps_from_term_env(e);
+        fails = fails + check("C7 mux zellij", c7.mux == cc.Mux.Zellij);
+        fails = fails + check("C7 kind zellij", c7.kind == esc.TermKind.Zellij);
+        fails = fails + check("C7 osc52 gated", !c7.osc52);
+        fails = fails + check("C7 notify none", c7.notify == cc.NotifyProto.None);
+        fails = fails + check("C7 width wcwidth", c7.width_method == meas.WidthMethod.Wcwidth);
+    }
+    // C8: glyph overrides: named glyphs win; unknown names fall through.
+    {
+        var e: cc.Env = cc.env_base();
+        e.term_name = text.String.from_str("xterm-kitty");
+        e.glyph = text.String.from_str("block");
+        const c8: cc.Caps = cc.caps_from_term_env(e);
+        fails = fails + check("C8 glyph block", c8.glyphs == sub.Glyphs.Block);
+        fails = fails + check("C8 glyph override flag", c8.glyph_override);
+        var e2: cc.Env = cc.env_base();
+        e2.term_name = text.String.from_str("xterm-kitty");
+        e2.program = text.String.from_str("kitty");
+        e2.glyph = text.String.from_str("nope");
+        const c8b: cc.Caps = cc.caps_from_term_env(e2);
+        fails = fails + check("C8b unknown glyph falls to octants",
+            c8b.glyphs == sub.Glyphs.Octant && !c8b.glyph_override);
+    }
+    // C9: identity mismatch: TERM says foot, TERM_PROGRAM says kitty -> the
+    //     inherited program identity is dropped (plain "xterm" TERM would keep
+    //     it, as a generic xterm claims no identity of its own).
+    {
+        var e: cc.Env = cc.env_base();
+        e.term_name = text.String.from_str("foot");
+        e.program = text.String.from_str("kitty");
+        const c9: cc.Caps = cc.caps_from_term_env(e);
+        fails = fails + check("C9 kind dropped", c9.kind == esc.TermKind.Unknown);
+        fails = fails + check("C9 term_name cleared", c9.term_name.as_str() == "");
+        fails = fails + check("C9 rep off", !c9.rep);
+    }
+    // C10: VS Code keeps the kitty keyboard protocol off.
+    {
+        var e10: cc.Env = cc.env_base();
+        e10.term_name = text.String.from_str("xterm-256color");
+        e10.program = text.String.from_str("vscode");
+        const c10: cc.Caps = cc.caps_from_term_env(e10);
+        fails = fails + check("C10 kind vscode", c10.kind == esc.TermKind.VSCode);
+        fails = fails + check("C10 kitty keyboard off", !c10.kitty_keyboard);
+    }
+    // C11: force_truecolor + FORCE_HYPERLINK=0 overrides.
+    {
+        var e11: cc.Env = cc.env_base();
+        e11.term_name = text.String.from_str("xterm");
+        e11.force_truecolor = true;
+        e11.force_hyperlink = Option.Some(false);
+        const c11: cc.Caps = cc.caps_from_term_env(e11);
+        fails = fails + check("C11 forced truecolor", c11.color == enc.ColorDepth.Truecolor);
+        fails = fails + check("C11 force flag", c11.force_truecolor);
+        fails = fails + check("C11 hyperlink forced off", !c11.osc8);
+    }
+    // C12: notification protocol override + TERM_FEATURES fallback.
+    {
+        var e12: cc.Env = cc.env_base();
+        e12.term_name = text.String.from_str("xterm");
+        e12.notification_protocol = text.String.from_str("osc9");
+        const c12: cc.Caps = cc.caps_from_term_env(e12);
+        fails = fails + check("C12 notify osc9 override", c12.notify == cc.NotifyProto.Osc9);
+        fails = fails + check("C12 override recorded",
+            match c12.notify_override { Option.Some(v) => v == cc.NotifyProto.Osc9, Option.None => false });
+        var e13: cc.Env = cc.env_base();
+        e13.term_name = text.String.from_str("xterm");
+        e13.term_features = text.String.from_str("CoNo");
+        const c13: cc.Caps = cc.caps_from_term_env(e13);
+        fails = fails + check("C13 term_features No -> osc9", c13.notify == cc.NotifyProto.Osc9);
+    }
+    // C14: image protocol override + graphics disable.
+    {
+        var e14: cc.Env = cc.env_base();
+        e14.term_name = text.String.from_str("xterm-kitty");
+        e14.image_protocol = text.String.from_str("kitty");
+        e14.graphics = text.String.from_str("0");
+        const c14: cc.Caps = cc.caps_from_term_env(e14);
+        fails = fails + check("C14 protocol kitty", c14.image_protocol == cc.ImageProtocol.Kitty);
+        fails = fails + check("C14 graphics disabled", c14.graphics_disabled);
+    }
+    // C15: remote snapshot drops local identity and tmux.
+    {
+        var e15: cc.Env = cc.env_base();
+        e15.term_name = text.String.from_str("xterm-256color");
+        e15.has_tmux = true;
+        const c15: cc.Caps = cc.caps_from_remote_env_snapshot(e15);
+        fails = fails + check("C15 remote flag", c15.remote);
+        fails = fails + check("C15 mux dropped", c15.mux == cc.Mux.None);
+        fails = fails + check("C15 osc52 dropped", !c15.osc52);
+        fails = fails + check("C15 notify dropped", c15.notify == cc.NotifyProto.None);
+    }
+
+    // ---- D: width-method selection -------------------------------------------
+    {
+        const base: cc.Caps = cc.caps_base();
+        fails = fails + check("D1 base unicode", base.width_method == meas.WidthMethod.Unicode);
+        var c: cc.Caps = cc.caps_base();
+        c.mode_2027 = 0;
+        fails = fails + check("D1 mode 2027=0 -> wcwidth",
+            c.select_width_method() == meas.WidthMethod.Wcwidth);
+        c.mode_2027 = 1;
+        c.from_xtversion = true;
+        c.kind = esc.TermKind.Kitty;
+        fails = fails + check("D2 kitty grapheme class -> unicode",
+            c.select_width_method() == meas.WidthMethod.Unicode);
+        c.force_width = Option.Some(meas.WidthMethod.NoZwj);
+        fails = fails + check("D3 forced nozwj",
+            c.select_width_method() == meas.WidthMethod.NoZwj);
+        const alac: cc.Caps = cc.caps_for("alacritty", "", "", "");
+        fails = fails + check("D4 alacritty wcwidth hint",
+            alac.width_method == meas.WidthMethod.Wcwidth);
+        var gh: cc.Caps = cc.caps_base();
+        gh.from_xtversion = true;
+        gh.kind = esc.TermKind.Ghostty;
+        gh.ver_major = 1;
+        gh.ver_minor = 3;
+        fails = fails + check("D5 ghostty wide -> unicode_wide",
+            gh.select_width_method() == meas.WidthMethod.UnicodeWide);
+    }
+
+    // ---- E: probe writers ------------------------------------------------------
+    {
+        var out: text.String = text.String.new();
+        cc.write_caps_probe(^out);
+        const probe: str = out.as_str();
+        fails = fails + check("E1 xtgettcap rgb", has(probe, "\x1bP+q524742\x1b\\"));
+        fails = fails + check("E1 xtversion", has(probe, "\x1b[>q"));
+        fails = fails + check("E2 osc11 query", has(probe, "\x1b]11;?\x1b\\"));
+        fails = fails + check("E1 decrqm 2031/2027",
+            has(probe, "\x1b[?2031$p") && has(probe, "\x1b[?2027$p"));
+        fails = fails + check("E1 sync probe", has(probe, "\x1b[?2026$p"));
+        fails = fails + check("E2 kitty flags", has(probe, "\x1b[?u"));
+        fails = fails + check("E1 da1 sentinel", has(probe, "\x1b[c"));
+        fails = fails + check("E1 no pixel mouse by default", !has(probe, "\x1b[?1016$p"));
+
+        var out2: text.String = text.String.new();
+        var opts: cc.CapsProbeOptions = cc.caps_probe_options_base();
+        opts.mouse = true;
+        cc.write_caps_probe_options(^out2, opts);
+        fails = fails + check("E2 pixel mouse under options", has(out2.as_str(), "\x1b[?1016$p"));
+
+        var out3: text.String = text.String.new();
+        cc.write_caps_probe_options(^out3, cc.CapsProbeOptions { probes: false, mouse: false, kitty: true });
+        fails = fails + check("E2 probes off keeps kitty+da1",
+            out3.as_str() == "\x1b[?u\x1b[c");
+
+        var out4: text.String = text.String.new();
+        cc.write_caps_probe_extended(^out4, cc.extended_probe_options_base());
+        const ext: str = out4.as_str();
+        fails = fails + check("E2 ext osc10", has(ext, "\x1b]10;?"));
+        fails = fails + check("E2 ext osc11", has(ext, "\x1b]11;?"));
+        fails = fails + check("E2 ext cursor report", has(ext, "\x1b[6n"));
+        fails = fails + check("E2 ext decrqm group",
+            has(ext, "\x1b[?1004$p") && has(ext, "\x1b[?2004$p") && has(ext, "\x1b[?2026$p"));
+        fails = fails + check("E2 ext xtgettcap rgb+tc+ms",
+            has(ext, "\x1bP+q524742\x1b\\") && has(ext, "\x1bP+q5463\x1b\\") && has(ext, "\x1bP+q4d73\x1b\\"));
+        fails = fails + check("E2 ext kitty graphics apc", has(ext, "\x1b_Gi=31337"));
+        fails = fails + check("E2 ext sixel geometry", has(ext, "\x1b[?2;1;0S"));
+        fails = fails + check("E2 ext osc66 probes",
+            has(ext, "\x1b]66;w=1;") && has(ext, "\x1b]66;s=2;"));
+        fails = fails + check("E2 ext notify queries",
+            has(ext, "\x1b]99;i=opentui-notifications") && has(ext, "\x1b]1337;Capabilities"));
+        fails = fails + check("E2 ext program status", has(ext, "\x1b]7501;?"));
+
+        var extopts: cc.ExtendedProbeOptions = cc.extended_probe_options_base();
+        extopts.graphics = false;
+        extopts.xtgettcap = false;
+        var out5: text.String = text.String.new();
+        cc.write_caps_probe_extended(^out5, extopts);
+        const probe5: str = out5.as_str();
+        fails = fails + check("E3 graphics gated off", !has(probe5, "Gi="));
+        fails = fails + check("E3 xtgettcap gated off", !has(probe5, "524742"));
+        fails = fails + check("E3 rest still emitted", has(probe5, "\x1b[?2027$p") && has(probe5, "\x1b[c"));
+    }
+
+    // ---- F: scripted queries answered through caps_replies --------------------
+    // F1: kitty env caps + XTVERSION/DA1/DECRPM script.
+    {
+        var c: cc.Caps = cc.caps_for_env("xterm-kitty", "truecolor", "", "kitty", false);
+        cr.apply_reply_raw(^c, "\x1bP>|kitty(0.28.0)\x1b\\");
+        fails = fails + check("F1 xtversion settles", c.from_xtversion);
+        fails = fails + check("F1 kind kitty", c.kind == esc.TermKind.Kitty);
+        fails = fails + check("F1 term name", c.term_name.as_str() == "kitty");
+        fails = fails + check("F1 version 0.28.0",
+            c.ver_major == 0 && c.ver_minor == 28 && c.ver_patch == 0);
+        cr.apply_reply_raw(^c, "\x1b[?62;1;4c");
+        fails = fails + check("F1 da1 sixel", c.sixel && c.sixel_queried);
+        cr.apply_reply_raw(^c, "\x1b[?2027;1$y");
+        fails = fails + check("F1 mode 2027 recorded", c.mode_2027 == 1 && c.grapheme_clusters);
+        // XTVERSION kitty infers kitty graphics, so Auto resolves to Kitty
+        // even though sixel was also answered.
+        fails = fails + check("F2 kitty graphics inferred wins",
+            c.resolve_image_protocol() == cc.ImageProtocol.Kitty);
+    }
+    // F2b: generic xterm base + DA1 sixel only -> Auto resolves to Sixel.
+    {
+        var c2: cc.Caps = cc.caps_for("xterm-256color", "", "", "");
+        cr.apply_reply_raw(^c2, "\x1b[?62;1;4c");
+        fails = fails + check("F2b sixel only", c2.sixel);
+        fails = fails + check("F2b image protocol sixel",
+            c2.resolve_image_protocol() == cc.ImageProtocol.Sixel);
+    }
+    // F3: explicit-width CPR probe pair.
+    {
+        var c: cc.Caps = cc.caps_base();
+        const changed: bool = c3_apply_pair(^c);
+        fails = fails + check("F3 pair changed", changed);
+        fails = fails + check("F3 probed flags", c3_probed(^c));
+    }
+    // F4: apply_term_width version gating.
+    {
+        var c4: cc.Caps = cc.caps_base();
+        fails = fails + check("F4 foot 1.21 explicit width", c4_apply(^c4, "foot", "1.21.0") && c4.explicit_width);
+        var c5: cc.Caps = cc.caps_base();
+        fails = fails + check("F4b foot 1.20 rejected", !c4_apply(^c5, "foot", "1.20.0"));
+        var c6: cc.Caps = cc.caps_base();
+        c6.mux = cc.Mux.Tmux;
+        fails = fails + check("C6b tmux blocks term width", !c4_apply(^c6, "kitty", "1.0.0"));
+        var c7: cc.Caps = cc.caps_base();
+        fails = fails + check("C7b kitty 1.0 explicit width", c4_apply(^c7, "kitty", "1.0.0"));
+    }
+    // F8: image protocol policy matrix.
+    {
+        var p: cc.Caps = cc.caps_base();
+        fails = fails + check("F8 auto blocks", p.resolve_image_protocol() == cc.ImageProtocol.Blocks);
+        p.kitty_graphics = true;
+        fails = fails + check("F8b kitty graphics", p.resolve_image_protocol() == cc.ImageProtocol.Kitty);
+        p.mux = cc.Mux.Tmux;
+        fails = fails + check("F8c tmux blocks kitty", p.resolve_image_protocol() == cc.ImageProtocol.Blocks);
+        var q: cc.Caps = cc.caps_base();
+        q.image_protocol = cc.ImageProtocol.Sixel;
+        q.sixel = true;
+        fails = fails + check("F8d explicit sixel", q.resolve_image_protocol() == cc.ImageProtocol.Sixel);
+        q.from_xtversion = true;
+        q.kind = esc.TermKind.Kitty;
+        q.sixel = false;
+        fails = fails + check("F8e kitty refuses undetected sixel",
+            q.resolve_image_protocol() == cc.ImageProtocol.Blocks);
+        var r: cc.Caps = cc.caps_base();
+        r.in_screen = true;
+        fails = fails + check("F8f screen blocks graphics", r.resolve_image_protocol() == cc.ImageProtocol.Blocks);
+    }
+    // F9: sync-output policy + clipboard + notifications.
+    {
+        var s: cc.Caps = cc.caps_base();
+        fails = fails + check("F9 auto syncs", s.should_sync_output(cc.SyncFrame.Plain));
+        s.sync_mode = cc.SyncOutputMode.Never;
+        fails = fails + check("F9b never", !s.should_sync_output(cc.SyncFrame.Plain));
+        s.sync_mode = cc.SyncOutputMode.Auto;
+        s.mux = cc.Mux.Tmux;
+        fails = fails + check("F9c tmux skips sixel frames", !s.should_sync_output(cc.SyncFrame.Sixel));
+        fails = fails + check("F9d tmux plain syncs", s.should_sync_output(cc.SyncFrame.Plain));
+        fails = fails + check("F9e clipboard optimistic", s.can_write_clipboard());
+        s.osc52_support = cc.Support.Unsupported;
+        fails = fails + check("F9f clipboard blocked", !s.can_write_clipboard());
+        fails = fails + check("F9g no notifications", !s.has_notifications());
+        s.notify = cc.NotifyProto.Osc99;
+        fails = fails + check("F9h notifications on", s.has_notifications());
+    }
+
+    // ---- G: palette quantizer ---------------------------------------------------
+    {
+        fails = fails + check("G1 rgb 0", cc.cap_rgb(0) == 0);
+        fails = fails + check("G2 rgb 15", cc.cap_rgb(15) == 0xffffff);
+        fails = fails + check("G3 rgb 16 black", cc.cap_rgb(16) == 0);
+        fails = fails + check("G4 rgb 232 gray", cc.cap_rgb(232) == 0x080808);
+        fails = fails + check("G5 rgb 255 light gray", cc.cap_rgb(255) == 0xeeeeee);
+        var pal: cc.CapPalette = cc.cap_palette();
+        const target: cc.CapLab = cc.cap_lab(cc.cap_rgb(100));
+        fails = fails + check("G6 nearest exact", cc.cap_nearest(&pal, target, 0, 256) == 100);
+        const t2: cc.CapLab = cc.cap_lab(cc.cap_rgb(200));
+        fails = fails + check("G7 nearest ranged", cc.cap_nearest(&pal, t2, 16, 232) == 200);
+        const black: cc.CapLab = cc.cap_lab(0);
+        const white: cc.CapLab = cc.cap_lab(0xffffff);
+        fails = fails + check("G8 lab range", black.l < 0.05 && white.l > 0.9);
+    }
+
+    // ---- H: root ground (OSC 11) ------------------------------------------------
+    {
+        const g0: cc.Ground = cc.ground_base();
+        fails = fails + check("H1 ground follows", !g0.follow);
+        fails = fails + check("H1b ground silent",
+            match g0.rgb { Option.None => true, Option.Some(_) => false });
+        var pal: cc.CapPalette = cc.cap_palette();
+        const g1: cc.Ground = cc.ground_heard(g0, 0x102030, th.Theme.Dark, &pal);
+        fails = fails + check("H2 ground rgb stored",
+            match g1.rgb { Option.Some(v) => v == 0x102030, Option.None => false });
+        // Base slot keeps the terminal colour exactly; other surfaces step.
+        fails = fails + check("H3 base slot kept", g1.tones[1] == 0x102030);
+        var in_range: bool = true;
+        var i: usize = 0;
+        while i < 5 {
+            if g1.c256[i] < 16 || g1.c256[i] > 255 {
+                in_range = false;
+            }
+            i = i + 1;
+        }
+        fails = fails + check("H4 c256 indices in 16..=255", in_range);
+        fails = fails + check("H5 stamp silent", cc.ground_stamp(&g0) == 0);
+        // Upstream's ground_stamp carries the rgb only while following; a
+        // not-following ground stamps 0 (the frame diff has no ground change).
+        fails = fails + check("H6 stamp not-following is 0", cc.ground_stamp(&g1) == 0);
+        var follow: cc.Ground = g1;
+        follow.follow = true;
+        fails = fails + check("H7 stamp follow", cc.ground_stamp(&follow) == 0x2000000 | 0x1000000 | 0x102030);
+    }
+    // G8: OSC writers.
+    {
+        var out: text.String = text.String.new();
+        cc.write_rgb_hex(^out, 0x0a141e);
+        fails = fails + check("G8 rgb hex", out.as_str() == "rgb:0a/14/1e");
+        var out2: text.String = text.String.new();
+        cc.write_ground(^out2, 0x0a141e);
+        fails = fails + check("G9 osc 11", out2.as_str() == "\x1b]11;rgb:0a/14/1e\x1b\\");
+        const cols1: [1]u32 = [0x010203];
+        var out3: text.String = text.String.new();
+        cc.write_palette_body(^out3, cols1[..]);
+        fails = fails + check("G10 palette body",
+            out3.as_str() == "\x1b]4;16;rgb:01/02/03\x1b\\");
+        var out4: text.String = text.String.new();
+        cc.write_palette_query(^out4, 16);
+        fails = fails + check("G11 palette query", out4.as_str() == "\x1b]4;16;?\x1b\\");
+        var out5: text.String = text.String.new();
+        cc.write_palette_reset(^out5, 16, 18);
+        fails = fails + check("G12 palette reset", out5.as_str() == "\x1b]104;16;17\x1b\\");
+        var out6: text.String = text.String.new();
+        cc.write_palette_reset(^out6, 5, 5);
+        fails = fails + check("G13 empty reset", out6.len == 0);
+        const cols2: [2]u32 = [0x010203, 0x040506];
+        var out7: text.String = text.String.new();
+        cc.write_palette(^out7, cols2[..], enc.ColorDepth.C16);
+        fails = fails + check("G14 palette silent on C16", out7.len == 0);
+        var out8: text.String = text.String.new();
+        cc.write_palette(^out8, cols2[..], enc.ColorDepth.C256);
+        fails = fails + check("G15 palette body+query",
+            out8.as_str() == "\x1b]4;16;rgb:01/02/03;17;rgb:04/05/06\x1b\\\x1b]4;17;?\x1b\\");
+    }
+
+    // ---- H: feature codes and explicit-width tables -----------------------------
+    {
+        fails = fails + check("H1 features Tc", cc.term_features_has_code("CoTc", "Tc"));
+        fails = fails + check("H1b features no Ms", !cc.term_features_has_code("Co", "Ms"));
+        fails = fails + check("H2 foot 1.21 explicit width", cc.cap_explicit_width_at("foot", 1, 21));
+        fails = fails + check("H2b foot 1.20 no", !cc.cap_explicit_width_at("foot", 1, 20));
+        fails = fails + check("H2c foot 2.0 yes", cc.cap_explicit_width_at("foot", 2, 0));
+        fails = fails + check("H2d kitty 0.40 yes", cc.cap_explicit_width_at("kitty", 0, 40));
+        fails = fails + check("H1e kitty 0.39 no", !cc.cap_explicit_width_at("kitty", 0, 39));
+        fails = fails + check("H1f kitty scaled 1.0", cc.cap_scaled_text_at("kitty", 1, 0));
+        fails = fails + check("H1g foot never scaled", !cc.cap_scaled_text_at("foot", 9, 9));
+    }
+
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}
+
+// Small helpers kept out of the main flow so the assertions read cleanly.
+
+fn c3_mono(c: cc.Caps) -> bool {
+    return c.color == enc.ColorDepth.Mono;
+}
+
+fn c3_apply_pair(c: ^cc.Caps) -> bool {
+    return c.apply_explicit_width_cpr(2, 3);
+}
+
+fn c3_probed(c: ^cc.Caps) -> bool {
+    return c.explicit_width_probed && c.probed_explicit_width && c.probed_scaled_text;
+}
+
+fn c4_apply(c: ^cc.Caps, name: str, version: str) -> bool {
+    return c.apply_term_width(name, version);
+}

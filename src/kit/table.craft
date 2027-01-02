@@ -1,0 +1,560 @@
+// table.craft — Phase-11 kit virtualized table widgets (task P11.4).
+//
+// Port of the upstream tui/kit/table (262 lines): column specs
+// (`TableCol`), retained selection/scroll/sort state (`TableState`) with
+// integer clamping and key navigation, `Sizing.Hug` width resolution, and the
+// header/row/cell declaration builders. These compose the P8 `View<Msg>`
+// builder (src/view.craft) and the leaf emitters (src/leaves.craft) into the
+// widgets Upstream ships in `tui/kit/table` (upstream).
+//
+// Deviations from upstream (recorded in examples/tui/PORT-PLAN.md under P11.4):
+//   * Upstream's field defaults (`TableCol.align = .Start`, `TableCol.sortable =
+//     true`, `TableSort.desc = true`) have no Craft counterpart, so
+//     `table_col(title, width)` and `table_sort(col)` constructors reproduce
+//     them (the P11.2 `confirm_options()` precedent).
+//   * Upstream's `mut st: TableState` in-out params are `self: ^TableState`
+//     methods and its read-only params are `self: ref(TableState)`; Craft has
+//     no `mut` value params.
+//   * Upstream's by-value `Vec<TableCol>` / `Vec<Vec<str>>` params are shared
+//     borrows (`&vec.Vec(TableCol)` / `&vec.Vec(vec.Vec(str))`) — no ownership
+//     transfer is needed (the P11.1 `key_hints` / `tabs` precedent).
+//   * Upstream's `priv` helpers (`active_sort`, `header_justify`, `cell_width`)
+//     cannot stay private: Craft has no package-private tier, and a
+//     unit-private helper reached from a generic instantiation does not link
+//     (P3.4 precedent). All three are `pub` and stay internal to the tui
+//     package by convention (the P11.1/P11.2/P11.3 precedent).
+//   * Upstream marks `table_row` `@inline` with a trailing-closure body; Craft
+//     has no trailing closures and a closure cannot capture a generic
+//     `View(M)` (the P8.1 note), so `table_row` takes a named
+//     `body: (^View(M)) -> void` callback, opens the keyed row, runs the body,
+//     and closes it, returning the close's `ViewErr` (the P11.1 `panel` /
+//     P11.2 `modal` shape). `table_header` opens its keyed row, emits the same
+//     children inline, and closes it (the P11.1 `status_bar` shape). Upstream
+//     returns nothing from either; the returned `ViewErr` is the builder's
+//     close status, which callers that do not care about discard.
+//   * Upstream's `mut v: tui.View<Msg>` in-out params are `v: ^View(M)` mutable
+//     borrow params (the P11.1 precedent).
+//   * Upstream's `terminal.Event` is Craft's `esc.Event` (the P10.2
+//     `matches_chord` precedent), matched through `commands.matches_chord`.
+//   * Upstream's `std.u64.saturating_add` / `std.num.min` become the module
+//     helpers below (Craft arithmetic wraps); `move_by` computes the negative
+//     delta's magnitude without negating `i64` minimum (the extreme-delta case
+//     of `table_tests` (upstream)).
+//
+// The public API mirrors Upstream's names and semantics; see PORT-PLAN.md P11.4.
+
+use vec = include(std/vec.craft);
+use sty = include(../style.craft);
+use theme = include(../theme.craft);
+use view = include(../view.craft);
+use leaves = include(../leaves.craft);
+use commands = include(../commands.craft);
+use keys = include(../../tokens/src/keys.craft);
+use esc = include(../../terminal/src/escape.craft);
+use color = include(../../tokens/src/cell_bits.craft);
+use meas = include(../../tokens/src/measure.craft);
+use metrics = include(../engine/metrics.craft);
+
+// ---- constants ------------------------------------------------------------------------
+
+const I64_MAX: i64 = 9223372036854775807;
+const I64_MIN: i64 = 0 - I64_MAX - 1;
+const U16_MAX: u64 = 65535;
+
+// Key codes for the navigation chords `TableState.handle_key` listens for.
+const CODE_K: u32 = 107; // 'k'
+const CODE_J: u32 = 106; // 'j'
+const CODE_U: u32 = 117; // 'u'
+const CODE_D: u32 = 100; // 'd'
+const CODE_G: u32 = 103; // 'g'
+const CODE_UPPER_G: u32 = 71; // 'G'
+
+// ---- small helpers ---------------------------------------------------------------------
+
+/// Saturating `a + b` over u64 (Craft arithmetic wraps).
+fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > 0xFFFF_FFFF_FFFF_FFFF - b {
+        return 0xFFFF_FFFF_FFFF_FFFF;
+    }
+    return a + b;
+}
+
+/// Saturating `a - b` over u64 (clamps at 0).
+fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a < b {
+        return 0;
+    }
+    return a - b;
+}
+
+/// `delta` as a u64 magnitude without negating `i64` minimum (Upstream's
+/// `i64::unsigned_abs`).
+fn delta_magnitude(delta: i64) -> u64 {
+    if delta >= 0 {
+        return delta as u64;
+    }
+    if delta == I64_MIN {
+        return 0x8000_0000_0000_0000;
+    }
+    return (0 - delta) as u64;
+}
+
+// ---- data ---------------------------------------------------------------------------
+
+/// One table column: header title, width spec, text alignment, and sortability.
+///
+/// Note: `table_header` and `table_cell` emit independent rows, so
+/// `Sizing.Hug` resolves per row unless shared widths are first resolved with
+/// `table_resolve_widths` (or `table_resolve_widths_with` using
+/// `v.width_method`).
+pub struct TableCol {
+    pub title: str,
+    pub width: sty.Sizing,
+    pub align: sty.TextAlign,
+    pub sortable: bool,
+}
+
+/// Builds a column with Upstream's `TableCol` defaults (`align = .Start`,
+/// `sortable = true`); mutate the public fields for other configurations.
+pub fn table_col(title: str, width: sty.Sizing) -> TableCol {
+    return TableCol {
+        title: title,
+        width: width,
+        align: sty.TextAlign.Start,
+        sortable: true,
+    };
+}
+
+/// Active sort column and direction for `TableState`.
+pub struct TableSort {
+    pub col: u64,
+    pub desc: bool,
+}
+
+/// Builds a sort spec with Upstream's `TableSort` default (`desc = true`).
+pub fn table_sort(col: u64) -> TableSort {
+    return TableSort { col: col, desc: true };
+}
+
+/// Retained table selection, viewport offset, and sort state.
+pub struct TableState {
+    pub selected: u64,
+    pub offset: u64,
+    pub sort: Option(TableSort),
+}
+
+/// Creates an empty table state with no active sort column.
+pub fn TableState.new() -> TableState {
+    return TableState { selected: 0, offset: 0, sort: Option.None };
+}
+
+/// Clamps selection and scroll offset to `row_count` rows and `view_rows`
+/// visible rows.
+pub fn TableState.clamp(self: ^TableState, row_count: u64, view_rows: u64) {
+    if row_count == 0 {
+        self.selected = 0;
+        self.offset = 0;
+        return;
+    }
+    const max_row: u64 = row_count - 1;
+    if self.selected > max_row {
+        self.selected = max_row;
+    }
+    const vr: u64 = if view_rows == 0 { 1 } else { view_rows };
+    if self.selected < self.offset {
+        self.offset = self.selected;
+    } else {
+        const span: u64 = if vr > row_count { row_count } else { vr };
+        if self.selected - self.offset >= span {
+            self.offset = self.selected - span + 1;
+        }
+    }
+    var max_off: u64 = 0;
+    if row_count > vr {
+        max_off = row_count - vr;
+    }
+    if self.offset > max_off {
+        self.offset = max_off;
+    }
+}
+
+/// Selects `idx` (clamped) and scrolls the viewport so the selected row stays
+/// visible.
+pub fn TableState.select(self: ^TableState, idx: u64, row_count: u64, view_rows: u64) {
+    self.selected = idx;
+    self.clamp(row_count, view_rows);
+}
+
+/// Moves the selection by `delta` rows (clamped to `0..row_count-1`), keeps it
+/// visible, and returns whether selection or offset changed.
+pub fn TableState.move_by(self: ^TableState, delta: i64, row_count: u64, view_rows: u64) -> bool {
+    const old_sel: u64 = self.selected;
+    const old_off: u64 = self.offset;
+    if row_count > 0 {
+        var cur: u64 = self.selected;
+        const last: u64 = row_count - 1;
+        if cur > last {
+            cur = last;
+        }
+        if delta >= 0 {
+            self.selected = sat_add_u64(cur, delta as u64);
+        } else {
+            self.selected = sat_sub_u64(cur, delta_magnitude(delta));
+        }
+    }
+    self.clamp(row_count, view_rows);
+    return self.selected != old_sel || self.offset != old_off;
+}
+
+/// Toggles sorting on `col` when in bounds and `cols[col].sortable` is true:
+/// first press selects descending, pressing the same column flips direction.
+/// Returns whether sort state changed.
+pub fn TableState.toggle_sort(self: ^TableState, cols: &vec.Vec(TableCol), col: u64) -> bool {
+    if col >= cols.len() as u64 || !cols.get(col as usize).sortable {
+        return false;
+    }
+    var desc: bool = true;
+    match self.sort {
+        None => {
+            // First press: descending.
+        },
+        Some(cur) => {
+            if cur.col == col {
+                desc = !cur.desc;
+            } else {
+                desc = true;
+            }
+        },
+    }
+    self.sort = Option.Some(TableSort { col: col, desc: desc });
+    return true;
+}
+
+/// Returns the clamped `(first, end)` slice of row indices to emit for the
+/// current viewport.
+pub fn TableState.visible_bounds(
+    self: ref(TableState),
+    row_count: u64,
+    view_rows: u64,
+) -> (u64, u64) {
+    var first: u64 = self.offset;
+    if self.offset > row_count {
+        first = row_count;
+    }
+    if row_count == 0 || view_rows == 0 {
+        return (first, first);
+    }
+    const avail: u64 = row_count - first;
+    var end: u64 = first + view_rows;
+    if view_rows >= avail {
+        end = row_count;
+    }
+    return (first, end);
+}
+
+/// Handles navigation keys (Up/`k`, Down/`j`, PageUp/Ctrl+U, PageDown/Ctrl+D,
+/// Home/`g`, End/`G`) via `tui.matches_chord`, ignoring key releases. Returns
+/// whether selection or offset changed.
+pub fn TableState.handle_key(
+    self: ^TableState,
+    ev: esc.Event,
+    row_count: u64,
+    view_rows: u64,
+) -> bool {
+    var page_raw: u64 = view_rows;
+    if view_rows == 0 {
+        page_raw = 1;
+    }
+    var page: i64 = I64_MAX;
+    if page_raw <= 9223372036854775807 {
+        page = page_raw as i64;
+    }
+    if commands.matches_chord(commands.chord(keys.KEY_UP, 0), ev)
+        || commands.matches_chord(commands.chord(CODE_K, 0), ev) {
+        return self.move_by(0 - 1, row_count, view_rows);
+    }
+    if commands.matches_chord(commands.chord(keys.KEY_DOWN, 0), ev)
+        || commands.matches_chord(commands.chord(CODE_J, 0), ev) {
+        return self.move_by(1, row_count, view_rows);
+    }
+    if commands.matches_chord(commands.chord(keys.KEY_PAGE_UP, 0), ev)
+        || commands.matches_chord(commands.chord(CODE_U, keys.MOD_CTRL), ev) {
+        return self.move_by(0 - page, row_count, view_rows);
+    }
+    if commands.matches_chord(commands.chord(keys.KEY_PAGE_DOWN, 0), ev)
+        || commands.matches_chord(commands.chord(CODE_D, keys.MOD_CTRL), ev) {
+        return self.move_by(page, row_count, view_rows);
+    }
+    const old_sel: u64 = self.selected;
+    const old_off: u64 = self.offset;
+    if commands.matches_chord(commands.chord(keys.KEY_HOME, 0), ev)
+        || commands.matches_chord(commands.chord(CODE_G, 0), ev) {
+        self.select(0, row_count, view_rows);
+    } else if commands.matches_chord(commands.chord(keys.KEY_END, 0), ev)
+        || commands.matches_chord(commands.chord(CODE_UPPER_G, 0), ev) {
+        var last: u64 = 0;
+        if row_count > 0 {
+            last = row_count - 1;
+        }
+        self.select(last, row_count, view_rows);
+    } else {
+        return false;
+    }
+    return self.selected != old_sel || self.offset != old_off;
+}
+
+// ---- sort helpers (Upstream: priv; pub per the P3.4 precedent) ----------------------------
+
+/// The active sort direction for column `i`, or `None` when the column is not
+/// sortable or not the sorted one.
+pub fn active_sort(col: TableCol, st: TableState, i: u64) -> Option(bool) {
+    if !col.sortable {
+        return Option.None;
+    }
+    match st.sort {
+        Some(s) => {
+            if s.col == i {
+                return Option.Some(s.desc);
+            }
+            return Option.None;
+        },
+        None => {
+            return Option.None;
+        },
+    }
+}
+
+/// Maps a column's text alignment onto the header row's justify mode.
+pub fn header_justify(align: sty.TextAlign) -> sty.Justify {
+    match align {
+        sty.TextAlign.Start => {
+            return sty.Justify.Start;
+        },
+        sty.TextAlign.Center => {
+            return sty.Justify.Center;
+        },
+        sty.TextAlign.End => {
+            return sty.Justify.End;
+        },
+    }
+}
+
+/// Display width of `s` up to its first line break under `method` (Upstream's
+/// `cell_width`: `tui.engine.line_bounds` + `str_width_range_with`).
+pub fn cell_width(s: str, method: meas.WidthMethod) -> u64 {
+    const lb: (u64, u64) = metrics.line_bounds(s, 0, s.len as u64);
+    return meas.str_width_range_with(s, 0, lb.0, method, 0);
+}
+
+// ---- width resolution ------------------------------------------------------------------
+
+/// Resolves every `Sizing.Hug` column in `cols` into `Sizing.Fixed` covering
+/// the widest single-line header (including the active sort arrow for `st`)
+/// and body cell in `rows`, measured with `method` (pass `v.width_method` to
+/// match a `View`). Explicit `Fixed`, `Fill`, and `Percent` column widths are
+/// returned unchanged.
+pub fn table_resolve_widths_with(
+    cols: &vec.Vec(TableCol),
+    rows: &vec.Vec(vec.Vec(str)),
+    st: TableState,
+    method: meas.WidthMethod,
+) -> vec.Vec(TableCol) {
+    const n: usize = cols.len();
+    const row_n: usize = rows.len();
+    var out: vec.Vec(TableCol) = vec.Vec(TableCol).new();
+    var i: usize = 0;
+    while i < n {
+        const col: TableCol = cols.get(i);
+        var width: sty.Sizing = col.width;
+        if col.width == sty.Sizing.Hug {
+            const hw: u64 = cell_width(col.title, method);
+            var arrow_w: u64 = 0;
+            match active_sort(col, st, i as u64) {
+                None => {
+                    arrow_w = 0;
+                },
+                Some(_desc) => {
+                    if col.title.len > 0 {
+                        arrow_w = 2;
+                    } else {
+                        arrow_w = 1;
+                    }
+                },
+            }
+            var best: u64 = sat_add_u64(hw, arrow_w);
+            var r: usize = 0;
+            while r < row_n {
+                const row_ref: ref(vec.Vec(str)) = rows.get_ref(r);
+                if i < row_ref.len() {
+                    const cell: ref(str) = row_ref.get_ref(i);
+                    const cw: u64 = cell_width(*cell, method);
+                    if cw > best {
+                        best = cw;
+                    }
+                }
+                r = r + 1;
+            }
+            var clamped: u64 = best;
+            if clamped > U16_MAX {
+                clamped = U16_MAX;
+            }
+            width = sty.Sizing.fixed(clamped as u16);
+        } else {
+            width = col.width;
+        }
+        out.push(TableCol {
+            title: col.title,
+            width: width,
+            align: col.align,
+            sortable: col.sortable,
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Resolves every `Sizing.Hug` column in `cols` into `Sizing.Fixed` under
+/// `meas.WidthMethod.Unicode`; see `table_resolve_widths_with` to pass a view's
+/// width method.
+pub fn table_resolve_widths(
+    cols: &vec.Vec(TableCol),
+    rows: &vec.Vec(vec.Vec(str)),
+    st: TableState,
+) -> vec.Vec(TableCol) {
+    return table_resolve_widths_with(cols, rows, st, meas.WidthMethod.Unicode);
+}
+
+// ---- declaration builders ----------------------------------------------------------------
+
+/// Emits the header `Row` (raised background, bold labels, non-shrinking arrow
+/// on the active sort column so narrow columns stay distinct). `Sizing.Hug` is
+/// sized per row; call `table_resolve_widths` (or `table_resolve_widths_with`)
+/// first to align `Hug` headers with body cells.
+pub fn table_header(
+    M: type,
+    v: ^view.View(M),
+    key: str,
+    cols: &vec.Vec(TableCol),
+    st: TableState,
+    gap: u8,
+) -> view.ViewErr {
+    const th: theme.Theme = v.theme;
+    var rb: sty.Box = sty.Box.hug();
+    rb.width = sty.Sizing.Fill;
+    rb.height = sty.Sizing.Fixed(1);
+    rb.gap = gap;
+    rb.background = th.raised;
+    const rg: view.Group = v.open_row_keyed(key, rb);
+    const n: usize = cols.len();
+    var i: usize = 0;
+    while i < n {
+        const col: TableCol = cols.get(i);
+        const sc: view.IdScope = v.push_index(i as u64);
+        match active_sort(col, st, i as u64) {
+            Some(desc) => {
+                var arrow: str = "↑";
+                if desc {
+                    arrow = "↓";
+                }
+                var hb: sty.Box = sty.Box.hug();
+                hb.width = col.width;
+                hb.height = sty.Sizing.Fixed(1);
+                hb.justify = header_justify(col.align);
+                hb.clip = true;
+                const hg: view.Group = v.open_row_keyed("th", hb);
+                if col.title.len > 0 {
+                    // Upstream emits the title and a trailing space as two text
+                    // leaves inside the sorted header cell.
+                    var title_opts: sty.TextOptions = leaves.text_options();
+                    title_opts.foreground = th.accent.foreground;
+                    title_opts.bold = true;
+                    title_opts.height = sty.Sizing.Fixed(1);
+                    title_opts.align = col.align;
+                    leaves.text(M, v, col.title, title_opts);
+                    var space_opts: sty.TextOptions = leaves.text_options();
+                    space_opts.foreground = th.accent.foreground;
+                    space_opts.bold = true;
+                    space_opts.height = sty.Sizing.Fixed(1);
+                    leaves.text(M, v, " ", space_opts);
+                }
+                // The non-shrinking arrow box keeps narrow sort columns
+                // distinct (Upstream: `min_width: 1`).
+                var ab: sty.Box = sty.Box.hug();
+                ab.width = sty.Sizing.Fixed(1);
+                ab.height = sty.Sizing.Fixed(1);
+                ab.min_width = 1;
+                const ag: view.Group = v.open_box_keyed("arrow", ab);
+                var arrow_opts: sty.TextOptions = leaves.text_options();
+                arrow_opts.foreground = th.accent.foreground;
+                arrow_opts.bold = true;
+                arrow_opts.width = sty.Sizing.Fixed(1);
+                arrow_opts.height = sty.Sizing.Fixed(1);
+                leaves.text(M, v, arrow, arrow_opts);
+                const aerr: view.ViewErr = v.end(ag);
+                const _aerr: view.ViewErr = aerr;
+                const herr: view.ViewErr = v.end(hg);
+                const _herr: view.ViewErr = herr;
+            },
+            None => {
+                // Unsorted: one plain text leaf sized to the column.
+                var plain_opts: sty.TextOptions = leaves.text_options();
+                plain_opts.foreground = th.quiet.foreground;
+                plain_opts.bold = true;
+                plain_opts.align = col.align;
+                plain_opts.width = col.width;
+                plain_opts.height = sty.Sizing.Fixed(1);
+                leaves.text(M, v, col.title, plain_opts);
+            },
+        }
+        const perr: view.ViewErr = v.pop_scope(sc);
+        const _perr: view.ViewErr = perr;
+        i = i + 1;
+    }
+    return v.end(rg);
+}
+
+/// Declares a selectable table row with index scope: opens the keyed row
+/// (`width: Fill`, `height: Fixed(1)`, `gap`, `selected`, focusable), runs
+/// `body` inside it, and closes it. Returns the close's `ViewErr`.
+pub fn table_row(
+    M: type,
+    v: ^view.View(M),
+    row_idx: u64,
+    selected: bool,
+    gap: u8,
+    body: (^view.View(M)) -> void,
+) -> view.ViewErr {
+    const sc: view.IdScope = v.push_index(row_idx);
+    var rb: sty.Box = sty.Box.hug();
+    rb.width = sty.Sizing.Fill;
+    rb.height = sty.Sizing.Fixed(1);
+    rb.gap = gap;
+    rb.selected = selected;
+    rb.focusable = true;
+    const rg: view.Group = v.open_row_keyed("tr", rb);
+    body(v);
+    const e: view.ViewErr = v.end(rg);
+    const perr: view.ViewErr = v.pop_scope(sc);
+    const _perr: view.ViewErr = perr;
+    return e;
+}
+
+/// Emits one aligned table cell sized to `col.width`. `Sizing.Hug` is sized
+/// per row; call `table_resolve_widths` (or `table_resolve_widths_with`) first
+/// to align `Hug` body cells with the header and sibling rows.
+pub fn table_cell(
+    M: type,
+    v: ^view.View(M),
+    text: str,
+    col: TableCol,
+    foreground: color.PackedColor,
+    attributes: u16,
+) {
+    var to: sty.TextOptions = leaves.text_options();
+    to.width = col.width;
+    to.height = sty.Sizing.Fixed(1);
+    to.foreground = foreground;
+    to.attributes = attributes;
+    to.align = col.align;
+    leaves.text(M, v, text, to);
+}

@@ -1,0 +1,1179 @@
+// measure.craft — post-order intrinsic measure pass and height-for-width
+// solver for the tui engine.
+//
+// Port of the upstream tui/engine/measure (445 lines), plus the
+// slice of the upstream engine/place / the upstream engine/hit that the upstream measure calls
+// into (the scroll-measurement cluster and `width_for_height`; see the
+// "pulled forward" section below). Zero floating-point coordinates, zero
+// temporary heap allocations: the only mutable state is the `Laid` probe
+// memo (P3.6) and the node columns themselves.
+//
+// The pass has three cooperating halves, mirroring Upstream:
+//
+//   * `layout_measure` — recursive post-order walk writing each node's
+//     intrinsic `pref_w`/`pref_h` (clamped to `min_*`/`max_*`, `Fixed`
+//     sizings overriding the measurement), queueing reachable nested
+//     `Overlay` children into `Laid.ov_stack` so the placement driver
+//     (P4.3) measures each overlay at depth 0, and marking `w_dep_h`
+//     nodes whose intrinsic width varies with allocated height
+//     (resolving those through `width_for_height` under a height cap).
+//
+//   * `height_for_width` — the height-for-width solver: intrinsic height
+//     of a node at an allocated width, propagating wrapped `Text` line
+//     counts through auto-height `Box`/`Row`/`Col`/`Scroll` containers and
+//     re-probing `Row` cross-heights (bounded by `reprobe_budget`) so
+//     height-dependent auto-width children settle without oscillating.
+//
+//   * `width_for_height` — the dual: intrinsic outer width at an allocated
+//     outer height, propagating active vertical scrollbar widths through
+//     `Scroll`/`Box`/`Row`/`Col`/`Overlay` containers.
+//
+// Both probes memoize through the P3.6 probe cache (`probe_key` /
+// `probe_get` / `probe_put` on `Laid`) when `Laid.probe_on` is set, and
+// record truncation in `Laid.probe_truncated` via `probe_finish`.
+//
+// Port notes (Upstream -> Craft):
+//   * Upstream's by-value `d: Decl` / `mut l: Laid` params become
+//     `d: &slab.Decl` / `l: ^slab.Laid` (read-only helpers take
+//     `l: &slab.Laid`); Craft has no `mut` value params and these structs
+//     own Vecs, so they are not Copy — Upstream passed cheap views. Call
+//     sites reborrow exclusive views as shared with `&*l`.
+//   * Upstream's priv helpers `span_range`, `has_w_dep_h` and `text_bounds`
+//     converge on the single definitions in metrics.craft (the P3.6
+//     convergence note): this module consumes `met.span_range` /
+//     `met.has_w_dep_h` / `met.text_bounds` instead of carrying copies.
+//   * PULLED FORWARD from the upstream engine/place (task P4.3) and
+//     the upstream engine/hit (task P7.1) because the upstream measure calls into them:
+//     `scroll_bar_enabled`, `scroll_has_definite_h`, `scroll_child_h`,
+//     `scroll_measure_h`, `scroll_needs_bar`, `scroll_bar_extra_w`,
+//     `scroll_w_expands`, `layout_base_pref_w`, `height_cap`,
+//     `child_width_for_height`, `resolve_fitted_size`, `width_for_height`,
+//     and `reverse_u32` (the upstream place's ov_stack driver helper). They live
+//     here so the measure pass is 1:1 with Upstream; P4.3 should either
+//     migrate them into place.craft or reuse them from here (all `pub`).
+//   * DEVIATION (flex.craft's TODO(P4.2) slots stay deferred): Upstream's
+//     the upstream flex `main_fixed` probes width-dependent children through
+//     `row_child_height` + `width_for_height` (horizontal Hug) and
+//     `col_auto_height` (vertical Hug). Those measure-side functions now
+//     exist here, but flex.craft cannot call back into this module: Craft
+//     rejects import cycles (E202) and this module includes flex.craft for
+//     `solve_main_axis`. Upstream resolves this with one namespace. The probe
+//     path lands when a later task breaks the cycle; until then
+//     `main_fixed` keeps its measured-preference fallback, identical to
+//     Upstream whenever the child's size is height-independent.
+//   * `std.u64.saturating_sub` becomes the module-private `sat_sub`
+//     (Craft arithmetic wraps; P4.1 precedent). `std.num.min` /
+//     `std.num.max` become if/else expressions.
+//   * Or-patterns are buggy in craft 0.1.0: Upstream's `.Divider | .DividerV`
+//     and `.Spacer | .Canvas` arms are separate arms, and the combined
+//     `.Fill | .FillWeight` and `.Col | .Overlay` arms are split.
+//   * The five container kinds share one body in Upstream's
+//     `.Row | .Col | .Scroll | .Overlay | .Box` arm; the module-private
+//     `container_measure_axes` helper carries it and the five arms call it.
+//     Upstream's `_` fallback is unreachable (all 15 `NodeKind`s are listed),
+//     so the Craft `_` arm routes to the container body as well.
+//   * `@inline` has no Craft counterpart.
+//   * Visibility: Craft is per-module with no package-internal tier, so
+//     the Upstream-`priv` entry points the P4.2 demo and the later P4.3
+//     place pass exercise are `pub` — engine-internal by convention (P3.6
+//     precedent). Only `sat_sub`, `is_fixed_sizing`, `probe_finish` and
+//     `container_measure_axes` stay module-private.
+
+use vec = include(std/vec.craft);
+use slab = include(./slab.craft);
+use sty = include(../style.craft);
+use packed = include(./packed.craft);
+use met = include(./metrics.craft);
+use flex = include(./flex.craft);
+use meas = include(../../tokens/src/measure.craft);
+
+// ---- internal helpers -----------------------------------------------------------
+
+fn sat_sub(a: u64, b: u64) -> u64 {
+    if a < b {
+        return 0;
+    }
+    return a - b;
+}
+
+/// Whether a sizing is `Fixed(cells)` (Upstream's `is .Fixed(_)` guard).
+fn is_fixed_sizing(s: sty.Sizing) -> bool {
+    match s {
+        sty.Sizing.Fixed(_) => {
+            return true;
+        }
+        _ => {
+            return false;
+        }
+    }
+}
+
+/// Stores `res` in the probe memo when probing stayed untruncated and
+/// restores the caller's truncation flag.
+fn probe_finish(l: ^slab.Laid, memo_key: Option(u64), was_trunc: bool, res: u64) -> u64 {
+    const truncated: bool = l.probe_truncated;
+    if l.probe_on && !truncated {
+        match memo_key {
+            Some(mk) => {
+                met.probe_put(l, mk, res);
+            }
+            None => {}
+        }
+    }
+    l.probe_truncated = was_trunc || truncated;
+    return res;
+}
+
+// ---- height-for-width ----------------------------------------------------------
+
+/// Preferred height of node `c` at `alloc_w`, probing `height_for_width`
+/// only when `c` hugs.
+pub fn pref_height_for_width(d: &slab.Decl, l: ^slab.Laid, c: u64, alloc_w: u64, depth: u64) -> u64 {
+    if d.h.get(c as usize) == sty.Sizing.Hug {
+        return height_for_width(d, l, c, alloc_w, depth);
+    }
+    return l.pref_h.get(c as usize) as u64;
+}
+
+/// Clamped height of child `cu` at `alloc_w` for `height_for_width`
+/// container walks.
+pub fn child_height_for_width(d: &slab.Decl, l: ^slab.Laid, cu: u64, alloc_w: u64, depth: u64) -> u64 {
+    const ph: u64 = pref_height_for_width(d, l, cu, alloc_w, depth + 1);
+    return met.clamp_axis(ph, d.min_h.get(cu as usize) as u64, d.max_h.get(cu as usize) as u64);
+}
+
+/// Intrinsic height of node `c` given its allocated outer width `alloc_w`,
+/// propagating wrapped `Text` line counts through auto-height `Box`, `Row`,
+/// `Col`, and `Scroll` containers. Uses `l.main_sz` / `l.main_frozen` only
+/// for direct children of `Row` nodes (disjoint from any enclosing stack's
+/// siblings).
+pub fn height_for_width(d: &slab.Decl, l: ^slab.Laid, c: u64, alloc_w: u64, depth: u64) -> u64 {
+    if depth >= slab.MAX_TREE_DEPTH {
+        return l.pref_h.get(c as usize) as u64;
+    }
+    var memo_key: Option(u64) = Option.None;
+    if l.probe_on {
+        memo_key = met.probe_key(false, c, alloc_w, depth);
+    }
+    match memo_key {
+        Some(mk) => {
+            match met.probe_get(&*l, mk) {
+                Some(hit) => {
+                    return hit;
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    const was_trunc: bool = l.probe_truncated;
+    l.probe_truncated = false;
+    const kind: slab.NodeKind = d.kind.get(c as usize);
+    const stc: packed.TuiStyle = d.style.get(c as usize);
+    const ins: (u64, u64, u64, u64) = met.layout_insets(d, c);
+    const cw: u64 = ins.1 + ins.3;
+    const ch: u64 = ins.0 + ins.2;
+    const inner_w: u64 = sat_sub(alloc_w, cw);
+    var res: u64 = 0;
+    match kind {
+        slab.NodeKind.Text => {
+            if (stc.flags & packed.SFLAG_WRAP) == 0 {
+                res = l.pref_h.get(c as usize) as u64;
+            } else {
+                res = met.wrapped_height(d, c, inner_w, l.width_method);
+            }
+        }
+        slab.NodeKind.RichText => {
+            if (stc.flags & packed.SFLAG_WRAP) == 0 {
+                res = l.pref_h.get(c as usize) as u64;
+            } else {
+                res = met.rich_wrapped_height(d, c, inner_w, l.width_method);
+            }
+        }
+        slab.NodeKind.Box => {
+            var maxh: u64 = 0;
+            var ch_i: u32 = d.first_child.get(c as usize);
+            while ch_i != slab.NO_NODE {
+                const cu: u64 = ch_i as u64;
+                if d.kind.get(cu as usize) != slab.NodeKind.Overlay {
+                    const ow_c: u64 = resolve_node_w(d, cu, l.pref_w.get(cu as usize) as u64, inner_w);
+                    const oh: u64 = child_height_for_width(d, l, cu, ow_c, depth);
+                    if oh > maxh {
+                        maxh = oh;
+                    }
+                }
+                ch_i = d.next_sibling.get(cu as usize);
+            }
+            res = maxh + ch;
+        }
+        slab.NodeKind.Row => {
+            const first: u32 = d.first_child.get(c as usize);
+            if first == slab.NO_NODE || !met.row_has_width_dependent_child(d, first) {
+                l.probe_truncated = was_trunc;
+                return l.pref_h.get(c as usize) as u64;
+            }
+            const align: u8 = packed.TuiStyle.cross_align(stc);
+            const gap: u64 = stc.gap as u64;
+            const min_h_c: u64 = d.min_h.get(c as usize) as u64;
+            const max_h_c: u64 = d.max_h.get(c as usize) as u64;
+            var probe_cross: u64 = 0;
+            var best_h: u64 = 0;
+            const has_w_dep: bool = met.row_has_w_dep(d, &*l, first);
+            const prev_probe: bool = l.probe_on;
+            if has_w_dep {
+                l.probe_on = true;
+            }
+            const reb: u64 = d.len() * slab.MAX_TREE_DEPTH;
+            const reprobe_budget: u64 = if reb > 16384 { reb } else { 16384 };
+            // Re-probe with the resolved cross-height (at most twice, keeping
+            // the monotone max) so height-dependent auto-width children (e.g.
+            // Scroll reserving a scrollbar) account for the width they take
+            // from wrapped siblings without oscillating.
+            var pass: u64 = 0;
+            while pass < 3 {
+                if pass > 0 {
+                    if l.reprobe_steps >= reprobe_budget {
+                        l.probe_truncated = true;
+                        break;
+                    }
+                    l.reprobe_steps = l.reprobe_steps + 1;
+                }
+                flex.solve_main_axis(d, l, first, inner_w, probe_cross, gap, align, true, depth + 1);
+                var maxh: u64 = 0;
+                var ch_i: u32 = first;
+                while ch_i != slab.NO_NODE {
+                    const cu: u64 = ch_i as u64;
+                    if d.kind.get(cu as usize) != slab.NodeKind.Overlay {
+                        const oh: u64 = child_height_for_width(d, l, cu, l.main_sz.get(cu as usize), depth);
+                        if oh > maxh {
+                            maxh = oh;
+                        }
+                    }
+                    ch_i = d.next_sibling.get(cu as usize);
+                }
+                if maxh > best_h {
+                    best_h = maxh;
+                }
+                if !has_w_dep || depth + 1 >= slab.MAX_TREE_DEPTH {
+                    break;
+                }
+                const outer_h: u64 = met.clamp_axis(best_h + ch, min_h_c, max_h_c);
+                const next_cross: u64 = sat_sub(outer_h, ch);
+                if next_cross == probe_cross || next_cross == 0 {
+                    break;
+                }
+                probe_cross = next_cross;
+                pass = pass + 1;
+            }
+            l.probe_on = prev_probe;
+            res = best_h + ch;
+        }
+        slab.NodeKind.Col => {
+            const align: u8 = packed.TuiStyle.cross_align(stc);
+            const gap: u64 = stc.gap as u64;
+            var sum: u64 = 0;
+            var cnt: u64 = 0;
+            var ch_i: u32 = d.first_child.get(c as usize);
+            while ch_i != slab.NO_NODE {
+                const cu: u64 = ch_i as u64;
+                if d.kind.get(cu as usize) != slab.NodeKind.Overlay {
+                    const cs: (i64, u64) = cross_span_opt(d, &*l, cu, inner_w, 0, align, false, true);
+                    sum = sum + child_height_for_width(d, l, cu, cs.1, depth);
+                    cnt = cnt + 1;
+                }
+                ch_i = d.next_sibling.get(cu as usize);
+            }
+            const gaps: u64 = if cnt > 1 { gap * (cnt - 1) } else { 0 };
+            res = sum + gaps + ch;
+        }
+        slab.NodeKind.Overlay => {
+            const align: u8 = packed.TuiStyle.cross_align(stc);
+            const gap: u64 = stc.gap as u64;
+            var sum: u64 = 0;
+            var cnt: u64 = 0;
+            var ch_i: u32 = d.first_child.get(c as usize);
+            while ch_i != slab.NO_NODE {
+                const cu: u64 = ch_i as u64;
+                if d.kind.get(cu as usize) != slab.NodeKind.Overlay {
+                    const cs: (i64, u64) = cross_span_opt(d, &*l, cu, inner_w, 0, align, false, true);
+                    sum = sum + child_height_for_width(d, l, cu, cs.1, depth);
+                    cnt = cnt + 1;
+                }
+                ch_i = d.next_sibling.get(cu as usize);
+            }
+            const gaps: u64 = if cnt > 1 { gap * (cnt - 1) } else { 0 };
+            res = sum + gaps + ch;
+        }
+        slab.NodeKind.Scroll => {
+            res = scroll_measure_h(d, l, c, inner_w, 0, false, false, depth) + ch;
+        }
+        _ => {
+            res = l.pref_h.get(c as usize) as u64;
+        }
+    }
+    return probe_finish(l, memo_key, was_trunc, res);
+}
+
+/// Auto main-axis size of child `c` in a vertical stack, honouring wrapped
+/// `Text` height.
+pub fn col_auto_height(d: &slab.Decl, l: ^slab.Laid, c: u64, inner_cross: u64, parent_align: u8, depth: u64) -> u64 {
+    const cs: (i64, u64) = cross_span_opt(d, &*l, c, inner_cross, 0, parent_align, false, true);
+    return height_for_width(d, l, c, cs.1, depth);
+}
+
+/// Whether a horizontal stack child's cross-axis height depends on its
+/// resolved width (auto-height and not stretched across the row as a
+/// container).
+pub fn row_child_uses_wrapped_h(d: &slab.Decl, c: u64, parent_align: u8) -> bool {
+    return d.h.get(c as usize) == sty.Sizing.Hug
+        && !(parent_align == packed.ALIGN_STRETCH && met.is_container(d.kind.get(c as usize)));
+}
+
+/// Cross-axis height of child `c` in a horizontal stack of inner height
+/// `inner_h` when probed at outer width `probe_w`, honouring wrapped `Text`
+/// expansion for non-stretched auto-height children (matching `place_stack`).
+pub fn row_child_height(
+    d: &slab.Decl,
+    l: ^slab.Laid,
+    c: u64,
+    probe_w: u64,
+    inner_h: u64,
+    parent_align: u8,
+    depth: u64,
+) -> u64 {
+    var pref_h: u64 = 0;
+    if row_child_uses_wrapped_h(d, c, parent_align) {
+        pref_h = height_for_width(d, l, c, probe_w, depth);
+    } else {
+        pref_h = l.pref_h.get(c as usize) as u64;
+    }
+    const cs: (i64, u64) = cross_span_with_pref(d, c, pref_h, inner_h, 0, parent_align, true, true);
+    return cs.1;
+}
+
+// ---- cross-axis span resolution -------------------------------------------------
+
+/// Resolves one child's cross-axis span `(coordinate, size)` inside
+/// `inner_cross`. When `clamp_cross` is false (used inside `Scroll`),
+/// children retain their logical width for horizontal scrolling and are
+/// clipped during painting.
+pub fn cross_span_opt(
+    d: &slab.Decl,
+    l: &slab.Laid,
+    c: u64,
+    inner_cross: u64,
+    origin: i64,
+    parent_align: u8,
+    horizontal_parent: bool,
+    clamp_cross: bool,
+) -> (i64, u64) {
+    var pref: u64 = 0;
+    if horizontal_parent {
+        pref = l.pref_h.get(c as usize) as u64;
+    } else {
+        pref = l.pref_w.get(c as usize) as u64;
+    }
+    return cross_span_with_pref(d, c, pref, inner_cross, origin, parent_align, horizontal_parent, clamp_cross);
+}
+
+pub fn cross_span_with_pref(
+    d: &slab.Decl,
+    c: u64,
+    pref: u64,
+    inner_cross: u64,
+    origin: i64,
+    parent_align: u8,
+    horizontal_parent: bool,
+    clamp_cross: bool,
+) -> (i64, u64) {
+    var cl: sty.Sizing = sty.Sizing.Hug;
+    var minv: u64 = 0;
+    var maxv: u64 = 0;
+    if horizontal_parent {
+        cl = d.h.get(c as usize);
+        minv = d.min_h.get(c as usize) as u64;
+        maxv = d.max_h.get(c as usize) as u64;
+    } else {
+        cl = d.w.get(c as usize);
+        minv = d.min_w.get(c as usize) as u64;
+        maxv = d.max_w.get(c as usize) as u64;
+    }
+    const hug_pref: u64 = if parent_align == packed.ALIGN_STRETCH && met.is_container(d.kind.get(c as usize)) {
+        inner_cross
+    } else {
+        pref
+    };
+    const size: u64 = resolve_child_axis(cl, hug_pref, inner_cross, minv, maxv);
+    const sz: u64 = if clamp_cross && size > inner_cross { inner_cross } else { size };
+    return (origin + cross_align_offset(inner_cross, sz, parent_align) as i64, sz);
+}
+
+/// Leading offset for a child of `size` inside `avail` under cross-axis
+/// `align`.
+pub fn cross_align_offset(avail: u64, size: u64, align: u8) -> u64 {
+    const extra: u64 = sat_sub(avail, size);
+    if align == packed.ALIGN_CENTER {
+        return extra / 2;
+    }
+    if align == packed.ALIGN_END {
+        return extra;
+    }
+    return 0;
+}
+
+// ---- child axis resolution ------------------------------------------------------
+
+/// Resolves a regular (non-main) length against `avail` and clamps to
+/// `minv..=maxv`.
+pub fn resolve_child_axis(lenv: sty.Sizing, pref: u64, avail: u64, minv: u64, maxv: u64) -> u64 {
+    var raw: u64 = 0;
+    match lenv {
+        sty.Sizing.Hug => {
+            raw = pref;
+        }
+        sty.Sizing.Fixed(cells) => {
+            raw = cells as u64;
+        }
+        sty.Sizing.Percent(percent) => {
+            raw = (avail * (percent as u64)) / 100;
+        }
+        sty.Sizing.Fill => {
+            raw = avail;
+        }
+        sty.Sizing.FillWeight(_) => {
+            raw = avail;
+        }
+    }
+    return met.clamp_axis(raw, minv, maxv);
+}
+
+/// Resolves node `c`'s width against `avail`, clamped to `min_w..=max_w` and
+/// `avail`.
+pub fn resolve_node_w(d: &slab.Decl, c: u64, pref: u64, avail: u64) -> u64 {
+    const w: u64 = resolve_child_axis(
+        d.w.get(c as usize),
+        pref,
+        avail,
+        d.min_w.get(c as usize) as u64,
+        d.max_w.get(c as usize) as u64,
+    );
+    if w < avail {
+        return w;
+    }
+    return avail;
+}
+
+/// Resolves node `c`'s height against `avail`, clamped to `min_h..=max_h` and
+/// `avail`.
+pub fn resolve_node_h(d: &slab.Decl, c: u64, pref: u64, avail: u64) -> u64 {
+    const h: u64 = resolve_child_axis(
+        d.h.get(c as usize),
+        pref,
+        avail,
+        d.min_h.get(c as usize) as u64,
+        d.max_h.get(c as usize) as u64,
+    );
+    if h < avail {
+        return h;
+    }
+    return avail;
+}
+
+// ---- ov_stack helpers -----------------------------------------------------------
+
+/// Reverses `xs[from..to]` in place so newly discovered overlays pop in DFS
+/// declaration order. (Upstream keeps this priv in the upstream place; the P4.3
+/// overlay driver consumes it.)
+pub fn reverse_u32(xs: ^vec.Vec(u32), from: u64, to: u64) {
+    if to <= from || to - from <= 1 {
+        return;
+    }
+    var lo: u64 = from;
+    var hi: u64 = to - 1;
+    while lo < hi {
+        const tmp: u32 = xs.get(lo as usize);
+        xs.set(lo as usize, xs.get(hi as usize));
+        xs.set(hi as usize, tmp);
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+}
+
+// ---- post-order measure pass ----------------------------------------------------
+
+/// Shared body of Upstream's `.Row | .Col | .Scroll | .Overlay | .Box`
+/// measurement arm: sibling sum/max walk with gaps, chrome added by the
+/// caller, plus the width-dependent-child flag.
+fn container_measure_axes(
+    d: &slab.Decl,
+    l: &slab.Laid,
+    kind: slab.NodeKind,
+    first: u32,
+    gap: u64,
+) -> (u64, u64, bool) {
+    var sum_w: u64 = 0;
+    var max_w: u64 = 0;
+    var sum_h: u64 = 0;
+    var max_h: u64 = 0;
+    var count: u64 = 0;
+    var child_w_dep: bool = false;
+    var ch_i: u32 = first;
+    while ch_i != slab.NO_NODE {
+        const cu: u64 = ch_i as u64;
+        if d.kind.get(cu as usize) != slab.NodeKind.Overlay {
+            const pw: u64 = l.pref_w.get(cu as usize) as u64;
+            const ph: u64 = l.pref_h.get(cu as usize) as u64;
+            sum_w = sum_w + pw;
+            sum_h = sum_h + ph;
+            if pw > max_w {
+                max_w = pw;
+            }
+            if ph > max_h {
+                max_h = ph;
+            }
+            if !is_fixed_sizing(d.w.get(cu as usize)) && met.has_w_dep_h(l, cu) {
+                child_w_dep = true;
+            }
+            count = count + 1;
+        }
+        ch_i = d.next_sibling.get(cu as usize);
+    }
+    const g: u64 = if count > 1 { gap * (count - 1) } else { 0 };
+    var raw_w: u64 = 0;
+    if kind == slab.NodeKind.Row {
+        raw_w = sum_w + g;
+    } else {
+        raw_w = max_w;
+    }
+    var raw_h: u64 = 0;
+    if kind == slab.NodeKind.Row || kind == slab.NodeKind.Box {
+        raw_h = max_h;
+    } else {
+        raw_h = sum_h + g;
+    }
+    return (raw_w, raw_h, child_w_dep);
+}
+
+/// Recursive post-order measure pass within one root or overlay layer. Writes
+/// intrinsic sizes into `l.pref_w`/`l.pref_h` and queues reachable nested
+/// `Overlay` children into `l.ov_stack` so the placement driver measures each
+/// overlay starting at depth 0 without unbounded stack recursion.
+pub fn layout_measure(d: &slab.Decl, l: ^slab.Laid, i: u64, depth: u64) {
+    if depth >= slab.MAX_TREE_DEPTH {
+        return;
+    }
+    const kind: slab.NodeKind = d.kind.get(i as usize);
+    const first: u32 = d.first_child.get(i as usize);
+    var c: u32 = first;
+    while c != slab.NO_NODE {
+        const cu: u64 = c as u64;
+        if d.kind.get(cu as usize) == slab.NodeKind.Overlay {
+            if depth + 1 < slab.MAX_TREE_DEPTH {
+                l.ov_stack.push(c);
+            }
+        } else {
+            layout_measure(d, l, cu, depth + 1);
+        }
+        c = d.next_sibling.get(cu as usize);
+    }
+    const st: packed.TuiStyle = d.style.get(i as usize);
+    const ins: (u64, u64, u64, u64) = met.layout_insets(d, i);
+    const cw: u64 = ins.1 + ins.3;
+    const ch: u64 = ins.0 + ins.2;
+    var raw_w: u64 = 0;
+    var raw_h: u64 = 0;
+    var child_w_dep: bool = false;
+    match kind {
+        slab.NodeKind.Text => {
+            if !is_fixed_sizing(d.w.get(i as usize)) || !is_fixed_sizing(d.h.get(i as usize)) {
+                const tm: (u64, u64) = met.text_metrics(d, i, l.width_method);
+                raw_w = tm.0;
+                raw_h = tm.1;
+            }
+        }
+        slab.NodeKind.RichText => {
+            if !is_fixed_sizing(d.w.get(i as usize)) || !is_fixed_sizing(d.h.get(i as usize)) {
+                const contig: (bool, u64, u64) = met.tui_rich_text_span(d, i);
+                if contig.0 {
+                    const tm: (u64, u64) = met.range_metrics(d.text.as_str(), contig.1, contig.2, l.width_method);
+                    raw_w = tm.0;
+                    raw_h = tm.1;
+                } else {
+                    // Non-contiguous span layout: sum per-span widths and
+                    // treat the node as one line.
+                    const s: str = d.text.as_str();
+                    const s_len: u64 = s.len as u64;
+                    const spr: (u64, u64) = met.span_range(d, i);
+                    var tw: u64 = 0;
+                    var k: u64 = spr.0;
+                    while k < spr.1 {
+                        const sp: slab.RichSpan = d.spans.get(k as usize);
+                        const so: u64 = sp.off as u64;
+                        const so_cl: u64 = if so > s_len { s_len } else { so };
+                        const sl: u64 = sp.len as u64;
+                        const se_cl: u64 = if sl > s_len - so_cl { s_len } else { so_cl + sl };
+                        if met.tui_is_printable_ascii(s, so_cl, se_cl) {
+                            tw = tw + (se_cl - so_cl);
+                        } else {
+                            tw = tw + meas.str_width_range_with(s, so_cl, se_cl, l.width_method, 0);
+                        }
+                        k = k + 1;
+                    }
+                    raw_w = tw;
+                    raw_h = 1;
+                }
+            }
+        }
+        slab.NodeKind.Button => {
+            if !is_fixed_sizing(d.w.get(i as usize)) {
+                const tm: (u64, u64) = met.text_metrics(d, i, l.width_method);
+                raw_w = tm.0 + cw;
+            }
+            if !is_fixed_sizing(d.h.get(i as usize)) {
+                raw_h = 1 + ch;
+            }
+        }
+        slab.NodeKind.Badge => {
+            if !is_fixed_sizing(d.w.get(i as usize)) {
+                const tm: (u64, u64) = met.text_metrics(d, i, l.width_method);
+                const pad: (u8, u8, u8, u8) = d.node_pad_sides(i as usize);
+                raw_w = tm.0 + pad.3 as u64 + pad.1 as u64;
+            }
+            raw_h = 1;
+        }
+        slab.NodeKind.Progress => {
+            raw_w = 10;
+            raw_h = 1;
+        }
+        slab.NodeKind.Divider => {
+            raw_w = 1;
+            raw_h = 1;
+        }
+        slab.NodeKind.DividerV => {
+            raw_w = 1;
+            raw_h = 1;
+        }
+        slab.NodeKind.Spacer => {
+            raw_w = cw;
+            raw_h = ch;
+        }
+        slab.NodeKind.Canvas => {
+            raw_w = cw;
+            raw_h = ch;
+        }
+        slab.NodeKind.Input => {
+            const si: u64 = d.slot.get(i as usize) as u64;
+            const has_slot: bool = si < d.inputs.len() as u64;
+            if has_slot && d.inputs.get(si as usize).multiline {
+                const tm: (u64, u64) = met.text_metrics(d, i, l.width_method);
+                raw_w = tm.0 + 1 + cw;
+                raw_h = tm.1 + ch;
+            } else {
+                // Single-line (or slotless) input: measure the targeted
+                // scroll line only.
+                const tb: (u64, u64) = met.text_bounds(d, i);
+                var target_line: u64 = 0;
+                if has_slot {
+                    target_line = d.inputs.get(si as usize).scroll_y as u64;
+                }
+                var pos: u64 = tb.0;
+                var line_no: u64 = 0;
+                var line_w: u64 = 0;
+                while pos <= tb.1 {
+                    const lb: (u64, u64) = met.line_bounds(d.text.as_str(), pos, tb.1);
+                    if line_no == target_line {
+                        line_w = meas.str_width_range_with(d.text.as_str(), pos, lb.0, l.width_method, 0);
+                        break;
+                    }
+                    line_no = line_no + 1;
+                    if lb.1 < tb.1 {
+                        pos = lb.1 + 1;
+                    } else {
+                        pos = tb.1 + 1;
+                    }
+                }
+                raw_w = line_w + 1 + cw;
+                raw_h = 1 + ch;
+            }
+        }
+        slab.NodeKind.Row => {
+            const ax: (u64, u64, bool) = container_measure_axes(d, &*l, kind, first, st.gap as u64);
+            raw_w = ax.0 + cw;
+            raw_h = ax.1 + ch;
+            child_w_dep = ax.2;
+        }
+        slab.NodeKind.Col => {
+            const ax: (u64, u64, bool) = container_measure_axes(d, &*l, kind, first, st.gap as u64);
+            raw_w = ax.0 + cw;
+            raw_h = ax.1 + ch;
+            child_w_dep = ax.2;
+        }
+        slab.NodeKind.Scroll => {
+            const ax: (u64, u64, bool) = container_measure_axes(d, &*l, kind, first, st.gap as u64);
+            raw_w = ax.0 + cw;
+            raw_h = ax.1 + ch;
+            child_w_dep = ax.2;
+        }
+        slab.NodeKind.Overlay => {
+            const ax: (u64, u64, bool) = container_measure_axes(d, &*l, kind, first, st.gap as u64);
+            raw_w = ax.0 + cw;
+            raw_h = ax.1 + ch;
+            child_w_dep = ax.2;
+        }
+        slab.NodeKind.Box => {
+            const ax: (u64, u64, bool) = container_measure_axes(d, &*l, kind, first, st.gap as u64);
+            raw_w = ax.0 + cw;
+            raw_h = ax.1 + ch;
+            child_w_dep = ax.2;
+        }
+    }
+    var fw: u64 = raw_w;
+    match d.w.get(i as usize) {
+        sty.Sizing.Fixed(cells) => {
+            fw = cells as u64;
+        }
+        _ => {}
+    }
+    var fh: u64 = raw_h;
+    match d.h.get(i as usize) {
+        sty.Sizing.Fixed(cells) => {
+            fh = cells as u64;
+        }
+        _ => {}
+    }
+    const init_w: u16 = met.layout_to_u16(met.clamp_axis(fw, d.min_w.get(i as usize) as u64, d.max_w.get(i as usize) as u64));
+    l.pref_w.set(i as usize, init_w);
+    if i < l.base_pref_w.len() as u64 {
+        l.base_pref_w.set(i as usize, init_w);
+    }
+    l.pref_h.set(
+        i as usize,
+        met.layout_to_u16(met.clamp_axis(fh, d.min_h.get(i as usize) as u64, d.max_h.get(i as usize) as u64)),
+    );
+    const self_w_dep: bool = kind == slab.NodeKind.Scroll && scroll_w_expands(d, i);
+    if !is_fixed_sizing(d.w.get(i as usize)) && (self_w_dep || child_w_dep) {
+        if i < l.w_dep_h.len() as u64 {
+            l.w_dep_h.set(i as usize, 1);
+        }
+        match height_cap(d, i) {
+            Some(cap_h) => {
+                const cw_h: u64 = width_for_height(d, l, i, cap_h, depth);
+                l.pref_w.set(
+                    i as usize,
+                    met.layout_to_u16(met.clamp_axis(cw_h, d.min_w.get(i as usize) as u64, d.max_w.get(i as usize) as u64)),
+                );
+            }
+            None => {}
+        }
+    }
+}
+
+// ---- pulled forward from the upstream engine/place (P4.3) / the upstream engine/hit (P7.1) ----
+//
+// the upstream measure calls into these; they are kept here so the measure pass is
+// 1:1 with Upstream. P4.3 should migrate them into place.craft or reuse them
+// from here.
+
+/// Whether `Scroll` node `idx` has an explicit scrollbar slot enabled
+/// (Upstream: the upstream hit `scroll_bar_enabled`).
+pub fn scroll_bar_enabled(d: &slab.Decl, idx: u64) -> bool {
+    const slot_i: u64 = d.slot.get(idx as usize) as u64;
+    return slot_i < d.scrolls.len() as u64 && d.scrolls.get(slot_i as usize).scrollbar;
+}
+
+/// Whether `Scroll` node `i` is explicitly constrained in height rather than
+/// deriving it from content.
+pub fn scroll_has_definite_h(d: &slab.Decl, i: u64) -> bool {
+    return d.h.get(i as usize) != sty.Sizing.Hug;
+}
+
+/// Shared height rule for one child of a `Scroll` across intrinsic
+/// measurement, scrollbar probing, and placement: relative heights
+/// (`Fill`/`Percent`) resolve against `inner_h` only when `definite_h` is
+/// true, and otherwise use intrinsic `pref_h`.
+pub fn scroll_child_h(
+    d: &slab.Decl,
+    l: ^slab.Laid,
+    cu: u64,
+    cross_w: u64,
+    inner_h: u64,
+    definite_h: bool,
+    depth: u64,
+) -> u64 {
+    var h_raw: u64 = 0;
+    match d.h.get(cu as usize) {
+        sty.Sizing.Fixed(cells) => {
+            h_raw = cells as u64;
+        }
+        sty.Sizing.Percent(percent) => {
+            if definite_h {
+                h_raw = (inner_h * (percent as u64)) / 100;
+            } else {
+                h_raw = l.pref_h.get(cu as usize) as u64;
+            }
+        }
+        sty.Sizing.Fill => {
+            if definite_h {
+                h_raw = inner_h;
+            } else {
+                h_raw = l.pref_h.get(cu as usize) as u64;
+            }
+        }
+        sty.Sizing.FillWeight(_) => {
+            if definite_h {
+                h_raw = inner_h;
+            } else {
+                h_raw = l.pref_h.get(cu as usize) as u64;
+            }
+        }
+        sty.Sizing.Hug => {
+            h_raw = height_for_width(d, l, cu, cross_w, depth + 1);
+        }
+    }
+    return met.clamp_axis(h_raw, d.min_h.get(cu as usize) as u64, d.max_h.get(cu as usize) as u64);
+}
+
+/// Non-placing vertical extent of `Scroll` node `i` at `avail_w` using
+/// unclamped logical cross widths. Delegates child heights to
+/// `scroll_child_h` with `definite_h`. When `stop_on_overflow` is true,
+/// returns early once the accumulated height exceeds `inner_h` (for
+/// scrollbar reservation).
+pub fn scroll_measure_h(
+    d: &slab.Decl,
+    l: ^slab.Laid,
+    i: u64,
+    avail_w: u64,
+    inner_h: u64,
+    definite_h: bool,
+    stop_on_overflow: bool,
+    depth: u64,
+) -> u64 {
+    const st: packed.TuiStyle = d.style.get(i as usize);
+    const align: u8 = packed.TuiStyle.cross_align(st);
+    const gap: u64 = st.gap as u64;
+    var sum_h: u64 = 0;
+    var count: u64 = 0;
+    var c: u32 = d.first_child.get(i as usize);
+    while c != slab.NO_NODE {
+        const cu: u64 = c as u64;
+        if d.kind.get(cu as usize) != slab.NodeKind.Overlay {
+            const cs: (i64, u64) = cross_span_opt(d, &*l, cu, avail_w, 0, align, false, false);
+            sum_h = sum_h + scroll_child_h(d, l, cu, cs.1, inner_h, definite_h, depth);
+            count = count + 1;
+            if stop_on_overflow {
+                const gaps_so_far: u64 = if count > 1 { gap * (count - 1) } else { 0 };
+                if sum_h + gaps_so_far > inner_h {
+                    return sum_h + gaps_so_far;
+                }
+            }
+        }
+        c = d.next_sibling.get(cu as usize);
+    }
+    const gaps: u64 = if count > 1 { gap * (count - 1) } else { 0 };
+    return sum_h + gaps;
+}
+
+/// Whether `Scroll` node `i` reserves a vertical scrollbar column inside
+/// `inner_w x inner_h`. Shared between intrinsic auto-width measurement and
+/// `place_scroll`.
+pub fn scroll_needs_bar(
+    d: &slab.Decl,
+    l: ^slab.Laid,
+    i: u64,
+    inner_w: u64,
+    inner_h: u64,
+    definite_h: bool,
+    depth: u64,
+) -> bool {
+    if inner_w == 0 || inner_h == 0 || !scroll_bar_enabled(d, i) {
+        return false;
+    }
+    const est_h: u64 = scroll_measure_h(d, l, i, inner_w, inner_h, definite_h, true, depth);
+    if est_h > inner_h {
+        // Only reserve the scrollbar column when narrowing still leaves
+        // overflow; otherwise a 1-cell wrapped child collapses to 0 height
+        // and neither content nor bar paints.
+        return scroll_measure_h(d, l, i, inner_w - 1, inner_h, definite_h, true, depth) > inner_h;
+    }
+    return false;
+}
+
+/// Returns `1` when `Scroll` node `i` (content width `maxw`, vertical chrome
+/// `ch`) requires a vertical scrollbar column at allocated outer height
+/// `alloc_h`, else `0`.
+pub fn scroll_bar_extra_w(
+    d: &slab.Decl,
+    l: ^slab.Laid,
+    i: u64,
+    maxw: u64,
+    alloc_h: u64,
+    ch: u64,
+    depth: u64,
+) -> u64 {
+    if alloc_h > ch && depth < slab.MAX_TREE_DEPTH {
+        const inner_h: u64 = alloc_h - ch;
+        const definite_h: bool = scroll_has_definite_h(d, i);
+        if scroll_needs_bar(d, l, i, maxw + 1, inner_h, definite_h, depth) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/// Whether `Scroll` node `i`'s intrinsic width includes an active vertical
+/// scrollbar when measured inside an `Auto`-width ancestor (`Auto` or
+/// default `Fill` width with scrollbar enabled).
+pub fn scroll_w_expands(d: &slab.Decl, i: u64) -> bool {
+    const wv: sty.Sizing = d.w.get(i as usize);
+    var auto_width: bool = false;
+    match wv {
+        sty.Sizing.Hug => {
+            auto_width = true;
+        }
+        sty.Sizing.Fill => {
+            auto_width = true;
+        }
+        sty.Sizing.FillWeight(_) => {
+            auto_width = true;
+        }
+        _ => {}
+    }
+    return auto_width && scroll_bar_enabled(d, i);
+}
+
+/// Unexpanded intrinsic width recorded before height-cap scrollbar expansion
+/// so repeated `width_for_height` probes stay idempotent and never drop a
+/// required scrollbar column.
+pub fn layout_base_pref_w(l: &slab.Laid, i: u64) -> u64 {
+    if i < l.base_pref_w.len() as u64 {
+        return l.base_pref_w.get(i as usize) as u64;
+    }
+    return l.pref_w.get(i as usize) as u64;
+}
+
+/// Returns the clamped height cap when node `i` declares a fixed height or
+/// `max_h < 65535`.
+pub fn height_cap(d: &slab.Decl, i: u64) -> Option(u64) {
+    var cap_raw: u64 = 0;
+    match d.h.get(i as usize) {
+        sty.Sizing.Fixed(cells) => {
+            cap_raw = cells as u64;
+        }
+        _ => {
+            const max_h: u64 = d.max_h.get(i as usize) as u64;
+            if max_h < 65535 {
+                cap_raw = max_h;
+            } else {
+                return Option.None;
+            }
+        }
+    }
+    return Option.Some(met.clamp_axis(cap_raw, d.min_h.get(i as usize) as u64, d.max_h.get(i as usize) as u64));
+}
+
+pub fn child_width_for_height(d: &slab.Decl, l: ^slab.Laid, cu: u64, alloc_h: u64, depth: u64) -> u64 {
+    var pw: u64 = 0;
+    if !is_fixed_sizing(d.w.get(cu as usize)) && met.has_w_dep_h(&*l, cu) {
+        pw = width_for_height(d, l, cu, alloc_h, depth + 1);
+    } else {
+        pw = l.pref_w.get(cu as usize) as u64;
+    }
+    return met.clamp_axis(pw, d.min_w.get(cu as usize) as u64, d.max_w.get(cu as usize) as u64);
+}
+
+/// Resolves `(w, h)` of a `Box` child or `Overlay` inside
+/// `avail_w x avail_h`. (Upstream keeps this priv in the upstream place.)
+pub fn resolve_fitted_size(
+    d: &slab.Decl,
+    l: ^slab.Laid,
+    c: u64,
+    avail_w: u64,
+    avail_h: u64,
+    depth: u64,
+) -> (u64, u64) {
+    const ow: u64 = resolve_node_w(d, c, l.pref_w.get(c as usize) as u64, avail_w);
+    const pref_h: u64 = pref_height_for_width(d, l, c, ow, depth);
+    return (ow, resolve_node_h(d, c, pref_h, avail_h));
+}
+
+/// Intrinsic outer width of node `c` given its allocated outer height
+/// `alloc_h`, propagating active vertical scrollbar widths recursively
+/// through `Box`, `Row`, `Col`, `Overlay`, and `Scroll` containers (without
+/// double-counting any scrollbar column probed during `layout_measure`).
+pub fn width_for_height(d: &slab.Decl, l: ^slab.Laid, c: u64, alloc_h: u64, depth: u64) -> u64 {
+    if depth >= slab.MAX_TREE_DEPTH || !met.has_w_dep_h(&*l, c) {
+        return l.pref_w.get(c as usize) as u64;
+    }
+    var memo_key: Option(u64) = Option.None;
+    if l.probe_on {
+        memo_key = met.probe_key(true, c, alloc_h, depth);
+    }
+    match memo_key {
+        Some(mk) => {
+            match met.probe_get(&*l, mk) {
+                Some(hit) => {
+                    return hit;
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    const was_trunc: bool = l.probe_truncated;
+    l.probe_truncated = false;
+    const kind: slab.NodeKind = d.kind.get(c as usize);
+    const stc: packed.TuiStyle = d.style.get(c as usize);
+    const ins: (u64, u64, u64, u64) = met.layout_insets(d, c);
+    const cw: u64 = ins.1 + ins.3;
+    const ch: u64 = ins.0 + ins.2;
+    const inner_h: u64 = sat_sub(alloc_h, ch);
+    var res: u64 = 0;
+    match kind {
+        slab.NodeKind.Scroll => {
+            const definite_h: bool = scroll_has_definite_h(d, c);
+            var maxw: u64 = 0;
+            var ch_i: u32 = d.first_child.get(c as usize);
+            while ch_i != slab.NO_NODE {
+                const cu: u64 = ch_i as u64;
+                if d.kind.get(cu as usize) != slab.NodeKind.Overlay {
+                    var h_sz: u64 = 0;
+                    if !is_fixed_sizing(d.w.get(cu as usize)) && met.has_w_dep_h(&*l, cu) {
+                        const pw0: u64 = l.pref_w.get(cu as usize) as u64;
+                        h_sz = scroll_child_h(d, l, cu, pw0, inner_h, definite_h, depth);
+                    }
+                    const pw: u64 = child_width_for_height(d, l, cu, h_sz, depth);
+                    if pw > maxw {
+                        maxw = pw;
+                    }
+                }
+                ch_i = d.next_sibling.get(cu as usize);
+            }
+            var extra: u64 = 0;
+            if scroll_w_expands(d, c) {
+                extra = scroll_bar_extra_w(d, l, c, maxw, alloc_h, ch, depth);
+            }
+            res = maxw + cw + extra;
+        }
+        slab.NodeKind.Box => {
+            const bp: u64 = layout_base_pref_w(&*l, c);
+            const base_w: u64 = sat_sub(bp, cw);
+            var maxw: u64 = 0;
+            var ch_i: u32 = d.first_child.get(c as usize);
+            while ch_i != slab.NO_NODE {
+                const cu: u64 = ch_i as u64;
+                if d.kind.get(cu as usize) != slab.NodeKind.Overlay {
+                    var oh_c: u64 = 0;
+                    if !is_fixed_sizing(d.w.get(cu as usize)) && met.has_w_dep_h(&*l, cu) {
+                        const fitted: (u64, u64) = resolve_fitted_size(d, l, cu, base_w, inner_h, depth + 1);
+                        oh_c = fitted.1;
+                    }
+                    const pw: u64 = child_width_for_height(d, l, cu, oh_c, depth);
+                    if pw > maxw {
+                        maxw = pw;
+                    }
+                }
+                ch_i = d.next_sibling.get(cu as usize);
+            }
+            res = maxw + cw;
+        }
+        slab.NodeKind.Row => {
+            const align: u8 = packed.TuiStyle.cross_align(stc);
+            const gap: u64 = stc.gap as u64;
+            const first: u32 = d.first_child.get(c as usize);
+            var needs_widths: bool = false;
+            if inner_h > 0 && depth + 1 < slab.MAX_TREE_DEPTH {
+                var check_i: u32 = first;
+                while check_i != slab.NO_NODE {
+                    const cu: u64 = check_i as u64;
+                    if d.kind.get(cu as usize) != slab.NodeKind.Overlay
+                        && !is_fixed_sizing(d.w.get(cu as usize))
+                        && met.has_w_dep_h(&*l, cu)
+                        && row_child_uses_wrapped_h(d, cu, align)
+                    {
+                        needs_widths = true;
+                        break;
+                    }
+                    check_i = d.next_sibling.get(cu as usize);
+                }
+            }
+            if needs_widths {
+                const bp: u64 = layout_base_pref_w(&*l, c);
+                const base_w: u64 = sat_sub(bp, cw);
+                flex.solve_main_axis(d, l, first, base_w, 0, gap, align, true, depth + 1);
+            }
+            var sumw: u64 = 0;
+            var cnt: u64 = 0;
+            var ch_i: u32 = first;
+            while ch_i != slab.NO_NODE {
+                const cu: u64 = ch_i as u64;
+                if d.kind.get(cu as usize) != slab.NodeKind.Overlay {
+                    var child_h: u64 = 0;
+                    if inner_h > 0 && !is_fixed_sizing(d.w.get(cu as usize)) && met.has_w_dep_h(&*l, cu) {
+                        var probe_w: u64 = 0;
+                        if needs_widths {
+                            probe_w = l.main_sz.get(cu as usize);
+                        }
+                        child_h = row_child_height(d, l, cu, probe_w, inner_h, align, depth + 1);
+                    }
+                    sumw = sumw + child_width_for_height(d, l, cu, child_h, depth);
+                    cnt = cnt + 1;
+                }
+                ch_i = d.next_sibling.get(cu as usize);
+            }
+            const gaps: u64 = if cnt > 1 { gap * (cnt - 1) } else { 0 };
+            res = sumw + gaps + cw;
+        }
+        slab.NodeKind.Col => {
+            const first: u32 = d.first_child.get(c as usize);
+            if first == slab.NO_NODE {
+                l.probe_truncated = was_trunc;
+                return l.pref_w.get(c as usize) as u64;
+            }
+            const bp: u64 = layout_base_pref_w(&*l, c);
+            const base_w: u64 = sat_sub(bp, cw);
+            flex.solve_main_axis(d, l, first, inner_h, base_w, stc.gap as u64, packed.TuiStyle.cross_align(stc), false, depth + 1);
+            var maxw: u64 = 0;
+            var ch_i: u32 = first;
+            while ch_i != slab.NO_NODE {
+                const cu: u64 = ch_i as u64;
+                if d.kind.get(cu as usize) != slab.NodeKind.Overlay {
+                    const child_h: u64 = l.main_sz.get(cu as usize);
+                    const pw: u64 = child_width_for_height(d, l, cu, child_h, depth);
+                    if pw > maxw {
+                        maxw = pw;
+                    }
+                }
+                ch_i = d.next_sibling.get(cu as usize);
+            }
+            res = maxw + cw;
+        }
+        slab.NodeKind.Overlay => {
+            const first: u32 = d.first_child.get(c as usize);
+            if first == slab.NO_NODE {
+                l.probe_truncated = was_trunc;
+                return l.pref_w.get(c as usize) as u64;
+            }
+            const bp: u64 = layout_base_pref_w(&*l, c);
+            const base_w: u64 = sat_sub(bp, cw);
+            flex.solve_main_axis(d, l, first, inner_h, base_w, stc.gap as u64, packed.TuiStyle.cross_align(stc), false, depth + 1);
+            var maxw: u64 = 0;
+            var ch_i: u32 = first;
+            while ch_i != slab.NO_NODE {
+                const cu: u64 = ch_i as u64;
+                if d.kind.get(cu as usize) != slab.NodeKind.Overlay {
+                    const child_h: u64 = l.main_sz.get(cu as usize);
+                    const pw: u64 = child_width_for_height(d, l, cu, child_h, depth);
+                    if pw > maxw {
+                        maxw = pw;
+                    }
+                }
+                ch_i = d.next_sibling.get(cu as usize);
+            }
+            res = maxw + cw;
+        }
+        _ => {
+            res = l.pref_w.get(c as usize) as u64;
+        }
+    }
+    return probe_finish(l, memo_key, was_trunc, res);
+}

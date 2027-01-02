@@ -1,0 +1,336 @@
+// p8_view2.craft — P8.2 demo: the upstream view part 2 — container block builders
+// (row/col/box blocks), keyed/indexed variants, and the auto-Id rules
+// (src/view.craft part 2 of the upstream tui/view).
+//
+// Builds containers of each kind through the part-2 block forms and the
+// open/end protocol, then asserts:
+//   * the resulting node tree (kinds, parent / first-child / sibling chains);
+//   * keyed containers take their child `Id` and nested keyed children resolve
+//     under it;
+//   * unkeyed containers are transparent to descendant `Id` scopes;
+//   * unkeyed `focusable` / hover-background containers consume a per-scope
+//     ordinal auto-`Id`, while plain unkeyed containers get none;
+//   * `keyed` / `indexed` scope blocks isolate descendant keys;
+//   * `scroll` / `overlay` block forms open the right node kinds.
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use view = include(../src/view.craft);
+use slab = include(../src/engine/slab.craft);
+use sty = include(../src/style.craft);
+use theme = include(../src/theme.craft);
+use nid = include(../src/id.craft);
+
+// Labelled check: prints FAIL with the description when `ok` is false.
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+// The message type this demo's `View` carries. `View<Msg>` is generic and the
+// builder never inspects the message type.
+pub enum Msg {
+    Quit,
+    Tick,
+}
+
+// A short name for a node kind, for the tree dump.
+fn kind_name(k: slab.NodeKind) -> str(static) {
+    match k {
+        slab.NodeKind.Box => {
+            return "Box";
+        },
+        slab.NodeKind.Row => {
+            return "Row";
+        },
+        slab.NodeKind.Col => {
+            return "Col";
+        },
+        slab.NodeKind.Scroll => {
+            return "Scroll";
+        },
+        slab.NodeKind.Overlay => {
+            return "Overlay";
+        },
+        slab.NodeKind.Text => {
+            return "Text";
+        },
+        slab.NodeKind.RichText => {
+            return "RichText";
+        },
+        _ => {
+            return "Node";
+        },
+    }
+}
+
+// Prints the subtree rooted at `node`, depth-first.
+fn dump(v: ^view.View(Msg), node: u32, depth: u32) {
+    var i: u32 = 0;
+    while i < depth {
+        io.print("  ");
+        i = i + 1;
+    }
+    io.print(kind_name(v.decl.kind.get(node as usize)));
+    io.print(" #");
+    io.println(node);
+    var c: u32 = v.decl.first_child.get(node as usize);
+    while c != slab.NO_NODE {
+        dump(v, c, depth + 1);
+        c = v.decl.next_sibling.get(c as usize);
+    }
+}
+
+fn fresh() -> view.View(Msg) {
+    return view.View(Msg).new(32, 80, 24, theme.Theme.dark(theme.ColorDepth.Truecolor));
+}
+
+// ---- case: block forms build the same tree as open/end ---------------------------------
+
+// A row body that emits two empty boxes.
+fn body_row_two(v: ^view.View(Msg)) -> void {
+    const g1: view.Group = v.open_box(sty.Box.hug());
+    const e1: view.ViewErr = v.end(g1);
+    const g2: view.Group = v.open_box(sty.Box.hug());
+    const e2: view.ViewErr = v.end(g2);
+}
+
+// A col body that emits a row (of two boxes) and then a lone box.
+fn body_col_mixed(v: ^view.View(Msg)) -> void {
+    const r: view.ViewErr = v.row(sty.Box.row(1), body_row_two);
+    const g: view.Group = v.open_box(sty.Box.hug());
+    const e: view.ViewErr = v.end(g);
+}
+
+fn case_block_tree() -> u32 {
+    var v: view.View(Msg) = fresh();
+    var fails: u32 = 0;
+    const c: view.ViewErr = v.col(sty.Box.fill(), body_col_mixed);
+    fails = fails + check(c == view.ViewErr.Done, "block: col block closes");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "block: finish_build clean");
+
+    // Tree shape: col(0) -> row(1), box(4); row(1) -> box(2), box(3).
+    fails = fails + check(v.decl.kind.len() == 5, "block: five nodes");
+    fails = fails + check(v.decl.kind.get(0) == slab.NodeKind.Col, "block: root is Col");
+    fails = fails + check(v.decl.kind.get(1) == slab.NodeKind.Row, "block: row is node 1");
+    fails = fails + check(v.decl.kind.get(2) == slab.NodeKind.Box, "block: first box is node 2");
+    fails = fails + check(v.decl.kind.get(3) == slab.NodeKind.Box, "block: second box is node 3");
+    fails = fails + check(v.decl.kind.get(4) == slab.NodeKind.Box, "block: lone box is node 4");
+    fails = fails + check(v.decl.parent.get(1) == 0, "block: row's parent is col");
+    fails = fails + check(v.decl.parent.get(2) == 1, "block: box2's parent is row");
+    fails = fails + check(v.decl.parent.get(3) == 1, "block: box3's parent is row");
+    fails = fails + check(v.decl.parent.get(4) == 0, "block: box4's parent is col");
+    fails = fails + check(v.decl.first_child.get(0) == 1, "block: col's first child is row");
+    fails = fails + check(v.decl.next_sibling.get(1) == 4, "block: col's second child is box4");
+    fails = fails + check(v.decl.first_child.get(1) == 2, "block: row's first child is box2");
+    fails = fails + check(v.decl.next_sibling.get(2) == 3, "block: box3 follows box2");
+    fails = fails + check(v.decl.last_child.get(0) == 4, "block: col's last child is box4");
+
+    io.println("-- block tree: col { row { box, box }, box }");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+// ---- case: keyed containers own their Id scope -------------------------------------------
+
+fn body_keyed_child(v: ^view.View(Msg)) -> void {
+    const g: view.Group = v.open_box_keyed("inner", sty.Box.hug());
+    const e: view.ViewErr = v.end(g);
+}
+
+fn case_keyed_ids() -> u32 {
+    var v: view.View(Msg) = fresh();
+    var fails: u32 = 0;
+    const root: nid.Id = nid.Id.root();
+    const c: view.ViewErr = v.col_keyed("sidebar", sty.Box.fill(), body_keyed_child);
+    fails = fails + check(c == view.ViewErr.Done, "keyed: col_keyed closes");
+    const f: view.ViewErr = v.finish_build();
+    fails = fails + check(f == view.ViewErr.Done, "keyed: finish_build clean");
+
+    // node0 = keyed col "sidebar"; node1 = keyed box "inner" under it.
+    const want0: nid.Id = nid.Id.child(root, "sidebar");
+    const want1: nid.Id = nid.Id.child(want0, "inner");
+    fails = fails + check(v.decl.id.get(0) == want0, "keyed: col carries child id");
+    fails = fails + check(v.decl.id.get(1) == want1, "keyed: nested box resolves under it");
+    fails = fails + check(v.decl.kind.get(0) == slab.NodeKind.Col, "keyed: node0 is Col");
+    fails = fails + check(v.decl.kind.get(1) == slab.NodeKind.Box, "keyed: node1 is Box");
+    return fails;
+}
+
+// ---- case: auto-Id rules ------------------------------------------------------------------
+
+fn body_auto(v: ^view.View(Msg)) -> void {
+    var fb: sty.Box = sty.Box.hug();
+    fb.focusable = true;
+    const g1: view.Group = v.open_box(fb);
+    const e1: view.ViewErr = v.end(g1);
+    const g2: view.Group = v.open_box(fb);
+    const e2: view.ViewErr = v.end(g2);
+    const g3: view.Group = v.open_box(sty.Box.hug());
+    const e3: view.ViewErr = v.end(g3);
+}
+
+fn case_auto_ids() -> u32 {
+    var v: view.View(Msg) = fresh();
+    var fails: u32 = 0;
+    const c: view.ViewErr = v.col(sty.Box.hug(), body_auto);
+    fails = fails + check(c == view.ViewErr.Done, "auto: col block closes");
+    const f: view.ViewErr = v.finish_build();
+    fails = fails + check(f == view.ViewErr.Done, "auto: finish_build clean");
+
+    // node0 = unkeyed col (no id). nodes 1,2 = focusable boxes (auto ids 0,1);
+    // node 3 = plain box (no id).
+    const root: nid.Id = nid.Id.root();
+    fails = fails + check(nid.Id.is_none(v.decl.id.get(0)), "auto: col has no id");
+    fails = fails + check(v.decl.id.get(1) == nid.auto_id(root, 0), "auto: first focusable gets ordinal 0");
+    fails = fails + check(v.decl.id.get(2) == nid.auto_id(root, 1), "auto: second focusable gets ordinal 1");
+    fails = fails + check(!nid.Id.is_none(v.decl.id.get(1)), "auto: first auto id is not none");
+    fails = fails + check(nid.Id.is_none(v.decl.id.get(3)), "auto: plain box has no id");
+    return fails;
+}
+
+// ---- case: keyed/indexed scope blocks isolate descendant keys ---------------------------
+
+fn body_grp(v: ^view.View(Msg)) -> void {
+    const g: view.Group = v.open_box_keyed("inner", sty.Box.hug());
+    const e: view.ViewErr = v.end(g);
+}
+
+fn body_idx(v: ^view.View(Msg)) -> void {
+    const g: view.Group = v.open_box_keyed("item", sty.Box.hug());
+    const e: view.ViewErr = v.end(g);
+}
+
+fn case_scope_blocks() -> u32 {
+    var v: view.View(Msg) = fresh();
+    var fails: u32 = 0;
+    const k: view.ViewErr = v.keyed("grp", body_grp);
+    fails = fails + check(k == view.ViewErr.Done, "scope: keyed block closes");
+    const ix: view.ViewErr = v.indexed(3, body_idx);
+    fails = fails + check(ix == view.ViewErr.Done, "scope: indexed block closes");
+    const f: view.ViewErr = v.finish_build();
+    fails = fails + check(f == view.ViewErr.Done, "scope: finish_build clean");
+
+    const root: nid.Id = nid.Id.root();
+    // node0 = keyed-scope child box: root.grp.inner; node1 = indexed-scope item: root[3].item.
+    const want0: nid.Id = nid.Id.child(nid.Id.child(root, "grp"), "inner");
+    const want1: nid.Id = nid.Id.child(nid.Id.index(root, 3), "item");
+    fails = fails + check(v.decl.id.get(0) == want0, "scope: keyed scope isolates child key");
+    fails = fails + check(v.decl.id.get(1) == want1, "scope: indexed scope isolates child key");
+    return fails;
+}
+
+// ---- case: unkeyed containers are transparent to descendant scopes ----------------------
+
+fn body_transparent(v: ^view.View(Msg)) -> void {
+    const g: view.Group = v.open_box_keyed("k", sty.Box.hug());
+    const e: view.ViewErr = v.end(g);
+}
+
+fn case_transparent() -> u32 {
+    var v: view.View(Msg) = fresh();
+    var fails: u32 = 0;
+    const c: view.ViewErr = v.col(sty.Box.hug(), body_transparent);
+    fails = fails + check(c == view.ViewErr.Done, "transp: col block closes");
+    const f: view.ViewErr = v.finish_build();
+    fails = fails + check(f == view.ViewErr.Done, "transp: finish_build clean");
+
+    // The unkeyed col adds no scope, so the keyed box resolves directly under root.
+    const root: nid.Id = nid.Id.root();
+    fails = fails + check(v.decl.id.get(0) == nid.Id.none(), "transp: unkeyed col has no id");
+    fails = fails + check(v.decl.id.get(1) == nid.Id.child(root, "k"), "transp: keyed child resolves under root");
+    return fails;
+}
+
+// ---- case: scroll and overlay block forms -----------------------------------------------
+
+fn body_scroll_child(v: ^view.View(Msg)) -> void {
+    const g: view.Group = v.open_box(sty.Box.hug());
+    const e: view.ViewErr = v.end(g);
+}
+
+fn body_overlay_child(v: ^view.View(Msg)) -> void {
+    const g: view.Group = v.open_box(sty.Box.hug());
+    const e: view.ViewErr = v.end(g);
+}
+
+fn case_kinds() -> u32 {
+    var v: view.View(Msg) = fresh();
+    var fails: u32 = 0;
+    const sc: view.ViewErr = v.scroll("list", sty.Scroll {}, body_scroll_child);
+    fails = fails + check(sc == view.ViewErr.Done, "kinds: scroll block closes");
+    const ov: view.ViewErr = v.overlay("pop", sty.Box.to_overlay(sty.Box.hug()), body_overlay_child);
+    fails = fails + check(ov == view.ViewErr.Done, "kinds: overlay block closes");
+    const f: view.ViewErr = v.finish_build();
+    fails = fails + check(f == view.ViewErr.Done, "kinds: finish_build clean");
+
+    // node0 = Scroll "list", node1 = its child Box; node2 = Overlay "pop", node3 = child.
+    const root: nid.Id = nid.Id.root();
+    fails = fails + check(v.decl.kind.get(0) == slab.NodeKind.Scroll, "kinds: node 0 is Scroll");
+    fails = fails + check(v.decl.kind.get(2) == slab.NodeKind.Overlay, "kinds: node 2 is Overlay");
+    fails = fails + check(v.decl.id.get(0) == nid.Id.child(root, "list"), "kinds: scroll carries its key");
+    fails = fails + check(v.decl.id.get(2) == nid.Id.child(root, "pop"), "kinds: overlay carries its key");
+    fails = fails + check(v.decl.first_child.get(0) == 1, "kinds: scroll's first child");
+    fails = fails + check(v.decl.parent.get(3) == 2, "kinds: overlay child's parent");
+
+    io.println("-- scroll/overlay blocks");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+
+// ---- case: the remaining block forms (box_block / box_keyed / row_keyed) -----------------
+
+fn body_plain(v: ^view.View(Msg)) -> void {
+    const g: view.Group = v.open_box(sty.Box.hug());
+    const e: view.ViewErr = v.end(g);
+}
+
+fn case_block_variants() -> u32 {
+    var v: view.View(Msg) = fresh();
+    var fails: u32 = 0;
+    const root: nid.Id = nid.Id.root();
+    // box_block: one unkeyed box wrapping a plain box.
+    const bb: view.ViewErr = v.box_block(sty.Box.hug(), body_plain);
+    fails = fails + check(bb == view.ViewErr.Done, "variants: box_block closes");
+    // box_keyed: a keyed box.
+    const bk: view.ViewErr = v.box_keyed("kb", sty.Box.hug(), body_plain);
+    fails = fails + check(bk == view.ViewErr.Done, "variants: box_keyed closes");
+    // row_keyed: a keyed row wrapping a plain box.
+    const rk: view.ViewErr = v.row_keyed("kr", sty.Box.row(1), body_plain);
+    fails = fails + check(rk == view.ViewErr.Done, "variants: row_keyed closes");
+    const f: view.ViewErr = v.finish_build();
+    fails = fails + check(f == view.ViewErr.Done, "variants: finish_build clean");
+
+    // node0 = box_block box (no id); node1 = its plain child.
+    // node2 = box_keyed "kb"; node3 = its child; node4 = row_keyed "kr"; node5 = its child.
+    fails = fails + check(v.decl.kind.get(0) == slab.NodeKind.Box, "variants: node0 is Box");
+    fails = fails + check(nid.Id.is_none(v.decl.id.get(0)), "variants: unkeyed box has no id");
+    fails = fails + check(v.decl.parent.get(1) == 0, "variants: box child under box_block");
+    fails = fails + check(v.decl.id.get(2) == nid.Id.child(root, "kb"), "variants: box_keyed carries its key");
+    fails = fails + check(v.decl.kind.get(4) == slab.NodeKind.Row, "variants: node4 is Row");
+    fails = fails + check(v.decl.id.get(4) == nid.Id.child(root, "kr"), "variants: row_keyed carries its key");
+    fails = fails + check(v.decl.first_child.get(4) == 5, "variants: row_keyed first child");
+    return fails;
+}
+
+pub fn main() -> i32 {
+    var fails: u32 = 0;
+    fails = fails + case_block_tree();
+    fails = fails + case_keyed_ids();
+    fails = fails + case_auto_ids();
+    fails = fails + case_scope_blocks();
+    fails = fails + case_transparent();
+    fails = fails + case_kinds();
+    fails = fails + case_block_variants();
+
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

@@ -1,0 +1,155 @@
+// p12_wake.craft — P12.5 demo: wake channel (poll/notify, timeout-aware waits).
+//
+// Exercises examples/tui/packages/terminal/src/wake.craft (port of
+// the upstream terminal/wake) against hand-computed expectations:
+//
+//   A  open: first open succeeds (status 0, is_open); second open is -EBUSY.
+//   B  idle poll-once returns 0 (no bits).
+//   C  wake + poll-once returns WAIT_WAKE (4); the next poll returns 0
+//      (the wake byte was drained — coalescing).
+//   C  three pending wakes collapse into a single WAIT_WAKE.
+//   D  a 50ms wait with no signal returns 0 after >= 40ms of blocking.
+//   E  input fd readable -> WAIT_INPUT (1); extra fd -> WAIT_EXTRA (8);
+//      both -> 9.
+//   F  wake + input together -> WAIT_WAKE | WAIT_INPUT (5).
+//   G  after close: the old waker is a no-op, wait gives -EBADF (-9).
+//   H  a fresh channel opens (new generation), signals, and the old waker
+//      stays inert against it.
+//
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use wk = include(../terminal/src/wake.craft);
+
+// ---- test-local FFI (test pipes + monotonic clock) ---------------------------
+
+struct RawTs {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+extern "C" {
+    fn pipe2(fds: ptr c_int, flags: c_int) -> c_int;
+    fn read(fd: c_int, buf: ptr u8, n: usize) -> isize;
+    fn write(fd: c_int, buf: ptr const u8, n: usize) -> isize;
+    fn clock_gettime(clk_id: c_int, ts: ptr RawTs) -> c_int;
+}
+
+fn now_ms() -> i64 {
+    var ts: RawTs;
+    const _rc: c_int = unsafe { clock_gettime(1, ^ts as ptr RawTs) }; // CLOCK_MONOTONIC
+    return ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+fn make_pipe(out: ^[2]c_int) -> bool {
+    const rc: c_int = unsafe { pipe2(^out[0] as ptr c_int, 0x800) };
+    return rc == 0;
+}
+
+fn pipe_write_one(fd: c_int) -> bool {
+    var byte: [1]u8;
+    const n: isize = unsafe { write(fd, raw_ptr(byte) as ptr const u8, 1) };
+    return n == 1;
+}
+
+fn pipe_drain(fd: c_int) -> void {
+    var sink: [64]u8;
+    while true {
+        const n: isize = unsafe { read(fd, raw_ptr(sink) as ptr u8, 64) };
+        if n <= 0 {
+            return;
+        }
+    }
+}
+
+// Report one failing assertion; returns 1 when cond is false, else 0.
+fn check(label: str, cond: bool) -> u32 {
+    if !cond {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+
+    // ---- A: open / busy-open ---------------------------------------------------
+    // A1: first open succeeds with status 0 and is_open.
+    const ch: wk.WakeChannel = wk.WakeChannel.open();
+    fails = fails + check("A1 open status 0", ch.status == 0);
+    fails = fails + check("A1 open is_open", wk.WakeChannel.is_open(ch));
+    // A2: a second open is refused with -EBUSY (EBUSY = 16 on Linux).
+    const busy: wk.WakeChannel = wk.WakeChannel.open();
+    fails = fails + check("A2 busy status -16", busy.status == -16);
+    fails = fails + check("A2 busy not open", !wk.WakeChannel.is_open(busy));
+
+    // B: idle poll-once returns 0 (no bits).
+    fails = fails + check("B idle poll 0", wk.WakeChannel.wait(ch, -1, -1, 0) == 0);
+
+    // C: wake then poll-once -> WAIT_WAKE (4); drained -> next poll 0.
+    const waker: wk.Waker = wk.WakeChannel.waker(ch);
+    fails = fails + check("C wake ok", waker.wake() == 0);
+    fails = fails + check("C wake bit 4", wk.WakeChannel.wait(ch, -1, -1, 0) == 4);
+    fails = fails + check("C drained 0", wk.WakeChannel.wait(ch, -1, -1, 0) == 0);
+
+    // D: three pending wakes collapse into one WAIT_WAKE.
+    fails = fails + check("D wake1", waker.wake() == 0);
+    fails = fails + check("D wake2", waker.wake() == 0);
+    fails = fails + check("D wake3", waker.wake() == 0);
+    fails = fails + check("D coalesced 4", wk.WakeChannel.wait(ch, -1, -1, 0) == 4);
+    fails = fails + check("D empty 0", wk.WakeChannel.wait(ch, -1, -1, 0) == 0);
+
+    // E: 50ms wait with no signal returns 0 after >= 40ms of blocking.
+    const t0: i64 = now_ms();
+    const rc: i32 = wk.WakeChannel.wait(ch, -1, -1, 50000000);
+    const elapsed: i64 = now_ms() - t0;
+    fails = fails + check("E timeout 0", rc == 0);
+    fails = fails + check("E blocked >= 40ms", elapsed >= 40);
+
+    // ---- E: input fd / extra fd bits ------------------------------------------
+    // E1: readable input fd -> WAIT_INPUT (1).
+    var p1: [2]c_int;
+    fails = fails + check("E1 pipe ok", make_pipe(^p1));
+    fails = fails + check("E1 write", pipe_write_one(p1[1]));
+    fails = fails + check("E1 input bit", wk.WakeChannel.wait(ch, p1[0], -1, 0) == 1);
+    pipe_drain(p1[0]);
+    // E2: readable extra fd -> WAIT_EXTRA (8).
+    fails = fails + check("E2 write", pipe_write_one(p1[1]));
+    fails = fails + check("E2 extra bit", wk.WakeChannel.wait(ch, -1, p1[0], 0) == 8);
+    pipe_drain(p1[0]);
+    // E3: both fds -> WAIT_INPUT | WAIT_EXTRA (9).
+    fails = fails + check("E3 write", pipe_write_one(p1[1]));
+    fails = fails + check("E3 both bits", wk.WakeChannel.wait(ch, p1[0], p1[0], 0) == 9);
+    pipe_drain(p1[0]);
+
+    // ---- F: wake + input combine -> 5 ------------------------------------------
+    fails = fails + check("F wake", waker.wake() == 0);
+    fails = fails + check("F write", pipe_write_one(p1[1]));
+    fails = fails + check("F combined 5", wk.WakeChannel.wait(ch, p1[0], -1, 0) == 5);
+    pipe_drain(p1[0]);
+    fails = fails + check("F idle 0", wk.WakeChannel.wait(ch, -1, -1, 0) == 0);
+
+    // ---- G: close makes wakers inert and wait -EBADF ---------------------------
+    wk.WakeChannel.close(ch);
+    fails = fails + check("G closed", !wk.WakeChannel.is_open(ch));
+    fails = fails + check("G stale waker no-op", waker.wake() == 0);
+    fails = fails + check("G wait ebadf", wk.WakeChannel.wait(ch, -1, -1, 0) == -9);
+
+    // ---- H: fresh channel gets a new generation; old waker stays inert ---------
+    const ch2: wk.WakeChannel = wk.WakeChannel.open();
+    fails = fails + check("H reopen", wk.WakeChannel.is_open(ch2));
+    const waker2: wk.Waker = wk.WakeChannel.waker(ch2);
+    fails = fails + check("H wake2", waker2.wake() == 0);
+    fails = fails + check("H wake bit", wk.WakeChannel.wait(ch2, -1, -1, 0) == 4);
+    fails = fails + check("H old waker inert", waker.wake() == 0);
+    fails = fails + check("H old ch dead", wk.WakeChannel.wait(ch, -1, -1, 0) == -9);
+    wk.WakeChannel.close(ch2);
+
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

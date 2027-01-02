@@ -1,0 +1,197 @@
+// p12_caps_replies.craft — P12.4 demo: terminal capability reply parsing.
+//
+// Feeds scripted capability/reply byte streams to the ported
+// packages/terminal/src/caps_replies.craft and asserts the parsed results
+// against hand-computed expectations.
+//
+//   A  parse_kitty_apc_reply grammar: OK reply, id-0 reject, structured
+//      error status, non-numeric id reject.
+//   B  CSI replies via apply_reply_raw: DA1 settle, DA1 sixel extension,
+//      DA1 invalid-parameter reject, DECRPM 2027/2004/1004, DECRPM value>4
+//      ignore, DSR/CPR cursor report, Kitty keyboard flags query.
+//   C  DCS replies: XTVERSION kitty 0.28.0, XTGETTCAP negative (osc52 unsup).
+//   D  OSC reply: OSC 7501 program status.
+//   E  Kitty graphics APC through apply_reply_raw: probe-id accept vs wrong id.
+//
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use cc = include(../terminal/src/color_caps.craft);
+use cr = include(../terminal/src/caps_replies.craft);
+use esc = include(../terminal/src/escape.craft);
+
+// Report one failing assertion; returns 1 when cond is false, else 0.
+fn check(label: str, cond: bool) -> u32 {
+    if !cond {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn apc_is_some(o: Option(cr.KittyApcReply)) -> bool {
+    return match o {
+        Some(_) => true,
+        None => false,
+    };
+}
+
+fn apc_image_id(o: Option(cr.KittyApcReply)) -> u32 {
+    return match o {
+        Some(r) => r.image_id,
+        None => 0,
+    };
+}
+
+fn apc_status_ok(o: Option(cr.KittyApcReply)) -> bool {
+    return match o {
+        Some(r) => r.status == cr.KittyApcStatus.Ok,
+        None => false,
+    };
+}
+
+fn apc_status_error(o: Option(cr.KittyApcReply)) -> bool {
+    return match o {
+        Some(r) => r.status == cr.KittyApcStatus.Error,
+        None => false,
+    };
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+
+    // ---- A: parse_kitty_apc_reply grammar -----------------------------------
+    // A1: ESC _ G i=31337 ; OK ESC \ -> Some { image_id=31337, status=Ok }.
+    {
+        const r: Option(cr.KittyApcReply) = cr.parse_kitty_apc_reply("\x1b_Gi=31337;OK\x1b\\");
+        fails = fails + check("A1 apc ok is some", apc_is_some(r));
+        fails = fails + check("A1 apc image_id 31337", apc_image_id(r) == 31337);
+        fails = fails + check("A1 apc status ok", apc_status_ok(r));
+    }
+    // A2: image id 0 is rejected.
+    {
+        const r: Option(cr.KittyApcReply) = cr.parse_kitty_apc_reply("\x1b_Gi=0;OK\x1b\\");
+        fails = fails + check("A2 apc id0 rejected", !apc_is_some(r));
+    }
+    // A3: structured uppercase error code parses, id carried.
+    {
+        const r: Option(cr.KittyApcReply) = cr.parse_kitty_apc_reply("\x1b_Gi=5;ERRCODE\x1b\\");
+        fails = fails + check("A3 apc err is some", apc_is_some(r));
+        fails = fails + check("A3 apc err image_id 5", apc_image_id(r) == 5);
+        fails = fails + check("A3 apc err status", apc_status_error(r));
+    }
+    // A4: non-decimal image id is rejected.
+    {
+        const r: Option(cr.KittyApcReply) = cr.parse_kitty_apc_reply("\x1b_Gi=abc;OK\x1b\\");
+        fails = fails + check("A4 apc nonnumeric rejected", !apc_is_some(r));
+    }
+
+    // ---- B: CSI replies through apply_reply_raw ------------------------------
+    // B1: DA1 "?62;1;6c" settles startup probes (no sixel extension).
+    {
+        var c: cc.Caps = cc.caps_base();
+        cr.apply_reply_raw(^c, "\x1b[?62;1;6c");
+        fails = fails + check("B1 da1 settled", c.reply_settled);
+        fails = fails + check("B1 da1 no sixel", !c.sixel);
+    }
+    // B2: DA1 "?62;1;4c" carries the sixel extension (interior param 4).
+    {
+        var c: cc.Caps = cc.caps_base();
+        cr.apply_reply_raw(^c, "\x1b[?62;1;4c");
+        fails = fails + check("B2 da1 sixel", c.sixel);
+        fails = fails + check("B2 da1 sixel queried", c.sixel_queried);
+        fails = fails + check("B2 da1 settled", c.reply_settled);
+    }
+    // B3: DA1 with a non-decimal parameter is rejected (never settles).
+    {
+        var c: cc.Caps = cc.caps_base();
+        cr.apply_reply_raw(^c, "\x1b[?62;x;6c");
+        fails = fails + check("B3 da1 invalid rejected", !c.reply_settled);
+    }
+    // B4: DECRPM 2027;1 -> grapheme clusters on.
+    {
+        var c: cc.Caps = cc.caps_base();
+        cr.apply_reply_raw(^c, "\x1b[?2027;1$y");
+        fails = fails + check("B4 mode 2027", c.mode_2027 == 1);
+        fails = fails + check("B4 grapheme clusters", c.grapheme_clusters);
+    }
+    // B5: DECRPM 2004 bracketed paste on.
+    {
+        var c: cc.Caps = cc.caps_base();
+        cr.apply_reply_raw(^c, "\x1b[?2004;1$y");
+        fails = fails + check("B5 bracketed paste", c.bracketed_paste);
+    }
+    // B6: DECRPM 1004 focus tracking on.
+    {
+        var c: cc.Caps = cc.caps_base();
+        cr.apply_reply_raw(^c, "\x1b[?1004;1$y");
+        fails = fails + check("B6 focus tracking", c.focus_tracking);
+    }
+    // B7: DECRPM value > 4 is ignored (grapheme_clusters stays false).
+    {
+        var c: cc.Caps = cc.caps_base();
+        cr.apply_reply_raw(^c, "\x1b[?2027;9$y");
+        fails = fails + check("B7 mode value>4 ignored", !c.grapheme_clusters);
+    }
+    // B8: DSR/CPR "3;1R" records the startup cursor report.
+    {
+        var c: cc.Caps = cc.caps_base();
+        cr.apply_reply_raw(^c, "\x1b[3;1R");
+        fails = fails + check("B8 cpr startup seen", c.cpr_startup_seen);
+    }
+    // B9: Kitty keyboard flags "?1u" records the query confirmation.
+    {
+        var c: cc.Caps = cc.caps_base();
+        cr.apply_reply_raw(^c, "\x1b[?1u");
+        fails = fails + check("B9 kitty flags queried", c.kitty_keyboard_queried);
+    }
+
+    // ---- C: DCS replies -------------------------------------------------------
+    // C1: XTVERSION "kitty(0.28.0)" settles identity + version triple.
+    {
+        var c: cc.Caps = cc.caps_base();
+        cr.apply_reply_raw(^c, "\x1bP>|kitty(0.28.0)\x1b\\");
+        fails = fails + check("C1 from xtversion", c.from_xtversion);
+        fails = fails + check("C1 kind kitty", c.kind == esc.TermKind.Kitty);
+        fails = fails + check("C1 term name", c.term_name.as_str() == "kitty");
+        fails = fails + check("C1 version 0.28.0",
+            c.ver_major == 0 && c.ver_minor == 28 && c.ver_patch == 0);
+    }
+    // C2: XTGETTCAP negative "0+r4d73" marks OSC 52 unsupported.
+    {
+        var c: cc.Caps = cc.caps_base();
+        cr.apply_reply_raw(^c, "\x1bP0+r4d73\x1b\\");
+        fails = fails + check("C2 osc52 unsupported", c.osc52_support == cc.Support.Unsupported);
+        fails = fails + check("C2 osc52 off", !c.osc52);
+    }
+
+    // ---- D: OSC replies -------------------------------------------------------
+    // D1: OSC 7501 "?" enables program status.
+    {
+        var c: cc.Caps = cc.caps_base();
+        cr.apply_reply_raw(^c, "\x1b]7501;?\x07");
+        fails = fails + check("D1 program status", c.program_status);
+    }
+
+    // ---- E: Kitty graphics APC through apply_reply_raw ------------------------
+    // E1: probe id 31337 + OK + graphics allowed -> kitty graphics on.
+    {
+        var c: cc.Caps = cc.caps_base();
+        cr.apply_reply_raw(^c, "\x1b_Gi=31337;OK\x1b\\");
+        fails = fails + check("E1 kitty graphics", c.kitty_graphics);
+        fails = fails + check("E1 kitty graphics queried", c.kitty_graphics_queried);
+    }
+    // E2: a different image id does not enable kitty graphics.
+    {
+        var c: cc.Caps = cc.caps_base();
+        cr.apply_reply_raw(^c, "\x1b_Gi=7;OK\x1b\\");
+        fails = fails + check("E2 wrong id no graphics", !c.kitty_graphics);
+    }
+
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

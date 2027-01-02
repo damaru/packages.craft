@@ -1,0 +1,1287 @@
+// draw.craft — drawing into a grid's `next` buffer (task P2.3).
+//
+// Port of the upstream terminal/draw: chars, graphemes and string
+// runs, filled rectangles, lines, boxes and dividers, plus bulk lane writes
+// (`put_lanes`), all clipped to the grid's scissor rect with wide-glyph
+// invariants kept (a width-2 head is always followed by a width-0
+// continuation; split wide neighbours are blanked with their background
+// preserved; changed rows are marked damaged).
+//
+// Deviations from upstream (see also PORT-PLAN.md):
+//   * Coordinates are `u32` (grid.craft convention; Upstream uses `u64`).
+//     `put_str_signed` keeps Upstream's `i64` signed offsets.
+//   * `WidthMethod` (tokens spec, task P3.1) is not ported and Grid has no
+//     `width_method` field, so cluster segmentation is fixed to Upstream's
+//     `Unicode` behaviour: each grapheme cluster is drawn as one piece with
+//     trailing zero-width marks attached. Upstream's `next_cluster_piece`
+//     Wcwidth/NoZwj dispatch is not ported.
+//   * `put_str_fit` needs `ui.tokens.fit_with` (tokens text, task P3.2) and
+//     is not ported; `put_str`/`put_str_range`/`put_str_clipped` cover the
+//     clipping needs of this phase.
+//   * Unicode width/cluster tables (`std.text.char_width`,
+//     `std/unicode` (upstream)) are unavailable in Craft, so `scalar_width`,
+//     `cluster_width` and the cluster-boundary scan use representative
+//     range tables (common combining marks, wide/CJK/emoji ranges,
+//     regional indicators, Hangul fillers). The drawing invariants do not
+//     depend on exact table coverage; P3.x refines text measurement.
+//   * Upstream's 4-wide/SIMD scan optimizations in `tg_put_ascii`/`put_lanes`
+//     are ported as plain per-cell loops with identical semantics (change
+//     detection still gates the damage mark).
+//   * Stale pooled-cell sanitization is shared with grid.craft
+//     (`tg_sanitize_stale_cell`, exported for this module).
+//   * Upstream's method name `put_char` collides with the pre-P2.3
+//     `Grid.put_char` compat method; the faithful clip-aware primitive lives
+//     here as the free function `draw.put_char`.
+
+use text = include(std/str.craft);
+use vec = include(std/vec.craft);
+use cm = include(./cell.craft);
+use grid = include(./grid.craft);
+use area = include(../../tokens/src/area.craft);
+
+// ---- lane layout (restated privately, as cell.craft/grid.craft do) ----
+
+const ATTR_SHIFT: u64 = 32;
+const WIDTH_SHIFT: u64 = 48;
+const BACKGROUND_MASK: u64 = 0xffff_ffff_0000_0000;
+
+/// Upstream's `ui.tokens.cell_a`: glyph | pre-shifted attr bits | width << 48
+/// (flags 0). `attr_bits` must already be `style.attr.bits << ATTR_SHIFT`.
+fn cell_a(gl: u32, attr_bits: u64, w: u64) -> u64 {
+    return (gl as u64) | attr_bits | (w << WIDTH_SHIFT);
+}
+
+fn style_attr_bits(st: cm.Style) -> u64 {
+    return (st.attr.bits as u64) << ATTR_SHIFT;
+}
+
+fn umin(a: u64, b: u64) -> u64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+fn umax(a: u64, b: u64) -> u64 {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+fn tg_sat_add(a: u64, b: u64) -> u64 {
+    if b > 0xffff_ffff_ffff_ffff - a {
+        return 0xffff_ffff_ffff_ffff;
+    }
+    return a + b;
+}
+
+fn tg_sat_add_i64(a: i64, b: u64) -> i64 {
+    const max_i: i64 = 0x7fff_ffff_ffff_ffff;
+    const half: u64 = 0x7fff_ffff_ffff_ffff;
+    if a >= 0 {
+        const room: u64 = (max_i - a) as u64;
+        if b >= room {
+            return max_i;
+        }
+        return a + (b as i64);
+    }
+    const room2: u64 = half + ((-(a + 1)) as u64) + 1;
+    if b >= room2 {
+        return max_i;
+    }
+    if b <= half {
+        return a + (b as i64);
+    }
+    return (a + max_i) + (b - half) as i64;
+}
+
+// ---- scalar width (range-table approximation, see header) ----------------
+
+fn is_hangul_filler(c: u32) -> bool {
+    return c == 0x3164 || c == 0xffa0;
+}
+
+/// Standalone code-point width for terminal layout: Upstream's
+/// `ui.tokens.scalar_width` shape (ASCII fast path, Hangul fillers 0,
+/// lone regional indicators 1) over a representative wide/zero-width range
+/// table standing in for `std.text.char_width`.
+pub fn scalar_width(c: u32) -> u64 {
+    if c >= 32 && c < 127 {
+        if c == 0x3164 || c == 0xffa0 {
+            return 0;
+        }
+        return 1;
+    }
+    if is_hangul_filler(c) {
+        return 0;
+    }
+    if c == 0x1160 || (c >= 0x1f1e6 && c <= 0x1f1ff) {
+        return 1;
+    }
+    if c < 32 || (c >= 0x7f && c <= 0x9f) {
+        return 0;
+    }
+    // zero-width: format/control-ish and combining marks
+    if (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e)
+        || (c >= 0x2060 && c <= 0x2064) || c == 0xfeff
+        || (c >= 0x300 && c <= 0x36f) || (c >= 0x483 && c <= 0x489)
+        || (c >= 0x591 && c <= 0x5bd) || (c >= 0x610 && c <= 0x61a)
+        || (c >= 0x64b && c <= 0x65f) || (c >= 0x6d6 && c <= 0x6dc)
+        || (c >= 0x1ab0 && c <= 0x1aff) || (c >= 0x1dc0 && c <= 0x1dff)
+        || (c >= 0x20d0 && c <= 0x20f0) || (c >= 0xfe00 && c <= 0xfe0f)
+        || (c >= 0xfe20 && c <= 0xfe2f) {
+        return 0;
+    }
+    // wide: CJK and neighbours, fullwidth forms, emoji blocks
+    if (c >= 0x1100 && c <= 0x115f)
+        || (c >= 0x2329 && c <= 0x232a)
+        || (c >= 0x2e80 && c <= 0x303e)
+        || (c >= 0x3041 && c <= 0x33ff)
+        || (c >= 0x3400 && c <= 0x4dbf)
+        || (c >= 0x4e00 && c <= 0x9fff)
+        || (c >= 0xa000 && c <= 0xa4cf)
+        || (c >= 0xa960 && c <= 0xa97c)
+        || (c >= 0xac00 && c <= 0xd7a3)
+        || (c >= 0xf900 && c <= 0xfaff)
+        || (c >= 0xfe10 && c <= 0xfe19)
+        || (c >= 0xfe30 && c <= 0xfe6f)
+        || (c >= 0xff00 && c <= 0xff60)
+        || (c >= 0xffe0 && c <= 0xffe6)
+        || (c >= 0x1f300 && c <= 0x1f64f)
+        || (c >= 0x1f900 && c <= 0x1f9ff)
+        || (c >= 0x20000 && c <= 0x3fffd) {
+        return 2;
+    }
+    return 1;
+}
+
+// ---- UTF-8 decode / encode helpers -------------------------------------
+
+/// Decodes the UTF-8 scalar at `s[i]`; returns `(scalar, len)` with `len == 0`
+/// for an ill-formed sequence (mirrors `std.text.decode_char_bounded`).
+fn decode_utf8(s: str, i: u64) -> (u32,u64) {
+    if i >= (s.len as u64) {
+        return (0, 0);
+    }
+    const b0: u8 = s[i as usize];
+    if b0 < 0x80 {
+        return (b0 as u32, 1);
+    }
+    if b0 >= 0xc2 && b0 <= 0xdf {
+        if i + 1 >= (s.len as u64) {
+            return (0, 0);
+        }
+        const b1: u8 = s[(i + 1) as usize];
+        if (b1 & 0xc0) != 0x80 {
+            return (0, 0);
+        }
+        return ((((b0 as u32) & 0x1f) << 6) | ((b1 as u32) & 0x3f), 2);
+    }
+    if b0 >= 0xe0 && b0 <= 0xef {
+        if i + 2 >= (s.len as u64) {
+            return (0, 0);
+        }
+        const b1: u8 = s[(i + 1) as usize];
+        const b2: u8 = s[(i + 2) as usize];
+        if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 {
+            return (0, 0);
+        }
+        const cp: u32 = (((b0 as u32) & 0x0f) << 12) | (((b1 as u32) & 0x3f) << 6) | ((b2 as u32) & 0x3f);
+        if cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff) {
+            return (0, 0);
+        }
+        return (cp, 3);
+    }
+    if b0 >= 0xf0 && b0 <= 0xf4 {
+        if i + 3 >= (s.len as u64) {
+            return (0, 0);
+        }
+        const b1: u8 = s[(i + 1) as usize];
+        const b2: u8 = s[(i + 2) as usize];
+        const b3: u8 = s[(i + 3) as usize];
+        if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80 {
+            return (0, 0);
+        }
+        const cp: u32 = (((b0 as u32) & 0x07) << 18) | (((b1 as u32) & 0x3f) << 12)
+            | (((b2 as u32) & 0x3f) << 6) | ((b3 as u32) & 0x3f);
+        if cp < 0x10000 || cp > 0x10fffd {
+            return (0, 0);
+        }
+        return (cp, 4);
+    }
+    return (0, 0);
+}
+
+/// Byte length of the UTF-8 scalar at `s[i]`, or 0 when ill-formed.
+fn scalar_len_at(s: str, i: u64) -> u64 {
+    return decode_utf8(s, i).1;
+}
+
+/// Appends the UTF-8 encoding of scalar `sc` to `out`.
+fn encode_scalar(out: ^text.String, sc: u32) -> void {
+    if sc < 0x80 {
+        out.push_byte(sc as u8);
+    } else if sc < 0x800 {
+        out.push_byte((0xc0 | (sc >> 6)) as u8);
+        out.push_byte((0x80 | (sc & 0x3f)) as u8);
+    } else if sc < 0x10000 {
+        out.push_byte((0xe0 | (sc >> 12)) as u8);
+        out.push_byte((0x80 | ((sc >> 6) & 0x3f)) as u8);
+        out.push_byte((0x80 | (sc & 0x3f)) as u8);
+    } else {
+        out.push_byte((0xf0 | (sc >> 18)) as u8);
+        out.push_byte((0x80 | ((sc >> 12) & 0x3f)) as u8);
+        out.push_byte((0x80 | ((sc >> 6) & 0x3f)) as u8);
+        out.push_byte((0x80 | (sc & 0x3f)) as u8);
+    }
+}
+
+// ---- grapheme cluster segmentation (fixed `Unicode` method) -------------
+
+/// Whether a scalar joins the cluster it follows (combining marks, variation
+/// selectors, skin-tone modifiers; ZWJ is handled separately).
+fn is_join_scalar(c: u32) -> bool {
+    return (c >= 0x300 && c <= 0x36f)
+        || (c >= 0x483 && c <= 0x489)
+        || (c >= 0x591 && c <= 0x5bd)
+        || (c >= 0x610 && c <= 0x61a)
+        || (c >= 0x64b && c <= 0x65f)
+        || (c >= 0x6d6 && c <= 0x6dc)
+        || (c >= 0x1ab0 && c <= 0x1aff)
+        || (c >= 0x1dc0 && c <= 0x1dff)
+        || (c >= 0x20d0 && c <= 0x20f0)
+        || (c >= 0xfe00 && c <= 0xfe0f)
+        || (c >= 0xfe20 && c <= 0xfe2f)
+        || (c >= 0x1f3fb && c <= 0x1f3ff)
+        || c == 0x0930;
+}
+
+/// End of the grapheme cluster starting at `i`: base scalar, then joined
+/// scalars (marks/selectors), with ZWJ pulling in one more scalar
+/// (emoji ZWJ sequences). Approximates `std.text.cluster_bounded`.
+fn cluster_end(s: str, i: u64, end: u64) -> u64 {
+    if i >= end {
+        return i;
+    }
+    const d0: (u32,u64) = decode_utf8(s, i);
+    if d0.1 == 0 {
+        return i + 1;
+    }
+    var p: u64 = i + d0.1;
+    while p < end {
+        const d: (u32,u64) = decode_utf8(s, p);
+        if d.1 == 0 {
+            break;
+        }
+        if d.0 == 0x200d {
+            // ZWJ: consume it plus the scalar it joins.
+            p = p + d.1;
+            if p < end {
+                const dn: (u32,u64) = decode_utf8(s, p);
+                if dn.1 == 0 {
+                    break;
+                }
+                p = p + dn.1;
+            }
+            continue;
+        }
+        if is_join_scalar(d.0) {
+            p = p + d.1;
+            continue;
+        }
+        break;
+    }
+    return p;
+}
+
+/// Cell width of one cluster `s[at..end)` (Upstream's `cluster_width_with`,
+/// `Unicode` method, simplified): base scalar width, VS16 widening 1 -> 2,
+/// a regional-indicator pair counting as 2, first non-zero width when the
+/// base is zero-width.
+fn cluster_width(s: str, at: u64, end: u64) -> u64 {
+    if at >= end {
+        return 0;
+    }
+    const d0: (u32,u64) = decode_utf8(s, at);
+    if d0.1 == 0 {
+        return 0;
+    }
+    var w: u64 = scalar_width(d0.0);
+    var has_w: bool = w > 0;
+    var is_ri: bool = d0.0 >= 0x1f1e6 && d0.0 <= 0x1f1ff;
+    var ri_count: u64 = if is_ri { 1 } else { 0 };
+    var p: u64 = at + d0.1;
+    while p < end {
+        const d: (u32,u64) = decode_utf8(s, p);
+        if d.1 == 0 {
+            break;
+        }
+        const c: u32 = d.0;
+        if c == 0xfe0f {
+            if w == 1 {
+                w = 2;
+            }
+            has_w = true;
+        } else if c == 0xfe0e || c == 0x200d {
+            ()
+        } else if is_ri && c >= 0x1f1e6 && c <= 0x1f1ff && ri_count < 2 {
+            ri_count = ri_count + 1;
+            if ri_count == 2 {
+                w = 2;
+                has_w = true;
+            }
+        } else if !has_w {
+            const cw: u64 = scalar_width(c);
+            if cw > 0 {
+                w = cw;
+                has_w = true;
+            }
+        }
+        p = p + d.1;
+    }
+    return w;
+}
+
+/// Total cell width of `s` (Upstream's `ui.tokens.str_width_with`, `Unicode`
+/// method), private until the tokens text port (P3.2).
+fn str_width(s: str) -> u64 {
+    var total: u64 = 0;
+    var i: u64 = 0;
+    const n: u64 = s.len as u64;
+    while i < n {
+        const e: u64 = cluster_end(s, i, n);
+        total = total + cluster_width(s, i, e);
+        i = e;
+    }
+    return total;
+}
+
+// ---- width-uncertain scalars (pooled even when single-scalar) -----------
+
+/// The emoji of U+2600..U+27BF that default to text presentation, as
+/// `first, last` pairs: `scalar_width` counts them narrow, and terminals
+/// with an emoji font draw them two cells wide.
+const TEXT_EMOJI: [96]u32 = [
+    0x2600, 0x2604, 0x260e, 0x260e, 0x2611, 0x2611, 0x2618, 0x2618, 0x261d, 0x261d, 0x2620, 0x2620,
+    0x2622, 0x2623, 0x2626, 0x2626, 0x262a, 0x262a, 0x262e, 0x262f, 0x2638, 0x263a, 0x2640, 0x2640,
+    0x2642, 0x2642, 0x265f, 0x2660, 0x2663, 0x2663, 0x2665, 0x2666, 0x2668, 0x2668, 0x267b, 0x267b,
+    0x267e, 0x267e, 0x2692, 0x2692, 0x2694, 0x2697, 0x2699, 0x2699, 0x269b, 0x269c, 0x26a0, 0x26a0,
+    0x26a7, 0x26a7, 0x26b0, 0x26b1, 0x26c8, 0x26c8, 0x26cf, 0x26cf, 0x26d1, 0x26d1, 0x26d3, 0x26d3,
+    0x26e9, 0x26e9, 0x26f0, 0x26f1, 0x26f4, 0x26f4, 0x26f7, 0x26f9, 0x2702, 0x2702, 0x2708, 0x2709,
+    0x270c, 0x270d, 0x270f, 0x270f, 0x2712, 0x2712, 0x2714, 0x2714, 0x2716, 0x2716, 0x271d, 0x271d,
+    0x2721, 0x2721, 0x2733, 0x2734, 0x2744, 0x2744, 0x2747, 0x2747, 0x2763, 0x2764, 0x27a1, 0x27a1,
+];
+
+/// Whether terminals disagree on how many cells scalar `c` takes on its own:
+/// an emoji that defaults to text presentation, a lone regional indicator, or
+/// a private-use icon (Nerd Fonts). Such a scalar is drawn as a pooled
+/// cluster so the encoder can place the cell after it with an absolute move.
+fn width_uncertain(c: u32) -> bool {
+    if c >= 0x2600 && c <= 0x27bf {
+        var i: usize = 0;
+        while i < 96 {
+            if c >= TEXT_EMOJI[i] && c <= TEXT_EMOJI[i + 1] {
+                return true;
+            }
+            i = i + 2;
+        }
+        return false;
+    }
+    return (c >= 0x1f1e6 && c <= 0x1f1ff) || (c >= 0xe000 && c <= 0xf8ff)
+        || (c >= 0xf0000 && c <= 0x10fffd);
+}
+
+/// Returns `sc` directly when its width is unambiguous, or interns its UTF-8
+/// encoding in `g.pool` so the encoder repositions explicitly afterward.
+fn tg_scalar_glyph(g: ^grid.Grid, sc: u32) -> u32 {
+    if !width_uncertain(sc) {
+        return sc;
+    }
+    var tmp: text.String = text.String.new();
+    encode_scalar(^tmp, sc);
+    return grid.pool_intern(^g.pool, tmp.as_str());
+}
+
+// ---- in-clip cell writes ---------------------------------------------------
+
+/// Blanks the width-0 continuation run left of a split wide glyph, keeping
+/// backgrounds. Returns whether anything changed.
+fn tg_blank_wide_left(g: ^grid.Grid, base: u64, col: u64) -> bool {
+    if col == 0 || cm.unpack_width(g.next_a.get((base + col) as usize)) != 0 {
+        return false;
+    }
+    var dirty: bool = false;
+    var k: u64 = col;
+    while k > 0 {
+        k = k - 1;
+        const kw: u8 = cm.unpack_width(g.next_a.get((base + k) as usize));
+        if tb_blank_keep_bg(g, base + k) {
+            dirty = true;
+        }
+        if kw != 0 {
+            break;
+        }
+    }
+    return dirty;
+}
+
+/// Blanks the width-0 continuation run right of `col` (inclusive), keeping
+/// backgrounds. Returns whether anything changed.
+fn tg_blank_wide_right(g: ^grid.Grid, base: u64, col: u64, cols: u64) -> bool {
+    var k: u64 = col + 1;
+    if k >= cols || cm.unpack_width(g.next_a.get((base + k) as usize)) != 0 {
+        return false;
+    }
+    var dirty: bool = false;
+    while k < cols && cm.unpack_width(g.next_a.get((base + k) as usize)) == 0 {
+        if tb_blank_keep_bg(g, base + k) {
+            dirty = true;
+        }
+        k = k + 1;
+    }
+    return dirty;
+}
+
+/// Blanks cell `idx` to a width-1 space while preserving its background word.
+fn tb_blank_keep_bg(g: ^grid.Grid, idx: u64) -> bool {
+    const oa: u64 = g.next_a.get(idx as usize);
+    const ob: u64 = g.next_b.get(idx as usize);
+    const nb: u64 = ob & BACKGROUND_MASK;
+    if oa != cm.BLANK_A || ob != nb {
+        g.next_a.set(idx as usize, cm.BLANK_A);
+        g.next_b.set(idx as usize, nb);
+        return true;
+    }
+    return false;
+}
+
+/// Writes an in-clip width-1 cell `(new_a, new_b)` at `(col, row)`, blanking
+/// any split wide partner(s).
+fn tg_put_w1_in_clip(g: ^grid.Grid, col: u64, row: u64, new_a: u64, new_b: u64) -> void {
+    const base: u64 = row * (g.w as u64);
+    const idx: u64 = base + col;
+    const oa: u64 = g.next_a.get(idx as usize);
+    const ob: u64 = g.next_b.get(idx as usize);
+    const ow: u8 = cm.unpack_width(oa);
+    var p_dirty: bool = false;
+    if ow != 1 {
+        const ld: bool = tg_blank_wide_left(g, base, col);
+        const rd: bool = tg_blank_wide_right(g, base, col, g.w as u64);
+        p_dirty = ld || rd;
+    }
+    var c_dirty: bool = false;
+    if oa != new_a || ob != new_b {
+        g.next_a.set(idx as usize, new_a);
+        g.next_b.set(idx as usize, new_b);
+        c_dirty = true;
+    }
+    if p_dirty || c_dirty {
+        g.mark_row_damaged(row);
+    }
+}
+
+/// Writes an in-clip width-2 cell spanning `(col, col + 1)` on `row`,
+/// blanking split wide neighbours.
+fn tg_put_w2_in_clip(g: ^grid.Grid, col: u64, row: u64, a0: u64, a1: u64, new_b: u64) -> void {
+    const base: u64 = row * (g.w as u64);
+    const idx0: u64 = base + col;
+    const idx1: u64 = idx0 + 1;
+    const oa0: u64 = g.next_a.get(idx0 as usize);
+    const ob0: u64 = g.next_b.get(idx0 as usize);
+    const oa1: u64 = g.next_a.get(idx1 as usize);
+    const ob1: u64 = g.next_b.get(idx1 as usize);
+    const left_dirty: bool = tg_blank_wide_left(g, base, col);
+    const right_dirty: bool = tg_blank_wide_right(g, base, col + 1, g.w as u64);
+    var body_dirty: bool = false;
+    if oa0 != a0 || ob0 != new_b || oa1 != a1 || ob1 != new_b {
+        g.next_a.set(idx0 as usize, a0);
+        g.next_b.set(idx0 as usize, new_b);
+        g.next_a.set(idx1 as usize, a1);
+        g.next_b.set(idx1 as usize, new_b);
+        body_dirty = true;
+    }
+    if left_dirty || right_dirty || body_dirty {
+        g.mark_row_damaged(row);
+    }
+}
+
+/// Writes an in-clip wide cell spanning `[col, col + w)` (`w >= 2`) with a
+/// width-2 leader and `w - 1` width-0 continuation cells, blanking any split
+/// wide neighbours.
+fn tg_put_wide_in_clip(g: ^grid.Grid, col: u64, row: u64, w: u64, gl: u32, attr_bits: u64, new_b: u64) -> void {
+    const a0: u64 = cell_a(gl, attr_bits, 2);
+    if w == 2 {
+        tg_put_w2_in_clip(g, col, row, a0, attr_bits, new_b);
+        return;
+    }
+    const base: u64 = row * (g.w as u64);
+    var dirty: bool = tg_blank_wide_left(g, base, col);
+    if tg_blank_wide_right(g, base, col + w - 1, g.w as u64) {
+        dirty = true;
+    }
+    var k: u64 = 0;
+    while k < w {
+        const idx: u64 = base + col + k;
+        const na: u64 = if k == 0 { a0 } else { attr_bits };
+        if g.next_a.get(idx as usize) != na || g.next_b.get(idx as usize) != new_b {
+            g.next_a.set(idx as usize, na);
+            g.next_b.set(idx as usize, new_b);
+            dirty = true;
+        }
+        k = k + 1;
+    }
+    if dirty {
+        g.mark_row_damaged(row);
+    }
+}
+
+/// For a nonempty clip, blank a lone visible half or return true to draw the
+/// pair. The trailing column can be zero when a signed draw starts at -1.
+fn tg_clip_wide(g: ^grid.Grid, tail: u64, row: u64, attr_bits: u64, pb: u64, cx0: u64, cx1: u64) -> bool {
+    if tail == cx0 || tail == cx1 {
+        const visible: u64 = if tail == cx0 { cx0 } else { cx1 - 1 };
+        tg_put_w1_in_clip(g, visible, row, cell_a(32, attr_bits, 1), pb);
+        return false;
+    }
+    return tail > cx0 && tail < cx1;
+}
+
+fn tg_blank_visible_span(g: ^grid.Grid, lo: u64, hi: u64, row: u64, attr_bits: u64, pb: u64) -> void {
+    const sp: u64 = cell_a(32, attr_bits, 1);
+    var c: u64 = lo;
+    while c < hi {
+        tg_put_w1_in_clip(g, c, row, sp, pb);
+        c = c + 1;
+    }
+}
+
+// ---- ASCII fast paths ---------------------------------------------------------
+
+fn tg_is_utf8_cont(b: u8) -> bool {
+    return (b & 0xc0) == 0x80;
+}
+
+/// Byte-slice core of `tg_plain_w1_len`, validating UTF-8 continuation bytes
+/// so ill-formed raw sequences return `0` and fall through to the lossy
+/// cluster path.
+fn tg_plain_w1_bytes(s: str, i: u64) -> u64 {
+    if i >= (s.len as u64) {
+        return 0;
+    }
+    const b0: u8 = s[i as usize];
+    if b0 >= 0xc3 && b0 <= 0xd1 {
+        if (b0 <= 0xcb || b0 >= 0xce) && (i + 1) < (s.len as u64) && tg_is_utf8_cont(s[(i + 1) as usize]) {
+            return 2;
+        }
+        return 0;
+    }
+    if b0 == 0xc2 {
+        if (i + 1) >= (s.len as u64) {
+            return 0;
+        }
+        const b1: u8 = s[(i + 1) as usize];
+        if b1 >= 0xa0 && b1 <= 0xbf && b1 != 0xa9 && b1 != 0xad && b1 != 0xae {
+            return 2;
+        }
+        return 0;
+    }
+    if b0 == 0xe2 && (i + 2) < (s.len as u64) {
+        const b1: u8 = s[(i + 1) as usize];
+        const b2: u8 = s[(i + 2) as usize];
+        if ((b1 == 0x94 || b1 == 0x95) && tg_is_utf8_cont(b2)) || (b1 == 0x96 && b2 >= 0x80 && b2 <= 0x9f) {
+            return 3;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+/// Byte length (2 or 3) of a UTF-8 scalar at `s[i]` verified to have grapheme
+/// class `Other`, width 1, and `!width_uncertain` (U+00A0..U+02FF excluding
+/// U+00A9/U+00AD/U+00AE; U+0380..U+047F; U+2500..U+259F), or 0 otherwise.
+fn tg_plain_w1_len(s: str, i: u64) -> u64 {
+    return tg_plain_w1_bytes(s, i);
+}
+
+/// Where the run of printable ASCII starting at `s[i]` ends: each byte in it
+/// is followed by another ASCII byte, a non-joining plain width-1 scalar, or
+/// the end of `s` (a byte before anything else may start a cluster with it),
+/// and it is at most `room` bytes.
+fn tg_ascii_run_end(s: str, i: u64, room: u64, bound: u64) -> u64 {
+    const slen: u64 = s.len as u64;
+    const bnd: u64 = if bound < slen { bound } else { slen };
+    const lim: u64 = if room < bnd - i { i + room } else { bnd };
+    var j: u64 = i;
+    while j < lim {
+        const b: u8 = s[j as usize];
+        if b >= 32 && b < 127 {
+            j = j + 1;
+        } else {
+            break;
+        }
+    }
+    if j < bnd && s[j as usize] >= 128 && tg_plain_w1_len(s, j) == 0 && j > i {
+        return j - 1;
+    }
+    return j;
+}
+
+/// Writes the ASCII bytes `s[from..to]` as width-1 cells from column `x` of
+/// `row`, clipped to columns `cx0..cx1`, as `tg_put_w1_in_clip` would one by
+/// one: a wide glyph split by the run has its other half blanked while
+/// preserving its background, and the row is marked damaged when a cell
+/// changed.
+fn tg_put_ascii(g: ^grid.Grid, x: u64, row: u64, s: str, from: u64, to: u64, attr_bits: u64, pb: u64, cx0: u64, cx1: u64) -> void {
+    const cols: u64 = g.w as u64;
+    const lo: u64 = umax(x, cx0);
+    const span: u64 = to - from;
+    const right: u64 = if span > 0xffff_ffff_ffff_ffff - x { 0xffff_ffff_ffff_ffff } else { x + span };
+    const hi: u64 = umin(umin(right, cx1), cols);
+    if lo >= hi || row >= (g.h as u64) {
+        return;
+    }
+    const style_a: u64 = cell_a(0, attr_bits, 1);
+    const start: u64 = row * cols;
+    const s_base: u64 = from + (lo - x);
+    const len: u64 = hi - lo;
+    var dirty: bool = false;
+    // Blank a wide glyph split at the left edge (background preserved).
+    if lo > 0 && cm.unpack_width(g.next_a.get((start + lo) as usize)) == 0 {
+        var k: u64 = lo;
+        while k > 0 {
+            k = k - 1;
+            const kw: u8 = cm.unpack_width(g.next_a.get((start + k) as usize));
+            if tb_blank_keep_bg(g, start + k) {
+                dirty = true;
+            }
+            if kw != 0 {
+                break;
+            }
+        }
+    }
+    // Blank a wide glyph split at the right edge.
+    if hi < cols && cm.unpack_width(g.next_a.get((start + hi) as usize)) == 0 {
+        var k2: u64 = hi;
+        while k2 < cols && cm.unpack_width(g.next_a.get((start + k2) as usize)) == 0 {
+            if tb_blank_keep_bg(g, start + k2) {
+                dirty = true;
+            }
+            k2 = k2 + 1;
+        }
+    }
+    var k3: u64 = 0;
+    while k3 < len {
+        const c: u64 = lo + k3;
+        const new_a: u64 = (s[(s_base + k3) as usize] as u64) | style_a;
+        if g.next_a.get((start + c) as usize) != new_a || g.next_b.get((start + c) as usize) != pb {
+            g.next_a.set((start + c) as usize, new_a);
+            g.next_b.set((start + c) as usize, pb);
+            dirty = true;
+        }
+        k3 = k3 + 1;
+    }
+    if dirty {
+        g.mark_row_damaged(row);
+    }
+}
+
+// ---- cluster placement --------------------------------------------------------
+
+/// Places one grapheme cluster `s[at..end)` (width `w`) at column `col` of
+/// `row`, clipped to `cx0..cx1`, interning multi-scalar (or width-uncertain)
+/// clusters in `g.pool`.
+fn tg_put_cluster_on_row(g: ^grid.Grid, col: u64, row: u64, s: str, at: u64, end: u64, w: u64, attr_bits: u64, pb: u64, cx0: u64, cx1: u64) -> void {
+    if col >= cx1 || w == 0 {
+        return;
+    }
+    var draw: bool = false;
+    if w == 1 {
+        draw = col >= cx0;
+    } else if w == 2 {
+        draw = tg_clip_wide(g, col + 1, row, attr_bits, pb, cx0, cx1);
+    } else if col >= cx0 && w <= cx1 && col <= cx1 - w {
+        draw = true;
+    } else {
+        if col >= cx0 || w > cx0 - col {
+            const lo: u64 = umax(col, cx0);
+            const hi: u64 = if w <= cx1 && col <= cx1 - w { col + w } else { cx1 };
+            tg_blank_visible_span(g, lo, hi, row, attr_bits, pb);
+        }
+        draw = false;
+    }
+    if draw {
+        // Single-scalar clusters stay inline unless their width is uncertain.
+        var gl: u32 = 0;
+        if w <= 2 && (end - at) == scalar_len_at(s, at) {
+            const sc: u32 = decode_utf8(s, at).0;
+            if !width_uncertain(sc) {
+                gl = sc;
+            } else {
+                var tmp: text.String = text.String.new();
+                var k: u64 = at;
+                while k < end {
+                    tmp.push_byte(s[k as usize]);
+                    k = k + 1;
+                }
+                gl = grid.pool_intern(^g.pool, tmp.as_str());
+            }
+        } else {
+            var tmp2: text.String = text.String.new();
+            var k2: u64 = at;
+            while k2 < end {
+                tmp2.push_byte(s[k2 as usize]);
+                k2 = k2 + 1;
+            }
+            gl = grid.pool_intern(^g.pool, tmp2.as_str());
+        }
+        if w == 1 {
+            tg_put_w1_in_clip(g, col, row, cell_a(gl, attr_bits, 1), pb);
+        } else {
+            tg_put_wide_in_clip(g, col, row, w, gl, attr_bits, pb);
+        }
+    }
+}
+
+// ---- string runs ---------------------------------------------------------------
+
+/// Core of every `put_str*` entry: draws `s[from..to)` at `(col, row)` with
+/// at most `limit` columns consumed, clipped by `g`'s scissor rect. Returns
+/// the column after the last drawn cell.
+fn tg_put_str_span(g: ^grid.Grid, col: u32, row: u32, limit: Option(u64), s: str, from: u64, to0: u64, style: cm.Style) -> u64 {
+    const to: u64 = umin(to0, s.len as u64);
+    if from >= to {
+        return col as u64;
+    }
+    const has_limit: bool = match limit {
+        Some(_) => true,
+        None => false,
+    };
+    const lim: u64 = match limit {
+        Some(v) => v,
+        None => 0,
+    };
+    const clip: area.Area = g.clip_rect();
+    const cy0: u64 = clip.y as u64;
+    const cy1: u64 = cy0 + (clip.h as u64);
+    const cx0: u64 = clip.x as u64;
+    const cx1: u64 = cx0 + (clip.w as u64);
+    const visible_row: bool = (row as u64) >= cy0 && (row as u64) < cy1 && cx0 < cx1;
+    const attr_bits: u64 = style_attr_bits(style);
+    const pb: u64 = cm.pack_cell_b(style.fg, style.bg);
+    var i: u64 = from;
+    var x: u64 = col as u64;
+    var done: bool = false;
+    while !done {
+        if i >= to {
+            done = true;
+        } else if has_limit && x >= lim {
+            done = true;
+        } else {
+            const b: u8 = s[i as usize];
+            if b >= 32 && b < 127 && ((i + 1) >= to || s[(i + 1) as usize] < 128 || tg_plain_w1_len(s, i + 1) != 0) {
+                // Printable-ASCII run.
+                const rem_b: u64 = to - i;
+                const lim_r: u64 = if has_limit { lim - x } else { rem_b };
+                const room: u64 = umin(lim_r, rem_b);
+                const end: u64 = tg_ascii_run_end(s, i, room, to);
+                if visible_row {
+                    tg_put_ascii(g, x, row as u64, s, i, end, attr_bits, pb, cx0, cx1);
+                }
+                x = tg_sat_add(x, end - i);
+                i = end;
+            } else {
+                const n: u64 = if b >= 128 { tg_plain_w1_len(s, i) } else { 0 };
+                if n != 0 && (i + n) <= to && ((i + n) >= to || s[(i + n) as usize] < 128 || tg_plain_w1_len(s, i + n) != 0) {
+                    // Plain non-ASCII width-1 scalar: inline glyph, no pool.
+                    if visible_row && x >= cx0 && x < cx1 {
+                        const cp: u64 = decode_utf8(s, i).0 as u64;
+                        tg_put_w1_in_clip(g, x, row as u64, cell_a(cp as u32, attr_bits, 1), pb);
+                    }
+                    i = i + n;
+                    x = tg_sat_add(x, 1);
+                } else {
+                    // Grapheme cluster.
+                    const cl_end: u64 = cluster_end(s, i, to);
+                    if cl_end <= i {
+                        done = true;
+                    } else {
+                        const cw: u64 = cluster_width(s, i, cl_end);
+                        if cw == 0 {
+                            i = cl_end;
+                        } else if has_limit && (x >= lim || lim - x < cw) {
+                            done = true;
+                        } else {
+                            if visible_row && 0xffff_ffff_ffff_ffff - x >= cw {
+                                tg_put_cluster_on_row(g, x, row as u64, s, i, cl_end, cw, attr_bits, pb, cx0, cx1);
+                            }
+                            i = cl_end;
+                            x = tg_sat_add(x, cw);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return x;
+}
+
+fn tg_put_str_limit(g: ^grid.Grid, col: u32, row: u32, limit: Option(u64), s: str, style: cm.Style) -> u64 {
+    return tg_put_str_span(g, col, row, limit, s, 0, s.len as u64, style);
+}
+
+/// Draws Unicode scalar `ch` at `(col, row)`, clipped by the grid's scissor
+/// rect. (Upstream's `put_char`; the pre-P2.3 `Grid.put_char` compat method is
+/// the clip-less variant.)
+pub fn put_char(g: ^grid.Grid, col: u32, row: u32, ch: u32, style: cm.Style) -> void {
+    const sc: u32 = ch;
+    const w: u64 = if ch >= 0x20 && ch < 0x7f { 1 } else { scalar_width(sc) };
+    const clip: area.Area = g.clip_rect();
+    const cy0: u64 = clip.y as u64;
+    const cy1: u64 = cy0 + (clip.h as u64);
+    const cx0: u64 = clip.x as u64;
+    const cx1: u64 = cx0 + (clip.w as u64);
+    if w > 0 && (row as u64) >= cy0 && (row as u64) < cy1 && cx0 < cx1 {
+        const attr_bits: u64 = style_attr_bits(style);
+        const pb: u64 = cm.pack_cell_b(style.fg, style.bg);
+        if w == 1 {
+            if (col as u64) >= cx0 && (col as u64) < cx1 {
+                const gl: u32 = tg_scalar_glyph(g, sc);
+                tg_put_w1_in_clip(g, col as u64, row as u64, cell_a(gl, attr_bits, 1), pb);
+            }
+        } else if (col as u64) < cx1 && tg_clip_wide(g, (col as u64) + 1, row as u64, attr_bits, pb, cx0, cx1) {
+            const gl: u32 = tg_scalar_glyph(g, sc);
+            tg_put_w2_in_clip(g, col as u64, row as u64, cell_a(gl, attr_bits, 2), attr_bits, pb);
+        }
+    }
+}
+
+/// Draws the first extended grapheme cluster of `cluster` at `(col, row)`,
+/// interning multi-scalar clusters in the grid's pool.
+pub fn put_grapheme(g: ^grid.Grid, col: u32, row: u32, cluster: str, style: cm.Style) -> void {
+    if cluster.len > 0 {
+        const cl_end: u64 = cluster_end(cluster, 0, cluster.len as u64);
+        const _x: u64 = tg_put_str_span(g, col, row, Option.None, cluster, 0, cl_end, style);
+    }
+}
+
+/// Draws `s` starting at `(col, row)` clipped by the grid's scissor rect and
+/// returns `col + str_width(s)` (the unclipped advance, as Upstream does).
+pub fn put_str(g: ^grid.Grid, col: u32, row: u32, s: str, style: cm.Style) -> u32 {
+    const clip: area.Area = g.clip_rect();
+    const cy0: u64 = clip.y as u64;
+    const cy1: u64 = cy0 + (clip.h as u64);
+    if (row as u64) < cy0 || (row as u64) >= cy1 || clip.w == 0 {
+        return tg_sat_add(col as u64, str_width(s)) as u32;
+    }
+    return tg_put_str_limit(g, col, row, Option.None, s, style) as u32;
+}
+
+/// Draws `s[from..to)` at `(col, row)` in at most `max_cols` cells without
+/// heap-allocating `s` (slicing only pooled clusters). Returns `col` without
+/// drawing when `from` or clamped `to` does not lie on a UTF-8 scalar
+/// boundary.
+pub fn put_str_range(g: ^grid.Grid, col: u32, row: u32, max_cols: u32, s: str, from: u64, to: u64, style: cm.Style) -> u32 {
+    return tg_put_str_span(g, col, row, Option.Some(tg_sat_add(col as u64, max_cols as u64)), s, from, to, style) as u32;
+}
+
+/// Draws `s` at `(col, row)` stopping before any cluster whose right edge
+/// would exceed `col + max_cols`.
+pub fn put_str_clipped(g: ^grid.Grid, col: u32, row: u32, max_cols: u32, s: str, style: cm.Style) -> u32 {
+    return tg_put_str_limit(g, col, row, Option.Some(tg_sat_add(col as u64, max_cols as u64)), s, style) as u32;
+}
+
+/// Draws `s` starting at signed `(x, y)` (for negative scroll or
+/// slide-transition offsets); returns the signed end column.
+pub fn put_str_signed(g: ^grid.Grid, x: i64, y: i64, s: str, style: cm.Style) -> i64 {
+    if y < 0 {
+        return tg_sat_add_i64(x, str_width(s));
+    }
+    if x >= 0 {
+        const end: u64 = put_str(g, x as u32, y as u32, s, style) as u64;
+        return umin(end, 0x7fff_ffff_ffff_ffff) as i64;
+    }
+    // Negative x: skip whole clusters until the pen reaches column 0, then
+    // draw the remainder; wide glyphs straddling column 0 blank their visible
+    // half.
+    const clip: area.Area = g.clip_rect();
+    const cy0: u64 = clip.y as u64;
+    const cy1: u64 = cy0 + (clip.h as u64);
+    const cx0: u64 = clip.x as u64;
+    const cx1: u64 = cx0 + (clip.w as u64);
+    const row: u64 = y as u64;
+    if row < cy0 || row >= cy1 || cx0 >= cx1 {
+        return tg_sat_add_i64(x, str_width(s));
+    }
+    const attr_bits: u64 = style_attr_bits(style);
+    const pb: u64 = cm.pack_cell_b(style.fg, style.bg);
+    var i: u64 = 0;
+    var cur_x: i64 = x;
+    const n: u64 = s.len as u64;
+    while i < n {
+        if cur_x >= 0 {
+            const end: u64 = tg_put_str_span(g, cur_x as u32, row as u32, Option.None, s, i, n, style);
+            return umin(end, 0x7fff_ffff_ffff_ffff) as i64;
+        }
+        // Skip one cluster, blanking any wide glyph made visible by the move.
+        const cl_end: u64 = cluster_end(s, i, n);
+        var p: u64 = i;
+        var px: i64 = cur_x;
+        while p < cl_end && px < 0 {
+            const cw: u64 = cluster_width(s, p, cluster_end(s, p, cl_end));
+            const next_px: i64 = tg_sat_add_i64(px, cw);
+            if cw >= 2 && next_px > 0 {
+                const hi: u64 = umin(next_px as u64, cx1);
+                if cx0 < hi {
+                    tg_blank_visible_span(g, cx0, hi, row, attr_bits, pb);
+                }
+            }
+            const piece_end: u64 = cluster_end(s, p, cl_end);
+            p = piece_end;
+            px = next_px;
+        }
+        i = cl_end;
+        cur_x = px;
+    }
+    return cur_x;
+}
+
+// ---- rectangles ----------------------------------------------------------------
+
+/// Fills `r` (clipped to the grid's scissor rect) with `ch` in `style`,
+/// preserving wide-glyph invariants at the edges.
+pub fn fill_rect(g: ^grid.Grid, r: area.Area, ch: u32, style: cm.Style) -> void {
+    const area_r: area.Area = cm.rect_intersect(g.clip_rect(), r);
+    const cw: u64 = scalar_width(ch);
+    if cm.rect_empty(area_r) || cw == 0 {
+        return;
+    }
+    const x0: u64 = area_r.x as u64;
+    const x1: u64 = (area_r.x as u64) + (area_r.w as u64);
+    const y0: u64 = area_r.y as u64;
+    const y1: u64 = (area_r.y as u64) + (area_r.h as u64);
+    if cw == 1 {
+        const gl: u32 = tg_scalar_glyph(g, ch);
+        const new_a: u64 = cell_a(gl, style_attr_bits(style), 1);
+        const new_b: u64 = cm.pack_cell_b(style.fg, style.bg);
+        const span_len: u64 = area_r.w as u64;
+        var row: u64 = y0;
+        while row < y1 {
+            const base: u64 = row * (g.w as u64);
+            const l_dirty: bool = tg_blank_wide_left(g, base, x0);
+            const r_dirty: bool = tg_blank_wide_right(g, base, x1 - 1, g.w as u64);
+            var span_dirty: bool = false;
+            var i: u64 = 0;
+            while i < span_len {
+                const idx: usize = (base + x0 + i) as usize;
+                if g.next_a.get(idx) != new_a || g.next_b.get(idx) != new_b {
+                    g.next_a.set(idx, new_a);
+                    g.next_b.set(idx, new_b);
+                    span_dirty = true;
+                }
+                i = i + 1;
+            }
+            if l_dirty || r_dirty || span_dirty {
+                g.mark_row_damaged(row);
+            }
+            row = row + 1;
+        }
+    } else {
+        var row2: u64 = y0;
+        while row2 < y1 {
+            var col: u64 = x0;
+            var stepping: bool = true;
+            while stepping {
+                if col + 1 < x1 {
+                    put_char(g, col as u32, row2 as u32, ch, style);
+                    col = col + 2;
+                } else {
+                    if col < x1 {
+                        put_char(g, col as u32, row2 as u32, 32, style);
+                    }
+                    stepping = false;
+                }
+            }
+            row2 = row2 + 1;
+        }
+    }
+}
+
+/// Fills `r` (clipped to the grid's scissor rect) with blanks in `style`.
+pub fn clear_rect(g: ^grid.Grid, r: area.Area, style: cm.Style) -> void {
+    fill_rect(g, r, 32, style);
+}
+
+// ---- lines, boxes, dividers -----------------------------------------------------
+
+fn tg_put_box_glyph(g: ^grid.Grid, col: u64, row: u64, scalar: u32, attr_bits: u64, pb: u64) -> void {
+    if cm.rect_contains(g.clip_rect(), col, row) {
+        tg_put_w1_in_clip(g, col, row, cell_a(scalar, attr_bits, 1), pb);
+    }
+}
+
+/// Draws a horizontal rule of `len` cells at `(col, row)` in the border style.
+pub fn hline(g: ^grid.Grid, col: u32, row: u32, len: u32, border: cm.Border, style: cm.Style) -> void {
+    const gl: cm.BorderGlyphs = cm.border_glyphs(border);
+    fill_rect(g, cm.rect(col as u64, row as u64, len as u64, 1), gl.horizontal, style);
+}
+
+/// Draws a vertical rule of `len` cells at `(col, row)` in the border style.
+pub fn vline(g: ^grid.Grid, col: u32, row: u32, len: u32, border: cm.Border, style: cm.Style) -> void {
+    const gl: cm.BorderGlyphs = cm.border_glyphs(border);
+    fill_rect(g, cm.rect(col as u64, row as u64, 1, len as u64), gl.vertical, style);
+}
+
+/// Draws a box border around `r` (`Single`, `Rounded`, `Double`, or `Thick`),
+/// clipped by the grid's scissor rect.
+pub fn draw_box(g: ^grid.Grid, r: area.Area, border: cm.Border, style: cm.Style) -> void {
+    if r.w == 0 || r.h == 0 {
+        return;
+    }
+    if r.h == 1 {
+        hline(g, r.x as u32, r.y as u32, r.w as u32, border, style);
+        return;
+    }
+    if r.w == 1 {
+        vline(g, r.x as u32, r.y as u32, r.h as u32, border, style);
+        return;
+    }
+    const gl: cm.BorderGlyphs = cm.border_glyphs(border);
+    const attr_bits: u64 = style_attr_bits(style);
+    const pb: u64 = cm.pack_cell_b(style.fg, style.bg);
+    const x0: u64 = r.x as u64;
+    const x1: u64 = (r.x as u64) + (r.w as u64) - 1;
+    const y0: u64 = r.y as u64;
+    const y1: u64 = (r.y as u64) + (r.h as u64) - 1;
+    tg_put_box_glyph(g, x0, y0, gl.top_left, attr_bits, pb);
+    tg_put_box_glyph(g, x1, y0, gl.top_right, attr_bits, pb);
+    tg_put_box_glyph(g, x0, y1, gl.bottom_left, attr_bits, pb);
+    tg_put_box_glyph(g, x1, y1, gl.bottom_right, attr_bits, pb);
+    if r.w > 2 {
+        fill_rect(g, cm.rect(x0 + 1, y0, (r.w as u64) - 2, 1), gl.horizontal, style);
+        fill_rect(g, cm.rect(x0 + 1, y1, (r.w as u64) - 2, 1), gl.horizontal, style);
+    }
+    if r.h > 2 {
+        fill_rect(g, cm.rect(x0, y0 + 1, 1, (r.h as u64) - 2), gl.vertical, style);
+        fill_rect(g, cm.rect(x1, y0 + 1, 1, (r.h as u64) - 2), gl.vertical, style);
+    }
+}
+
+/// Draws a horizontal divider across `r` at `row` with `tee_left` and
+/// `tee_right` endcaps.
+pub fn draw_divider_h(g: ^grid.Grid, r: area.Area, row: u32, border: cm.Border, style: cm.Style) -> void {
+    if r.w > 0 && (row as u64) >= (r.y as u64) && (row as u64) < (r.y as u64) + (r.h as u64) {
+        if r.w == 1 {
+            hline(g, r.x as u32, row, 1, border, style);
+            return;
+        }
+        const gl: cm.BorderGlyphs = cm.border_glyphs(border);
+        const attr_bits: u64 = style_attr_bits(style);
+        const pb: u64 = cm.pack_cell_b(style.fg, style.bg);
+        tg_put_box_glyph(g, r.x as u64, row as u64, gl.tee_left, attr_bits, pb);
+        tg_put_box_glyph(g, (r.x as u64) + (r.w as u64) - 1, row as u64, gl.tee_right, attr_bits, pb);
+        if r.w > 2 {
+            fill_rect(g, cm.rect((r.x as u64) + 1, row as u64, (r.w as u64) - 2, 1), gl.horizontal, style);
+        }
+    }
+}
+
+/// Draws a vertical divider across `r` at `col` with `tee_top` and
+/// `tee_bottom` endcaps.
+pub fn draw_divider_v(g: ^grid.Grid, r: area.Area, col: u32, border: cm.Border, style: cm.Style) -> void {
+    if r.h > 0 && (col as u64) >= (r.x as u64) && (col as u64) < (r.x as u64) + (r.w as u64) {
+        if r.h == 1 {
+            vline(g, col, r.y as u32, 1, border, style);
+            return;
+        }
+        const gl: cm.BorderGlyphs = cm.border_glyphs(border);
+        const attr_bits: u64 = style_attr_bits(style);
+        const pb: u64 = cm.pack_cell_b(style.fg, style.bg);
+        tg_put_box_glyph(g, col as u64, r.y as u64, gl.tee_top, attr_bits, pb);
+        tg_put_box_glyph(g, col as u64, (r.y as u64) + (r.h as u64) - 1, gl.tee_bottom, attr_bits, pb);
+        if r.h > 2 {
+            fill_rect(g, cm.rect(col as u64, (r.y as u64) + 1, 1, (r.h as u64) - 2), gl.vertical, style);
+        }
+    }
+}
+
+// ---- bulk lane writes -------------------------------------------------------------
+
+/// Normalizes a just-written lane span: blanks reserved `width == 3` sentinel
+/// words (plus adjacent split heads/continuations), leading/trailing
+/// width-0 fragments, and stale pooled glyphs. Returns whether anything was
+/// fixed. Port of Upstream's `tb_normalize_put_span`.
+fn tb_normalize_put_span(g: ^grid.Grid, base: u64, end: u64, has_w3: bool, has_stale: bool, cut_right: bool) -> bool {
+    var fix: bool = false;
+    if has_w3 {
+        var k: u64 = base;
+        while k < end {
+            if cm.unpack_width(g.next_a.get(k as usize)) == 3 {
+                if k > base && cm.unpack_width(g.next_a.get((k - 1) as usize)) == 2 {
+                    if tb_blank_keep_bg(g, k - 1) {
+                        fix = true;
+                    }
+                }
+                if tb_blank_keep_bg(g, k) {
+                    fix = true;
+                }
+                k = k + 1;
+                while k < end && cm.unpack_width(g.next_a.get(k as usize)) == 0 {
+                    if tb_blank_keep_bg(g, k) {
+                        fix = true;
+                    }
+                    k = k + 1;
+                }
+            } else {
+                k = k + 1;
+            }
+        }
+    }
+    if cm.unpack_width(g.next_a.get(base as usize)) == 0 {
+        if tb_blank_keep_bg(g, base) {
+            fix = true;
+        }
+        var k2: u64 = base + 1;
+        while k2 < end && cm.unpack_width(g.next_a.get(k2 as usize)) == 0 {
+            if tb_blank_keep_bg(g, k2) {
+                fix = true;
+            }
+            k2 = k2 + 1;
+        }
+    }
+    const rw: u8 = cm.unpack_width(g.next_a.get((end - 1) as usize));
+    if rw == 2 || (rw == 0 && cut_right) {
+        var k3: u64 = end;
+        while k3 > base {
+            k3 = k3 - 1;
+            const kw: u8 = cm.unpack_width(g.next_a.get(k3 as usize));
+            if tb_blank_keep_bg(g, k3) {
+                fix = true;
+            }
+            if kw != 0 {
+                break;
+            }
+        }
+    }
+    if has_stale {
+        const pn: u64 = grid.pool_len(^g.pool);
+        var k4: u64 = base;
+        while k4 < end {
+            const va: u64 = g.next_a.get(k4 as usize);
+            const gl: u32 = cm.unpack_glyph(va);
+            if cm.is_pooled_glyph(gl) && (cm.pooled_glyph_index(gl) as u64) >= pn {
+                grid.tg_sanitize_stale_cell(^g.next_a, ^g.next_b, g.w as u64, k4, va);
+                fix = true;
+            }
+            k4 = k4 + 1;
+        }
+    }
+    return fix;
+}
+
+/// Writes the cells `a[i]`, `b[i]` to `row` from column `x0` on, as far as the
+/// row, the clip and both slices go, and returns how many it wrote. `a` holds
+/// lane words from `pack_cell_a` (glyph, attributes, width) and `b` from
+/// `pack_cell_b` (foreground, background). The row is marked damaged only when
+/// a cell changed. The words are stored as given: a wide glyph is its head
+/// (width 2) followed by a continuation (width 0) in the span. Wide glyphs
+/// split at either edge — whether already in the row or clipped off the
+/// written span — and reserved `width == 3` sentinel words (plus any
+/// immediately adjacent split head or trailing `width == 0` continuations) are
+/// blanked while preserving their background word. Cells left of the clip are
+/// skipped from the front of the slices, so `a[0]` always belongs at `x0`.
+pub fn put_lanes(g: ^grid.Grid, row: u32, x0: u32, a: []u64, b: []u64) -> u32 {
+    const clip: area.Area = g.clip_rect();
+    const cols: u64 = g.w as u64;
+    const x: u64 = umax(x0 as u64, clip.x as u64);
+    const skip: u64 = x - (x0 as u64);
+    const src: u64 = umin(a.len() as u64, b.len() as u64);
+    const right: u64 = umin((clip.x as u64) + (clip.w as u64), cols);
+    const w: u64 = if skip >= src || x >= right { 0 } else { umin(src - skip, right - x) };
+    if w == 0 || (row as u64) < (clip.y as u64) || (row as u64) >= (clip.y as u64) + (clip.h as u64)
+        || (row as u64) >= (g.h as u64) {
+        return 0;
+    }
+    const row_start: u64 = (row as u64) * cols;
+    const base: u64 = row_start + x;
+    const end: u64 = base + w;
+    const head: bool = tg_blank_wide_left(g, row_start, x);
+    const tail: bool = tg_blank_wide_right(g, row_start, x + w - 1, cols);
+    // Raw write scan: change detection plus sentinel/pool flags.
+    var changed: bool = false;
+    var has_w3: bool = false;
+    var has_pool: bool = false;
+    var i: u64 = 0;
+    while i < w {
+        const va: u64 = a[(skip + i) as usize];
+        const vb: u64 = b[(skip + i) as usize];
+        if g.next_a.get((base + i) as usize) != va || g.next_b.get((base + i) as usize) != vb {
+            changed = true;
+        }
+        if cm.unpack_width(va) == 3 {
+            has_w3 = true;
+        }
+        if (va & 0x8000_0000) != 0 {
+            has_pool = true;
+        }
+        i = i + 1;
+    }
+    var has_stale: bool = false;
+    if has_pool {
+        const pn: u64 = grid.pool_len(^g.pool);
+        var j: u64 = 0;
+        while j < w {
+            const gl: u32 = cm.unpack_glyph(a[(skip + j) as usize]);
+            if cm.is_pooled_glyph(gl) && (cm.pooled_glyph_index(gl) as u64) >= pn {
+                has_stale = true;
+            }
+            j = j + 1;
+        }
+    }
+    const cut_right: bool = (skip + w) < (a.len() as u64) && cm.unpack_width(a[(skip + w) as usize]) == 0;
+    const lw: u8 = cm.unpack_width(a[skip as usize]);
+    const rw: u8 = cm.unpack_width(a[(skip + w - 1) as usize]);
+    const needs_norm: bool = has_w3 || has_stale || lw == 0 || rw == 2 || (rw == 0 && cut_right);
+    var span_changed: bool = false;
+    if needs_norm {
+        var orig_a: vec.Vec(u64) = vec.Vec(u64).filled(w as usize, 0);
+        var orig_b: vec.Vec(u64) = vec.Vec(u64).filled(w as usize, 0);
+        var k: u64 = 0;
+        while k < w {
+            orig_a.set(k as usize, g.next_a.get((base + k) as usize));
+            orig_b.set(k as usize, g.next_b.get((base + k) as usize));
+            k = k + 1;
+        }
+        if changed {
+            var k2: u64 = 0;
+            while k2 < w {
+                g.next_a.set((base + k2) as usize, a[(skip + k2) as usize]);
+                g.next_b.set((base + k2) as usize, b[(skip + k2) as usize]);
+                k2 = k2 + 1;
+            }
+        }
+        const _fix: bool = tb_normalize_put_span(g, base, end, has_w3, has_stale, cut_right);
+        var k3: u64 = 0;
+        while k3 < w {
+            if orig_a.get(k3 as usize) != g.next_a.get((base + k3) as usize)
+                || orig_b.get(k3 as usize) != g.next_b.get((base + k3) as usize) {
+                span_changed = true;
+            }
+            k3 = k3 + 1;
+        }
+    } else {
+        if changed {
+            var k4: u64 = 0;
+            while k4 < w {
+                g.next_a.set((base + k4) as usize, a[(skip + k4) as usize]);
+                g.next_b.set((base + k4) as usize, b[(skip + k4) as usize]);
+                k4 = k4 + 1;
+            }
+        }
+        span_changed = changed;
+    }
+    if span_changed || head || tail {
+        g.mark_row_damaged(row as u64);
+    }
+    return w as u32;
+}

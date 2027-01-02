@@ -1,0 +1,658 @@
+// p9_host.craft — P9.1 demo: the host loop over a scripted byte stream.
+//
+// Drives src/engine/hostloop.craft (the port of upstream tui/
+// the upstream engine/host) headlessly: a scripted terminal feed (key bytes, in-band and
+// trusted resize reports, DA1, OSC 11 background replies) runs through the
+// host's input buffering, and the render path (Decl tree -> place.layout ->
+// surface.paint -> grid -> encode_frame) runs through the flush state
+// machine into an in-memory HostSink. Every assertion is hand-computed:
+//
+//   * flush behavior: first flush writes the encoded frame, the repeat flush
+//     is a no-op, the title/cursor/progress metadata paths write their
+//     out-of-band bytes, and the inline Grow->Write->Shrink dance tracks the
+//     sink's inline rows (8 -> grow to 8 -> shrink to 4);
+//   * resize/capability sync: in-band resize apply + dedup + clamp, the
+//     ground/background follow + custom-palette rules, and apply_caps theme
+//     rebuilds + kitty-flag clearing;
+//   * event routing: decoded keys/resizes/backgrounds reach the host state
+//     in order, and the Rx provenance chunks (raw fast path, Report chunks,
+//     merge rules, HostSize queueing) match Upstream's runtime_tests cases.
+//
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use text = include(std/str.craft);
+use vec = include(std/vec.craft);
+use esc = include(../terminal/src/escape.craft);
+use sc = include(../terminal/src/subcell.craft);
+use tok = include(../tokens/src/theme.craft);
+use host = include(../src/engine/hostloop.craft);
+use slab = include(../src/engine/slab.craft);
+use place = include(../src/engine/place.craft);
+use surface = include(../src/engine/surface.craft);
+use packed = include(../src/engine/packed.craft);
+use sty = include(../src/style.craft);
+use nid = include(../src/id.craft);
+use th = include(../src/theme.craft);
+
+// Labelled check: prints FAIL with the description when `ok` is false.
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+// Build a byte buffer from a literal (borrowed-input safe, p6 precedent).
+fn mkb(const N: usize, bs: [N]u8) -> text.String {
+    var out: text.String = text.String.new();
+    var i: usize = 0;
+    while i < N {
+        out.push_byte(bs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Whether `needle` occurs in `hay`.
+fn contains(hay: str, needle: str) -> bool {
+    if needle.len == 0 {
+        return true;
+    }
+    if hay.len < needle.len {
+        return false;
+    }
+    var i: usize = 0;
+    while i + needle.len <= hay.len {
+        var j: usize = 0;
+        var ok: bool = true;
+        while j < needle.len {
+            if hay[i + j] != needle[j] {
+                ok = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if ok {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Whether `hay` starts with `prefix`.
+fn starts_with(hay: str, prefix: str) -> bool {
+    if hay.len < prefix.len {
+        return false;
+    }
+    var i: usize = 0;
+    while i < prefix.len {
+        if hay[i] != prefix[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---- the headless host sink --------------------------------------------------------------------
+
+/// Records every write and tracks the inline-row allocation, the mode
+/// applications and the cursor shapes — the headless stand-in for Upstream's
+/// `terminal.Host` in `Runtime.flush`.
+struct DemoSink {
+    pub written: text.String,
+    pub inline_rows: u16,
+    pub cap: u16,
+    pub modes_applies: u32,
+    pub shapes: u32,
+    pub last_shape: host.CursorShape,
+    pub tty: bool,
+}
+
+fn DemoSink.sink_write(self: ^DemoSink, data: str) -> bool {
+    self.written.push_str(data);
+    return true;
+}
+
+fn DemoSink.sink_apply_modes(self: ^DemoSink) -> bool {
+    self.modes_applies = self.modes_applies + 1;
+    return true;
+}
+
+fn DemoSink.sink_set_cursor_shape(self: ^DemoSink, shape: host.CursorShape) -> bool {
+    self.shapes = self.shapes + 1;
+    self.last_shape = shape;
+    return true;
+}
+
+fn DemoSink.sink_set_inline_rows(self: ^DemoSink, rows: u16) -> bool {
+    self.inline_rows = rows;
+    return true;
+}
+
+fn DemoSink.sink_inline_rows(self: ^DemoSink) -> u16 {
+    return self.inline_rows;
+}
+
+fn DemoSink.sink_inline_cap(self: ^DemoSink) -> u16 {
+    return self.cap;
+}
+
+fn DemoSink.sink_is_tty(self: ^DemoSink) -> bool {
+    return self.tty;
+}
+
+implement host.HostSink(DemoSink) {
+    const sink_write = DemoSink.sink_write;
+    const sink_apply_modes = DemoSink.sink_apply_modes;
+    const sink_set_cursor_shape = DemoSink.sink_set_cursor_shape;
+    const sink_set_inline_rows = DemoSink.sink_set_inline_rows;
+    const sink_inline_rows = DemoSink.sink_inline_rows;
+    const sink_inline_cap = DemoSink.sink_inline_cap;
+    const sink_is_tty = DemoSink.sink_is_tty;
+}
+
+fn sink_new(cap: u16) -> DemoSink {
+    return DemoSink {
+        written: text.String.new(),
+        inline_rows: 0,
+        cap: cap,
+        modes_applies: 0,
+        shapes: 0,
+        last_shape: host.CursorShape.Default,
+        tty: true,
+    };
+}
+
+// ---- event routing (the glue the upstream settle owns in P9.3) --------------------------------------
+
+/// Routes a decoded event into the host state: resizes resize, backgrounds
+/// feed the ground sync. Everything else is a no-op here.
+fn route(h: ^host.Host, ev: esc.Event) -> void {
+    match ev {
+        esc.Event.Resize(cols, rows, _w, _h, inband) => {
+            h.apply_resize_event(cols, rows, inband, false);
+        }
+        esc.Event.Background(light, rgb) => {
+            h.note_background(light, rgb);
+        }
+        _ => {}
+    }
+}
+
+/// Routes every event in `evs` and clears the vector.
+fn route_all(h: ^host.Host, evs: ^vec.Vec(esc.Event)) -> void {
+    var i: usize = 0;
+    while i < evs.len() {
+        route(h, evs.get(i));
+        i = i + 1;
+    }
+    evs.clear();
+}
+
+// ---- Decl helpers (p5_raster pattern) -----------------------------------------------------------
+
+fn push_node(
+    d: ^slab.Decl,
+    kind: slab.NodeKind,
+    w: sty.Sizing,
+    h: sty.Sizing,
+) -> u32 {
+    d.id.push(nid.Id.none());
+    d.kind.push(kind);
+    d.parent.push(slab.NO_NODE);
+    d.first_child.push(slab.NO_NODE);
+    d.last_child.push(slab.NO_NODE);
+    d.next_sibling.push(slab.NO_NODE);
+    d.style.push(packed.TuiStyle.zero());
+    d.w.push(w);
+    d.h.push(h);
+    d.min_w.push(0);
+    d.max_w.push(65535);
+    d.min_h.push(0);
+    d.max_h.push(65535);
+    d.text_off.push(0);
+    d.text_len.push(0);
+    d.span_off.push(0);
+    d.span_len.push(0);
+    d.aux_color.push(0);
+    d.slot.push(0);
+    d.msg_idx.push(slab.NO_MSG);
+    d.hover_msg_idx.push(slab.NO_MSG);
+    d.pad_sides.push(0);
+    d.focus_flags.push(0);
+    return d.kind.len() as u32 - 1;
+}
+
+fn add_child(
+    d: ^slab.Decl,
+    root: u32,
+    kind: slab.NodeKind,
+    w: sty.Sizing,
+    h: sty.Sizing,
+) -> u32 {
+    const idx: u32 = push_node(d, kind, w, h);
+    d.parent.set(idx as usize, root);
+    if d.first_child.get(root as usize) == slab.NO_NODE {
+        d.first_child.set(root as usize, idx);
+    } else {
+        d.next_sibling.set(d.last_child.get(root as usize) as usize, idx);
+    }
+    d.last_child.set(root as usize, idx);
+    return idx;
+}
+
+fn set_text(d: ^slab.Decl, i: u32, s: str) {
+    const off: u32 = d.text.len() as u32;
+    d.text.push_str(s);
+    d.text_off.set(i as usize, off);
+    d.text_len.set(i as usize, s.len as u32);
+}
+
+// ---- fixtures ------------------------------------------------------------------------------------
+
+fn caps_truecolor() -> host.Caps {
+    return host.Caps {
+        color: th.ColorDepth.Truecolor,
+        glyphs: sc.Glyphs.Octant,
+        bce: false,
+        rep: false,
+        explicit_cursor_pos: false,
+        kitty_keyboard: true,
+    };
+}
+
+// `\x1b[=48;25;90;0;0t` — a host-synthesized (trusted) resize report:
+// rows 25, cols 90. 16 bytes.
+fn rep_resize() -> text.String {
+    return mkb(16, [
+        0x1b, 0x5b, 0x3d, 0x34, 0x38, 0x3b, 0x32, 0x35,
+        0x3b, 0x39, 0x30, 0x3b, 0x30, 0x3b, 0x30, 0x74,
+    ]);
+}
+
+// `\x1b[=48;10;20;0;0t` — a second trusted resize report: rows 10, cols 20.
+fn rep_resize2() -> text.String {
+    return mkb(16, [
+        0x1b, 0x5b, 0x3d, 0x34, 0x38, 0x3b, 0x31, 0x30,
+        0x3b, 0x32, 0x30, 0x3b, 0x30, 0x3b, 0x30, 0x74,
+    ]);
+}
+
+// `\x1b]0;title` — an unterminated OSC (no BEL/ST): 9 bytes, stays pending.
+fn osc_partial() -> text.String {
+    return mkb(9, [0x1b, 0x5d, 0x30, 0x3b, 0x74, 0x69, 0x74, 0x6c, 0x65]);
+}
+
+// `\x1b]11;rgb:1e/1e/1e\x07` — OSC 11 dark background report: rgb 0x1e1e1e.
+fn osc11_dark() -> text.String {
+    return mkb(18, [
+        0x1b, 0x5d, 0x31, 0x31, 0x3b, 0x72, 0x67, 0x62,
+        0x3a, 0x31, 0x65, 0x2f, 0x31, 0x65, 0x2f, 0x31,
+        0x65, 0x07,
+    ]);
+}
+
+// `\x1b]11;rgb:c8/c8/c8\x07` — OSC 11 light background report: rgb 0xc8c8c8.
+fn osc11_light() -> text.String {
+    return mkb(18, [
+        0x1b, 0x5d, 0x31, 0x31, 0x3b, 0x72, 0x67, 0x62,
+        0x3a, 0x63, 0x38, 0x2f, 0x63, 0x38, 0x2f, 0x63,
+        0x38, 0x07,
+    ]);
+}
+
+// The expected OSC 2 title bytes for "T": ESC ] 2 ; T ESC \.
+fn osc2_title_t() -> text.String {
+    var out: text.String = text.String.new();
+    out.push_str("\x1b]2;T");
+    out.push_byte(27);
+    out.push_byte(92);
+    return out;
+}
+
+// The expected DECSCUSR bytes for a block cursor: ESC [ 2 SP q.
+fn decscusr_block() -> text.String {
+    var out: text.String = text.String.new();
+    out.push_str("\x1b[2 q");
+    return out;
+}
+// ---- main --------------------------------------------------------------------------------------
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+    var evs: vec.Vec(esc.Event) = vec.Vec(esc.Event).new();
+
+    // ---- Phase A: inline-row resolution + construction ------------------------------------
+    fails = fails + check(host.resolve_inline_rows(true, 600) == 0, "A: alt screen disables inline");
+    fails = fails + check(host.resolve_inline_rows(false, 0) == 12, "A: inline default 12");
+    fails = fails + check(host.resolve_inline_rows(false, 600) == 512, "A: inline clamps to MAX_TERM_ROWS");
+    fails = fails + check(host.resolve_inline_rows(false, 4) == 4, "A: inline pref honoured");
+
+    var h: host.Host = host.Host.new(80, 24, true, 0, caps_truecolor(), tok.Theme.Dark);
+    fails = fails + check(h.cols == 80 && h.rows == 24, "A: 80x24 alt-screen host");
+    fails = fails + check(h.inline_rows == 0 && !h.inline_on, "A: alt-screen host is not inline");
+    fails = fails + check(h.host.term_rows == 24, "A: term_rows tracks rows");
+    fails = fails + check(h.grid.w == 80 && h.grid.h == 24, "A: grid matches");
+    fails = fails + check(h.mode == tok.Theme.Dark && h.theme.depth == th.ColorDepth.Truecolor, "A: dark truecolor theme");
+    fails = fails + check(h.grid.glyph_mode() == sc.Glyphs.Octant, "A: grid glyph mode from caps");
+    fails = fails + check(h.out_flushed && h.frame_count == 0, "A: clean initial flush state");
+
+    // ---- Phase B: key + resize event routing ---------------------------------------------------
+    h.step_bytes("q", ^evs);
+    fails += check(evs.len() == 1, "B: one event for 'q'");
+    match evs.get(0) {
+        esc.Event.Key(code, _m, _kind, _us, _opt) => { fails += check(code == 113, "B: 'q' decodes to code 113"); }
+        _ => { fails += check(false, "B: 'q' is a Key"); }
+    }
+    fails += check(h.rx_chunks.len() == 0, "B: raw-only feed keeps chunks empty");
+    evs.clear();
+    h.step_bytes("\x1b[A", ^evs);
+    fails += check(evs.len() == 1, "B: one event for ESC[A");
+    match evs.get(0) {
+        esc.Event.Key(code, _m, _kind, _us, _opt) => { fails += check(code == 57352, "B: up-arrow code 57352"); }
+        _ => { fails += check(false, "B: ESC[A is a Key"); }
+    }
+    evs.clear();
+    // In-band resize report: CSI 48 ; rows ; cols t -> Resize(cols=100, rows=30, inband).
+    h.step_bytes("\x1b[48;30;100t", ^evs);
+    fails += check(evs.len() == 1, "B: one event for the in-band resize");
+    match evs.get(0) {
+        esc.Event.Resize(cols, rows, _w, _h, inband) => {
+            fails += check(cols == 100 && rows == 30 && inband, "B: resize 100x30 in-band");
+        }
+        _ => { fails += check(false, "B: resize event"); }
+    }
+    route_all(^h, ^evs);
+    fails += check(h.cols == 100 && h.rows == 30, "B: routed resize applied");
+    fails += check(h.grid.w == 100 && h.grid.h == 30, "B: grid resized");
+    fails += check(h.dirty && h.layout_dirty, "B: resize dirties the frame");
+    // Dedup: the same size again only latches the in-band flag.
+    h.apply_resize_event(100, 30, true, false);
+    fails += check(h.cols == 100 && h.host.inband_resize, "B: duplicate resize deduped");
+    // 0x0 is ignored (not resumed).
+    h.apply_resize_event(0, 0, false, false);
+    fails += check(h.cols == 100 && h.rows == 30, "B: 0x0 resize ignored");
+    // Clamp to the terminal maxima.
+    h.apply_resize_event(5000, 5000, false, false);
+    fails += check(h.cols == 1024 && h.rows == 512, "B: resize clamped to maxima");
+    fails += check(h.host.term_rows == 512 && h.rows_clamped, "B: clamp tracked");
+    fails += check(h.grid.w == 1024 && h.grid.h == 512, "B: clamped grid");
+    h.host_resize(80, 24);
+    fails += check(h.cols == 80 && h.rows == 24 && !h.host.inband_resize, "B: host_resize back to 80x24");
+
+    // ---- Phase C: capability replies + ground sync ----------------------------------------------
+    evs.clear();
+    h.step_bytes("\x1b[?62;1;6c", ^evs);
+    fails += check(evs.len() == 1, "C: DA1 decodes");
+    match evs.get(0) {
+        esc.Event.DeviceAttrs => {}
+        _ => { fails = fails + 1; io.println("FAIL: C: DA1 is DeviceAttrs"); }
+    }
+    // Upstream's default ground does not follow; apps opt in (set_ground_follow).
+    h.host_set_ground_follow(true);
+    fails += check(h.ground.follow, "C: ground follow enabled");
+    evs.clear();
+    h.step_bytes(osc11_dark().as_str(), ^evs);
+    fails += check(evs.len() == 1, "C: OSC 11 dark decodes");
+    match evs.get(0) {
+        esc.Event.Background(light, rgb) => {
+            fails += check(!light, "C: 1e/1e/1e is dark");
+            match rgb {
+                Option.Some(v) => { fails += check(v == 1973790, "C: rgb 0x1e1e1e"); }
+                Option.None => { fails = fails + 1; io.println("FAIL: C: rgb present"); }
+            }
+        }
+        _ => { fails = fails + 1; io.println("FAIL: C: OSC 11 is Background"); }
+    }
+    route_all(^h, ^evs);
+    fails += check(h.host.seen_ground && !h.host.seen_ground_light, "C: ground noted dark");
+    fails += check(h.mode == tok.Theme.Dark, "C: dark report keeps dark mode");
+    fails += check(h.dirty, "C: background dirties the frame");
+    evs.clear();
+    h.step_bytes(osc11_light().as_str(), ^evs);
+    route_all(^h, ^evs);
+    fails += check(h.mode == tok.Theme.Light, "C: light report flips to light mode");
+    fails += check(h.theme.mode == tok.Theme.Light, "C: theme rebuilt light");
+    h.host_set_ground_follow(false);
+    fails += check(!h.ground.follow, "C: ground follow off");
+    h.host_set_ground_follow(true);
+    fails += check(h.ground.follow && h.mode == tok.Theme.Light, "C: ground follow on re-applies seen background");
+    // Custom palette: background reports stop moving the mode.
+    h.host_set_custom_palette(true);
+    h.note_background(false, Option.None);
+    fails += check(h.mode == tok.Theme.Light, "C: custom palette freezes the mode");
+    h.host_set_custom_palette(false);
+
+    // ---- Phase D: apply_caps sync ----------------------------------------------------------------
+    const old_color: th.ColorDepth = h.caps.color;
+    h.caps.color = th.ColorDepth.C256;
+    h.apply_caps(old_color, true);
+    fails += check(h.theme.depth == th.ColorDepth.C256, "D: caps color rebuilds the theme");
+    fails += check(h.dirty && h.layout_dirty, "D: caps change dirties the frame");
+    fails += check(h.grid.glyph_mode() == h.caps.glyphs, "D: glyph mode applied from caps");
+    h.caps.bce = true;
+    h.apply_caps(h.caps.color, false);
+    fails += check(h.applied.bce, "D: encoder flag snapshot synced");
+    fails += check(h.theme.depth == th.ColorDepth.C256, "D: unchanged color keeps the theme");
+    h.modes.kitty = 7;
+    h.caps.kitty_keyboard = false;
+    h.apply_caps(h.caps.color, false);
+    fails += check(h.modes.kitty == 0, "D: kitty flags cleared without kitty caps");
+
+    // ---- Phase E: render + flush state machine ----------------------------------------------------
+    var d: slab.Decl = slab.Decl.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Col, sty.Sizing.Fill, sty.Sizing.Fill);
+    const txt: u32 = add_child(^d, root, slab.NodeKind.Text, sty.Sizing.Fixed(5), sty.Sizing.Fixed(1));
+    set_text(^d, txt, "HELLO");
+    var laid: slab.Laid = slab.Laid.new(8);
+    place.layout(&d, h.cols, h.rows, ^laid);
+    const frame_theme: th.Theme = h.theme;
+    surface.paint(&d, &laid, frame_theme, ^h.grid);
+    fails += check(h.grid.get(0, 0).ch == 72, "E: 'H' painted at (0,0)");
+    fails += check(h.grid.get(4, 0).ch == 79, "E: 'O' painted at (4,0)");
+    fails += check(h.grid.get(1, 1).ch == 32, "E: row 1 blank below the text");
+
+    const n1: u64 = h.encode_frame();
+    fails += check(n1 > 0, "E: frame encoded");
+    fails += check(h.frame_count == 1, "E: frame count 1");
+    fails += check(contains(h.out.as_str(), "HELLO"), "E: frame carries the glyphs");
+    fails += check(!h.out_flushed, "E: unflushed frame stays unflushed");
+
+    var sink1: DemoSink = sink_new(0);
+    const ok1: bool = host.flush(DemoSink, ^h, ^sink1);
+    fails += check(ok1, "E: flush succeeded");
+    fails += check(sink1.written.as_str() == h.out.as_str(), "E: sink received the whole frame");
+    fails += check(sink1.modes_applies == 1, "E: modes applied once");
+    const ok2: bool = host.flush(DemoSink, ^h, ^sink1);
+    fails += check(ok2, "E: repeat flush succeeded");
+    fails += check(sink1.written.len() == h.out.as_str().len, "E: repeat flush wrote nothing");
+    fails += check(sink1.modes_applies == 2, "E: modes applied again");
+
+    // Title metadata inside the frame.
+    h.title.push_str("T");
+    h.meta_dirty = h.meta_dirty | host.META_TITLE;
+    const n2: u64 = h.encode_frame();
+    fails += check(n2 > 0 && h.frame_count == 2, "E: second frame encoded");
+    fails += check(starts_with(h.out.as_str(), "\x1b]2;T"), "E: frame starts with the OSC 2 title");
+    const ok3: bool = host.flush(DemoSink, ^h, ^sink1);
+    fails += check(ok3 && contains(sink1.written.as_str(), "\x1b]2;T"), "E: title reached the sink");
+
+    // Host-side metadata tail: written out of band, not inside the frame.
+    h.host_mark_meta_dirty(host.META_TITLE);
+    const len1: usize = sink1.written.len();
+    const ok4: bool = host.flush(DemoSink, ^h, ^sink1);
+    fails += check(ok4, "E: tail flush succeeded");
+    fails += check(sink1.written.len() == len1 + 7, "E: tail wrote the 7-byte OSC 2 title");
+    fails += check(h.host.host_meta_dirty == 0, "E: host meta cleared after the tail");
+
+    // Cursor shape: DECSCUSR prefix stays in the frame; the sink gets the shape.
+    h.cursor_shape = host.CursorShape.Block;
+    h.cursor_dirty = true;
+    h.meta_dirty = h.meta_dirty | host.META_CURSOR;
+    const n3: u64 = h.encode_frame();
+    fails += check(starts_with(h.out.as_str(), "\x1b[2 q"), "E: frame starts with DECSCUSR");
+    const len2: usize = sink1.written.len();
+    const okc: bool = host.flush(DemoSink, ^h, ^sink1);
+    fails += check(sink1.shapes == 1, "E: sink got the shape once");
+    fails += check(sink1.last_shape == host.CursorShape.Block, "E: sink shape is Block");
+    fails += check(sink1.written.len() == len2 + ((n3 - 5) as usize), "E: frame bytes after the cursor prefix were written");
+    fails += check(!h.cursor_dirty && (h.meta_dirty & host.META_CURSOR) == 0, "E: cursor flags cleared");
+
+    // Progress metadata + the exit-path hide.
+    h.progress = host.ProgressState.Normal(50);
+    h.meta_dirty = h.meta_dirty | host.META_PROGRESS;
+    const n4: u64 = h.encode_frame();
+    fails += check(contains(h.out.as_str(), "\x1b]9;4;1;50"), "E: frame carries OSC 9;4 progress");
+    fails += check(h.out_has_progress && h.host.out_progress_visible, "E: progress latched");
+    const ok5: bool = host.flush(DemoSink, ^h, ^sink1);
+    fails += check(ok5 && h.host_progress_active && !h.out_has_progress, "E: progress active after flush");
+    const len3: usize = sink1.written.len();
+    host.clear_host_progress(DemoSink, ^h, ^sink1);
+    fails += check(sink1.written.len() == len3 + 11, "E: hide-progress wrote 11 bytes");
+    fails += check(contains(sink1.written.as_str()[len3..], "\x1b]9;4;0;0"), "E: hide-progress is OSC 9;4;0;0");
+    fails += check(!h.host_progress_active, "E: progress inactive after hide");
+
+    // ---- Phase F: inline Grow -> Write -> Shrink ---------------------------------------------------
+    var hi: host.Host = host.Host.new(80, 8, false, 8, caps_truecolor(), tok.Theme.Dark);
+    fails += check(hi.inline_rows == 8 && hi.rows == 8, "F: inline host 8 rows");
+    fails += check(hi.inline_on && hi.inline_area == 8, "F: inline encoder state");
+    var sink2: DemoSink = sink_new(8);
+    const f1: u64 = hi.encode_frame();
+    fails += check(f1 > 0 && hi.out_inline_rows == 8, "F: frame claims 8 inline rows");
+    const okF1: bool = host.flush(DemoSink, ^hi, ^sink2);
+    fails += check(okF1, "F: inline flush 1");
+    fails += check(sink2.inline_rows == 8, "F: sink grew to 8 inline rows");
+    fails += check(hi.pending_inline_rows == 0 && hi.out_flushed, "F: inline flush state cleared");
+    hi.apply_resize_event(80, 4, false, false);
+    fails += check(hi.rows == 4 && hi.inline_area == 4, "F: resized to 4 inline rows");
+    const f2: u64 = hi.encode_frame();
+    fails += check(f2 > 0 && hi.out_inline_rows == 4, "F: frame claims 4 inline rows");
+    const okF2: bool = host.flush(DemoSink, ^hi, ^sink2);
+    fails += check(okF2, "F: inline flush 2");
+    fails += check(sink2.inline_rows == 4, "F: sink shrank to 4 inline rows");
+
+    // ---- Phase G: Rx provenance ---------------------------------------------------------------------
+    var hp: host.Host = host.Host.new(40, 10, true, 0, caps_truecolor(), tok.Theme.Dark);
+    evs.clear();
+    hp.step_bytes("q", ^evs);
+    fails += check(evs.len() == 1 && hp.rx_chunks.len() == 0, "G: raw-only feed keeps chunks empty");
+    hp.feed_bytes(rep_resize().as_str(), true);
+    fails += check(hp.rx_chunks.len() == 1, "G: one report chunk");
+    match hp.rx_chunks.get(0).kind {
+        host.RxChunkKind.Report => { fails += check(hp.rx_chunks.get(0).end == 16, "G: report chunk covers 16 bytes"); }
+        _ => { fails = fails + 1; io.println("FAIL: G: report chunk kind"); }
+    }
+    evs.clear();
+    hp.step_bytes("", ^evs);
+    fails += check(evs.len() == 1 && hp.rx_chunks.len() == 0, "G: report drained to one event");
+    match evs.get(0) {
+        esc.Event.Resize(cols, rows, _w, _h, inband) => {
+            fails += check(cols == 90 && rows == 25 && !inband, "G: trusted resize 90x25");
+        }
+        _ => { fails = fails + 1; io.println("FAIL: G: trusted resize event"); }
+    }
+    route_all(^hp, ^evs);
+    fails += check(hp.cols == 90 && hp.rows == 25, "G: routed trusted resize");
+    // Boundary preservation: an unterminated raw OSC stays pending; the report
+    // chunk keeps its own provenance. (Upstream drops the flushed OSC silently;
+    // the port's feed-driven stream reports it as Event.Unknown.)
+    hp.feed_bytes(osc_partial().as_str(), false);
+    fails += check(hp.rx_chunks.len() == 0, "G: pending raw bytes keep chunks empty");
+    hp.feed_bytes(rep_resize().as_str(), true);
+    fails += check(hp.rx_chunks.len() == 2, "G: raw tail + report chunk");
+    match hp.rx_chunks.get(0).kind {
+        host.RxChunkKind.Raw => { fails += check(hp.rx_chunks.get(0).end == 9, "G: raw chunk covers the OSC prefix"); }
+        _ => { fails = fails + 1; io.println("FAIL: G: first chunk is Raw"); }
+    }
+    match hp.rx_chunks.get(1).kind {
+        host.RxChunkKind.Report => { fails += check(hp.rx_chunks.get(1).end == 25, "G: report chunk covers 16 more bytes"); }
+        _ => { fails = fails + 1; io.println("FAIL: G: second chunk is Report"); }
+    }
+    evs.clear();
+    hp.drain_final(^evs);
+    fails += check(evs.len() == 2, "G: flushed OSC + trusted resize");
+    match evs.get(0) {
+        esc.Event.Unknown(sp) => { fails += check(sp.len == 9, "G: flushed OSC is Unknown(0,9)"); }
+        _ => { fails = fails + 1; io.println("FAIL: G: first flushed event is Unknown"); }
+    }
+    match evs.get(1) {
+        esc.Event.Resize(cols, rows, _w, _hh, inband) => {
+            fails += check(cols == 90 && rows == 25 && !inband, "G: trusted resize 90x25");
+        }
+        _ => { fails = fails + 1; io.println("FAIL: G: second flushed event is Resize"); }
+    }
+    // Merge rules: same-kind reports merge, different kinds never do.
+    hp.feed_bytes(rep_resize().as_str(), true);
+    fails += check(hp.rx_chunks.len() == 1 && hp.rx_chunks.get(0).end == 16, "H: first report chunk");
+    hp.feed_bytes(rep_resize2().as_str(), true);
+    fails += check(hp.rx_chunks.len() == 1 && hp.rx_chunks.get(0).end == 32, "H: same-kind reports merged");
+    hp.feed_bytes("z", false);
+    fails += check(hp.rx_chunks.len() == 2, "H: raw feed after report stays separate");
+    fails += check(hp.rx_chunks.get(0).end == 32 && hp.rx_chunks.get(1).end == 33, "H: chunk ends 32/33");
+    evs.clear();
+    hp.drain_final(^evs);
+    fails += check(evs.len() == 3, "G: merged drain emitted 3 events");
+    fails += check(hp.rx_chunks.len() == 0, "G: chunks cleared after drain");
+
+    // ---- Phase I: apply_wait_resize / queued host sizes ----------------------------------------------
+    var hg: host.Host = host.Host.new(80, 24, true, 0, caps_truecolor(), tok.Theme.Dark);
+    hg.feed_bytes("\x1b[", false);
+    fails += check(hg.rx_chunks.len() == 0, "I: partial raw feed keeps chunks empty");
+    hg.apply_wait_resize(host.winsize_cells(100, 30), host.WAIT_RESIZE);
+    fails += check(hg.rx_chunks.len() == 2, "I: raw tail + queued HostSize chunk");
+    match hg.rx_chunks.get(1).kind {
+        host.RxChunkKind.HostSize(ws) => {
+            fails += check(ws.ws_col == 100 && ws.ws_row == 30, "I: queued size is 100x30");
+        }
+        _ => { fails = fails + 1; io.println("FAIL: I: HostSize chunk kind"); }
+    }
+    fails += check(hg.cols == 100 && hg.rows == 30, "I: wait-resize applied immediately");
+    evs.clear();
+    hg.step_bytes("A", ^evs);
+    fails += check(evs.len() == 1, "I: buffered prefix completed after the queue");
+    match evs.get(0) {
+        esc.Event.Key(code, _m, _kind, _us, _opt) => { fails += check(code == 57352, "I: ESC [ A decodes after sync"); }
+        _ => { fails = fails + 1; io.println("FAIL: I: completed key event"); }
+    }
+    fails += check(hg.rx_chunks.len() == 0, "I: chunks drained");
+    // Pixel-form wait resize with nothing pending: geometry goes straight to the form.
+    var pws: host.Winsize = host.Winsize { ws_row: 24, ws_col: 80, ws_xpixel: 800, ws_ypixel: 480 };
+    hg.apply_wait_resize(pws, 0);
+    fails += check(hg.stream.form.w == 10 && hg.stream.form.h == 20, "G: pixel geometry applied to the form");
+    fails += check(hg.cols == 80 && hg.rows == 24, "G: pixel wait resize applied");
+    // WAIT_RESUMED consumes pending_resumed.
+    hg.pending_resumed = true;
+    hg.apply_wait_resize(host.winsize_cells(90, 26), host.WAIT_RESUMED);
+    fails += check(!hg.pending_resumed && hg.cols == 90 && hg.rows == 26, "G: resumed wait applied and cleared");
+    // 0x0 + resumed repaints at the current size.
+    var zero: host.Winsize = host.Winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
+    hg.dirty = false;
+    hg.apply_wait_resize(zero, host.WAIT_RESUMED);
+    fails += check(hg.dirty && hg.cols == 90 && hg.rows == 26, "G: 0x0 resumed repaint kept the size");
+
+    // ---- Phase H: deadline helpers -------------------------------------------------------------------
+    fails += check(host.left_ns(0, 5) == -1, "H: no deadline is -1");
+    fails += check(host.left_ns(100, 100) == 0, "H: due deadline is 0");
+    fails += check(host.left_ns(150, 100) == 50, "H: future deadline is the difference");
+    fails += check(host.add_ns(7, 0) == 0, "H: zero delta is 0");
+    fails += check(host.add_ns(7, 2) == 2000007, "H: ms delta converts");
+    fails += check(host.add_ns(0, 18446744073710) == 0xffff_ffff_ffff_ffff, "H: huge delta saturates");
+    fails += check(host.min_deadline(0, 9) == 9, "H: min with none");
+    fails += check(host.min_deadline(4, 0) == 4, "H: min with none (2)");
+    fails += check(host.min_deadline(2, 3) == 2, "H: min picks the earlier");
+    fails += check(host.deadline_due(0, 5, 10), "H: timeout flushes");
+    fails += check(!host.deadline_due(1, 5, 3), "H: not due yet");
+    fails += check(!host.deadline_due(1, 0, 3), "H: no deadline never due");
+    fails += check(host.deadline_due(1, 5, 6), "H: past deadline due");
+
+    if fails != 0 {
+        io.println("FAILURES:", fails as i32);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

@@ -1,0 +1,600 @@
+// filepicker.craft — Phase-14 kit file picker (task P14.4).
+//
+// Port of the Claw `tea` plugin filepicker (../claw/plugins/tea/tea_filepicker.c)
+// into the Craft kit idiom: a pub struct with public fields and plain methods
+// (the P14.1/P14.2 precedent), directory listing via `std/fs.craft` `read_dir`
+// (no FFI needed — the runtime `sc_fs_*` layer backs it), tea's sort/clamp/key
+// semantics, and a declaration builder over the P8 `View<Msg>` builder and
+// the leaf emitters.
+//
+// Semantics kept from tea (../claw/plugins/tea/tea_filepicker.c):
+//   * entries — `{ name, dir, size }`; `read_dir` skips `.`/`..` and, unless
+//     `show_hidden`, dotfiles; a failed opendir sets `error` ("cannot open
+//     directory") and leaves the list empty (tea `read_dir`).
+//   * sort — directories first, then case-insensitive name order (tea
+//     `before`), stable insertion sort (tea `sort_entries`).
+//   * clamp — empty list zeroes cursor/offset; cursor clamps into `0..n-1`;
+//     offset only moves when the cursor leaves the window, then clamps to
+//     `max(0, n - height)` (tea `clamp`).
+//   * keys — up/k, down/j step one; pgup/K, pgdown/J step one viewport
+//     (height); home/g, end/G jump first/last; left/h/backspace/esc append
+//     `/..` and re-read; right/l/enter descend into a dir (cursor kept and
+//     clamped, NOT reset) or select an allowed file (tea `fp_update`).
+//   * methods — navigate/up/did_select/clear_selection/can_select/
+//     highlighted_row map to tea's m_nav/m_up/m_did/m_clear/m_can/m_hi.
+//   * filtering — dir_allowed (default false) gates dir rows, file_allowed
+//     (default true) gates file rows, allowed_types (default empty) is a
+//     name-suffix whitelist (tea `allowed`).
+//   * rendering — cursor prefix (`> ` / two spaces), name with trailing `/`
+//     for dirs, tea `fmt_size` (B/K/M) suffix for files when show_size;
+//     `error: <msg>` and `No files.` states (tea `fp_view`).
+//
+// Deviations from tea (PORT-PLAN.md P14.4):
+//   * tea is a C struct over a props map returning `TeaCmd *`; here the tea
+//     message payload IS the return value (`handle_key` -> `FpMsg`), the
+//     P14.1 precedent.
+//   * tea emits raw SGR per glyph; the builder emits theme pens through
+//     `leaves.text` (cursor and dir rows `theme.accent`, files
+//     `theme.quiet`), matching src/kit precedent.
+//   * tea pads rows to `width` with a right-aligned size column; the Craft
+//     row keeps logical content and the layout engine owns padding.
+//   * tea's async `filepicker_read`/`loading` have no Craft counterpart
+//     (listing is synchronous); `read_dir` returns success instead.
+//   * the claw sandbox is not ported; listings go through std/fs.
+
+use vec = include(std/vec.craft);
+use text = include(std/str.craft);
+use fs = include(std/fs.craft);
+use sty = include(../style.craft);
+use theme = include(../theme.craft);
+use view = include(../view.craft);
+use leaves = include(../leaves.craft);
+
+/// One directory entry (tea `Entry`).
+pub struct FpEntry {
+    pub name: text.String,
+    pub dir: bool,
+    pub size: u64,
+}
+
+/// What a key press did (the tea-message stand-in): no visible change, the
+/// cursor moved, or a file was selected (read `selected`/`did_select`).
+pub enum FpMsg {
+    None,
+    Moved,
+    Selected,
+}
+
+/// The file picker (tea `FP`).
+pub struct FilePicker {
+    pub dir: text.String,
+    pub entries: vec.Vec(FpEntry),
+    pub cursor: i64,
+    pub offset: i64,
+    pub error: text.String,
+    pub path: text.String,
+    pub selected: text.String,
+    pub width: u64,
+    pub height: u64,
+    pub show_hidden: bool,
+    pub dir_allowed: bool,
+    pub file_allowed: bool,
+    pub show_size: bool,
+    pub cursor_char: str,
+    pub allowed_types: vec.Vec(str),
+    pub focused: bool,
+}
+
+/// tea's defaults: `.` dir, 40x10, hidden files off, dirs not selectable,
+/// files selectable, sizes shown, `>` cursor, no type filter, unfocused.
+pub fn blank() -> FilePicker {
+    return FilePicker {
+        dir: text.String.from_str("."),
+        entries: vec.Vec(FpEntry).new(),
+        cursor: 0,
+        offset: 0,
+        error: text.String.new(),
+        path: text.String.new(),
+        selected: text.String.new(),
+        width: 40,
+        height: 10,
+        show_hidden: false,
+        dir_allowed: false,
+        file_allowed: true,
+        show_size: true,
+        cursor_char: ">",
+        allowed_types: vec.Vec(str).new(),
+        focused: false,
+    };
+}
+
+/// tea's `fp_init` with `dir`: the picker over `dir`, read immediately (a
+/// failed read leaves `error` set and the list empty).
+pub fn filepicker(dir: str) -> FilePicker {
+    var f: FilePicker = blank();
+    f.dir = text.String.from_str(dir);
+    f.read_dir();
+    return f;
+}
+
+/// Sets the current directory to `dir` and re-reads it (tea's `m_nav` base
+/// case without the cursor reset).
+pub fn FilePicker.set_dir(self: ^FilePicker, dir: str) -> bool {
+    self.dir = text.String.from_str(dir);
+    return self.read_dir();
+}
+
+// ---- sorting and filtering -------------------------------------------------------------------
+
+fn fp_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32;
+    }
+    return b;
+}
+
+/// Case-insensitive byte comparison (tea's `strcasecmp`): negative when `a`
+/// sorts before `b`, 0 when equal, positive otherwise.
+fn fp_cmp_ci(a: str, b: str) -> i64 {
+    var i: usize = 0;
+    while i < a.len && i < b.len {
+        const ca: i64 = fp_lower(a[i]) as i64;
+        const cb: i64 = fp_lower(b[i]) as i64;
+        if ca != cb {
+            if ca < cb {
+                return -1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    if a.len == b.len {
+        return 0;
+    }
+    if a.len < b.len {
+        return -1;
+    }
+    return 1;
+}
+
+/// tea's `before`: directories first, then case-insensitive name order.
+fn fp_entry_lt(a: ref(FpEntry), b: ref(FpEntry)) -> bool {
+    if a.dir != b.dir {
+        return a.dir;
+    }
+    return fp_cmp_ci(a.name.as_str(), b.name.as_str()) < 0;
+}
+
+/// Directory-first, case-insensitive insertion sort (tea `sort_entries`).
+pub fn FilePicker.sort_entries(self: ^FilePicker) {
+    var i: usize = 1;
+    while i < self.entries.len() {
+        var j: usize = i;
+        while j > 0 && fp_entry_lt(self.entries.get_ref(j), self.entries.get_ref(j - 1)) {
+            self.entries.swap(j - 1, j);
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+}
+
+/// Appends an entry and re-sorts (the tea `setEntries` append case).
+pub fn FilePicker.push_entry(self: ^FilePicker, name: str, dir: bool, size: u64) {
+    self.entries.push(FpEntry {
+        name: text.String.from_str(name),
+        dir: dir,
+        size: size,
+    });
+    self.sort_entries();
+}
+
+/// tea's `allowed`: directories need `dir_allowed`; files need
+/// `file_allowed` and, when `allowed_types` is non-empty, a name-suffix
+/// match against one of the types.
+pub fn FilePicker.entry_allowed(self: ref(FilePicker), e: ref(FpEntry)) -> bool {
+    if e.dir {
+        return self.dir_allowed;
+    }
+    if !self.file_allowed {
+        return false;
+    }
+    if self.allowed_types.len() == 0 {
+        return true;
+    }
+    var i: usize = 0;
+    while i < self.allowed_types.len() {
+        const t: str = self.allowed_types.get(i);
+        const a: usize = e.name.len();
+        const b: usize = t.len();
+        if a >= b {
+            var k: usize = 0;
+            var hit: bool = true;
+            while k < b {
+                if e.name.as_str()[a - b + k] != t[k] {
+                    hit = false;
+                }
+                k = k + 1;
+            }
+            if hit {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// tea's `canSelect` method for row `row`.
+pub fn FilePicker.can_select(self: ref(FilePicker), row: u64) -> bool {
+    if row >= self.entries.len() as u64 {
+        return false;
+    }
+    return self.entry_allowed(self.entries.get_ref(row as usize));
+}
+
+/// tea's `clamp`: an empty list zeroes cursor and offset; the cursor clamps
+/// into `0..n-1` and the offset only moves when the cursor leaves the
+/// window.
+pub fn FilePicker.clamp(self: ^FilePicker) {
+    const n: i64 = self.entries.len() as i64;
+    if n == 0 {
+        self.cursor = 0;
+        self.offset = 0;
+        return;
+    }
+    if self.cursor < 0 {
+        self.cursor = 0;
+    }
+    if self.cursor >= n {
+        self.cursor = n - 1;
+    }
+    if self.cursor < self.offset {
+        self.offset = self.cursor;
+    }
+    const r: i64 = self.height as i64;
+    if self.cursor >= self.offset + r {
+        self.offset = self.cursor - r + 1;
+    }
+    var maxo: i64 = n - self.height as i64;
+    if maxo < 0 {
+        maxo = 0;
+    }
+    if self.offset > maxo {
+        self.offset = maxo;
+    }
+}
+
+/// Moves the cursor by `delta` and clamps (tea `move`).
+pub fn FilePicker.move_by(self: ^FilePicker, delta: i64) {
+    self.cursor = self.cursor + delta;
+    self.clamp();
+}
+
+/// tea's `read_dir`: clears the list and error, skips `.`/`..` and (unless
+/// `show_hidden`) dotfiles, stats each path for dir-ness and size, sorts and
+/// clamps. Returns false and sets `error` when the directory cannot be
+/// opened.
+pub fn FilePicker.read_dir(self: ^FilePicker) -> bool {
+    self.entries.clear();
+    self.error = text.String.new();
+    match fs.read_dir(self.dir.as_str()) {
+        Err(_) => {
+            self.error = text.String.from_str("cannot open directory");
+            self.clamp();
+            return false;
+        }
+        Ok(rd0) => {
+            var rd: fs.ReadDir = rd0;
+            var done: bool = false;
+            while !done {
+                match rd.next() {
+                    None => {
+                        done = true;
+                    }
+                    Some(res) => {
+                        match res {
+                            Err(_) => {
+                                done = true;
+                            }
+                            Ok(ent) => {
+                                const nm: str = ent.name.as_str();
+                                var skip: bool = false;
+                                if text.equal(nm, ".") {
+                                    skip = true;
+                                }
+                                if text.equal(nm, "..") {
+                                    skip = true;
+                                }
+                                if !self.show_hidden && nm.len > 0 && nm[0] == 46 {
+                                    skip = true;
+                                }
+                                if !skip {
+                                    var is_dir: bool = ent.kind == fs.FileKind.Dir;
+                                    var sz: u64 = 0;
+                                    const ps: str = ent.path.as_str();
+                                    match fs.metadata(ps) {
+                                        Ok(md) => {
+                                            if md.kind == fs.FileKind.Dir {
+                                                is_dir = true;
+                                            }
+                                            sz = md.len;
+                                        }
+                                        Err(_) => {}
+                                    }
+                                    self.entries.push(FpEntry {
+                                        name: ent.name.clone(),
+                                        dir: is_dir,
+                                        size: sz,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    self.sort_entries();
+    self.clamp();
+    return true;
+}
+
+/// tea's `navigate` method: an absolute `d` (leading `/`) replaces the
+/// directory, otherwise `d` is appended to it; cursor and offset reset.
+pub fn FilePicker.navigate(self: ^FilePicker, d: str) -> bool {
+    if d.len > 0 && d[0] == 47 {
+        self.dir = text.String.from_str(d);
+    } else if self.dir.len == 0 {
+        self.dir = text.String.from_str(d);
+    } else {
+        self.dir.push_str("/");
+        self.dir.push_str(d);
+    }
+    self.cursor = 0;
+    self.offset = 0;
+    return self.read_dir();
+}
+
+/// tea's `up` method / the left-key arm: appends `/..` to the directory and
+/// re-reads it.
+pub fn FilePicker.up(self: ^FilePicker) -> bool {
+    self.dir.push_str("/..");
+    return self.read_dir();
+}
+
+/// tea's `didSelect`: a file has been selected since the last
+/// `clear_selection`.
+pub fn FilePicker.did_select(self: ref(FilePicker)) -> bool {
+    return self.path.len > 0;
+}
+
+/// tea's `clearSelection`.
+pub fn FilePicker.clear_selection(self: ^FilePicker) {
+    self.path = text.String.new();
+    self.selected = text.String.new();
+}
+
+/// tea's `highlighted`: the row under the cursor, or `None` when empty.
+pub fn FilePicker.highlighted_row(self: ref(FilePicker)) -> Option(u64) {
+    if self.entries.len() == 0 {
+        return None;
+    }
+    return Some(self.cursor as u64);
+}
+
+/// Records the entry at `i` as selected: `path` becomes `<dir>/<name>`,
+/// `selected` the bare name (tea's right/enter file arm).
+fn fp_select_at(fp: ^FilePicker, i: usize) {
+    const nm: text.String = fp.entries.get_ref(i).name.clone();
+    fp.path = text.String.new();
+    fp.path.push_str(fp.dir.as_str());
+    fp.path.push_str("/");
+    fp.path.push_str(nm.as_str());
+    fp.selected = nm;
+}
+
+// ---- key handling ------------------------------------------------------------------------------
+
+/// Routes one tea-style key name (tea's `fp_update` key table) and reports
+/// what changed. `right`/`l`/`enter` descend into a directory (cursor kept,
+/// clamped) or select an allowed file; `left`/`h`/`backspace`/`esc` go to the
+/// parent directory.
+pub fn FilePicker.handle_key(self: ^FilePicker, key: str) -> FpMsg {
+    if key == "up" || key == "k" {
+        self.move_by(-1);
+        return FpMsg.Moved;
+    }
+    if key == "down" || key == "j" {
+        self.move_by(1);
+        return FpMsg.Moved;
+    }
+    if key == "pgup" || key == "K" {
+        self.move_by(0 - (self.height as i64));
+        return FpMsg.Moved;
+    }
+    if key == "pgdown" || key == "J" {
+        self.move_by(self.height as i64);
+        return FpMsg.Moved;
+    }
+    if key == "home" || key == "g" {
+        self.cursor = 0;
+        self.clamp();
+        return FpMsg.Moved;
+    }
+    if key == "end" || key == "G" {
+        self.cursor = (self.entries.len() as i64) - 1;
+        self.clamp();
+        return FpMsg.Moved;
+    }
+    if key == "left" || key == "h" || key == "backspace" || key == "esc" {
+        self.up();
+        return FpMsg.None;
+    }
+    if key == "right" || key == "l" || key == "enter" {
+        if self.entries.len() == 0 {
+            return FpMsg.None;
+        }
+        if self.cursor < 0 || self.cursor >= self.entries.len() as i64 {
+            return FpMsg.None;
+        }
+        const i: usize = self.cursor as usize;
+        if self.entries.get_ref(i).dir {
+            const nm: text.String = self.entries.get_ref(i).name.clone();
+            self.dir.push_str("/");
+            self.dir.push_str(nm.as_str());
+            self.read_dir();
+            return FpMsg.None;
+        }
+        if self.entry_allowed(self.entries.get_ref(i)) {
+            fp_select_at(self, i);
+            return FpMsg.Selected;
+        }
+        return FpMsg.None;
+    }
+    return FpMsg.None;
+}
+
+/// tea's `fmt_size`: `B` under 1 KiB, `K` under 1 MiB, else `M`.
+pub fn fmt_size(n: u64) -> text.String {
+    var out: text.String = text.String.new();
+    if n < 1024 {
+        push_u64(^out, n);
+        out.push_byte(66); // 'B'
+    } else if n < 1048576 {
+        push_u64(^out, n / 1024);
+        out.push_byte(75); // 'K'
+    } else {
+        push_u64(^out, n / 1048576);
+        out.push_byte(77); // 'M'
+    }
+    return out;
+}
+
+/// Appends `v` in decimal to `out`.
+fn push_u64(out: ^text.String, v: u64) {
+    if v == 0 {
+        out.push_byte(48);
+        return;
+    }
+    var digits: vec.Vec(u8) = vec.Vec(u8).new();
+    var x: u64 = v;
+    while x > 0 {
+        digits.push(((x % 10) as u8) + 48);
+        x = x / 10;
+    }
+    var i: usize = digits.len();
+    while i > 0 {
+        out.push_byte(digits.get(i - 1));
+        i = i - 1;
+    }
+}
+
+/// The logical rendered text of entry row `row`: the cursor prefix (`> ` on
+/// the cursor row, two spaces elsewhere), the name with a trailing `/` for
+/// directories, and — when `show_size` — the `fmt_size` suffix for files
+/// (tea `fp_view`, without tea's width padding). Empty when `row` is out of
+/// range.
+pub fn fp_row_text(fp: ref(FilePicker), row: u64) -> text.String {
+    var out: text.String = text.String.new();
+    if row >= fp.entries.len() as u64 {
+        return out;
+    }
+    const e: ref(FpEntry) = fp.entries.get_ref(row as usize);
+    if row as i64 == fp.cursor {
+        out.push_str(fp.cursor_char);
+        out.push_byte(32);
+    } else {
+        out.push_byte(32);
+        out.push_byte(32);
+    }
+    out.push_str(e.name.as_str());
+    if e.dir {
+        out.push_byte(47);
+    }
+    if fp.show_size && !e.dir {
+        out.push_byte(32);
+        var sz: text.String = fmt_size(e.size);
+        out.push_str(sz.as_str());
+    }
+    return out;
+}
+
+/// The ink for entry row `row`: `theme.accent` for the cursor row and
+/// directory rows (tea's `selectedStyle`/`dirStyle`), `theme.quiet` for
+/// files (tea's `fileStyle`).
+pub fn filepicker_pen(is_cursor: bool, is_dir: bool, th: theme.Theme) -> sty.InkPen {
+    if is_cursor || is_dir {
+        return th.accent;
+    }
+    return th.quiet;
+}
+
+/// Emits the picker as a keyed column holding one keyed row per visible row
+/// in the current `[offset, offset+height)` window (rows outside it are not
+/// declared). Each row is one text leaf: cursor prefix, name with tea's `/`
+/// dir suffix and size suffix, inked by `filepicker_pen` (bold on the cursor
+/// row). Error and empty states emit a single row (`error: <msg>` /
+/// `No files.`, tea `fp_view`). The cursor row is the selected, focusable
+/// one. Returns the column's close `ViewErr`.
+pub fn filepicker_rows(
+    M: type,
+    v: ^view.View(M),
+    key: str,
+    fp: ref(FilePicker),
+) -> view.ViewErr {
+    var cb: sty.Box = sty.Box.hug();
+    cb.focusable = fp.focused;
+    const col: view.Group = v.open_col_keyed(key, cb);
+    const th: theme.Theme = v.theme;
+    if fp.error.len > 0 {
+        var msg: text.String = text.String.new();
+        msg.push_str("error: ");
+        msg.push_str(fp.error.as_str());
+        var to: sty.TextOptions = leaves.text_options();
+        const pen: sty.InkPen = th.accent;
+        to.foreground = pen.foreground;
+        to.attributes = pen.attributes;
+        leaves.text(M, v, msg.as_str(), to);
+        return v.end(col);
+    }
+    if fp.entries.len() == 0 {
+        var to: sty.TextOptions = leaves.text_options();
+        const pen: sty.InkPen = th.quiet;
+        to.foreground = pen.foreground;
+        leaves.text(M, v, "No files.", to);
+        return v.end(col);
+    }
+    const n: i64 = fp.entries.len() as i64;
+    var row: i64 = fp.offset;
+    if row < 0 {
+        row = 0;
+    }
+    var stop: i64 = fp.offset + fp.height as i64;
+    if stop > n {
+        stop = n;
+    }
+    while row < stop {
+        const sc: view.IdScope = v.push_index(row as u64);
+        var rb: sty.Box = sty.Box.hug();
+        rb.height = sty.Sizing.Fixed(1);
+        rb.clip = true;
+        rb.selected = row == fp.cursor;
+        rb.focusable = fp.focused && row == fp.cursor;
+        const rg: view.Group = v.open_row_keyed("row", rb);
+        const is_cur: bool = row == fp.cursor;
+        const e_dir: bool = fp.entries.get_ref(row as usize).dir;
+        var to: sty.TextOptions = leaves.text_options();
+        const pen: sty.InkPen = filepicker_pen(is_cur, e_dir, v.theme);
+        to.foreground = pen.foreground;
+        to.attributes = pen.attributes;
+        to.bold = is_cur;
+        var line: text.String = fp_row_text(fp, row as u64);
+        leaves.text(M, v, line.as_str(), to);
+        const re: view.ViewErr = v.end(rg);
+        const _re: view.ViewErr = re;
+        const pe: view.ViewErr = v.pop_scope(sc);
+        const _pe: view.ViewErr = pe;
+        row = row + 1;
+    }
+    return v.end(col);
+}

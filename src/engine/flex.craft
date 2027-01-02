@@ -1,0 +1,699 @@
+// flex.craft — main-axis `Fill` largest-remainder distribution and overflow
+// scaling for the tui engine.
+//
+// Port of the upstream tui/engine/flex (442 lines).
+//
+// `solve_main_axis` resolves the main-axis size of every non-overlay child of
+// a `Row`/`Col`/`Overlay` container into `Laid.main_sz`: fixed children get
+// their clamped `Fixed`/`Percent`/`Hug` size, `Fill`/`FillWeight` children
+// share the leftover through the CSS-flexbox-style min/max freeze
+// (`solve_fill_multi` + `tui_viol_step`), and when the fixed sizes alone
+// overflow the container `solve_overflow` scales them proportionally with a
+// min-floor freeze pass. Fractional leftovers go out through
+// `give_remainders`: a binary heap over the cached eligible children
+// (`Laid.rem_node` / `rem_val` / `rem_ord`) hands each extra cell to the
+// strictly largest remainder, ties broken by ascending declaration order.
+//
+// Port notes (Upstream -> Craft):
+//   * Upstream's by-value `d: Decl` / `mut l: Laid` params become
+//     `d: &slab.Decl` / `l: ^slab.Laid` (Craft has no `mut` value params and
+//     these structs own Vecs, so they are not Copy; Upstream passed cheap views).
+//   * Upstream's `std.u64.saturating_add/mul/sub` become the module-private
+//     `sat_add` / `sat_mul` / `sat_sub` helpers (Craft arithmetic wraps;
+//     P3.6 precedent).
+//   * Upstream's `loop { ... }` becomes `while true { ... }`; `for i in 0..n`
+//     becomes a counted `while`.
+//   * `@inline` (rem_better, tui_viol_step) has no Craft counterpart.
+//   * Visibility: Craft is per-module with no package-internal tier, so the
+//     entry points the P4.1 demo and the later engine passes exercise
+//     (`main_fill_weight`, `give_remainders`, `tui_viol_step`,
+//     `solve_main_axis`) are `pub` — engine-internal by convention (P3.6
+//     precedent). The remainder-heap internals (`rem_clear`, `rem_push`,
+//     `rem_better`, `rem_sift_down`), the saturating helpers, and the two
+//     solver bodies Upstream kept `priv` (`solve_overflow`, `solve_fill_multi`)
+//     stay module-private.
+//   * DEVIATION (deferred to P4.2/P4.3): Upstream's horizontal `Hug` branch
+//     probes width-dependent children through `row_child_height` +
+//     `width_for_height` (the upstream engine/measure + the upstream engine/place, tasks
+//     P4.2/P4.3, not yet ported), and its vertical `Hug` branch uses
+//     `col_auto_height` (the upstream engine/measure). Until those passes exist,
+//     `main_fixed` falls back to the measured preference values
+//     (`Laid.pref_w` / `Laid.pref_h`) clamped to `[min, max]` — the same
+//     value Upstream's probe path reduces to when the child has no
+//     width-dependent height. TODO(P4.2) markers flag the exact slots. The
+//     `inner_cross` / `parent_align` / `depth` parameters are kept so the
+//     probe path can slot in without a signature change.
+//   * Upstream's `.to_u64()` on `u16` fields becomes `as u64`.
+
+use slab = include(./slab.craft);
+use sty = include(../style.craft);
+use met = include(./metrics.craft);
+
+// ---- saturating helpers (Upstream: std.u64.saturating_*) --------------------------
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    const r: u64 = a + b;
+    if r < a {
+        return 0xFFFF_FFFF_FFFF_FFFF;
+    }
+    return r;
+}
+
+fn sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    const r: u64 = a * b;
+    if r / a != b {
+        return 0xFFFF_FFFF_FFFF_FFFF;
+    }
+    return r;
+}
+
+fn sat_sub(a: u64, b: u64) -> u64 {
+    if a < b {
+        return 0;
+    }
+    return a - b;
+}
+
+// ---- child sizing ----------------------------------------------------------------
+
+/// Fill weight of child `c` along the main axis, or `0` when its length is not
+/// `Fill` / `FillWeight`. `FillWeight(0)` counts as weight 1 (Upstream's
+/// degenerate-weight guard).
+pub fn main_fill_weight(d: &slab.Decl, c: u64, horizontal: bool) -> u64 {
+    var lenv: sty.Sizing = sty.Sizing.Hug;
+    if horizontal {
+        lenv = d.w.get(c as usize);
+    } else {
+        lenv = d.h.get(c as usize);
+    }
+    match lenv {
+        sty.Sizing.Fill => {
+            return 1;
+        }
+        sty.Sizing.FillWeight(weight) => {
+            if weight == 0 {
+                return 1;
+            }
+            return weight as u64;
+        }
+        _ => {
+            return 0;
+        }
+    }
+}
+
+/// Fixed (non-`Fill`) main-axis size of child `c` before overflow scaling.
+///
+/// DEVIATION (P4.1): Upstream's horizontal `Hug` arm probes width-dependent
+/// children (`inner_cross > 0 && depth < MAX_TREE_DEPTH && has_w_dep_h(l, c)`)
+/// through `row_child_height` + `width_for_height` (the upstream engine/measure,
+/// task P4.2, and the upstream engine/place, task P4.3), and its vertical `Hug` arm
+/// calls `col_auto_height` (the upstream engine/measure). Those passes are not
+/// ported yet, so both arms fall back to the measured preference value
+/// clamped to `[min, max]` — identical to Upstream's probe result whenever the
+/// child's width does not depend on its height. TODO(P4.2): restore the
+/// probe path here once measure/place land; `inner_cross`, `parent_align`
+/// and `depth` are already threaded through for it.
+fn main_fixed(
+    d: &slab.Decl,
+    l: ^slab.Laid,
+    c: u64,
+    horizontal: bool,
+    inner_main: u64,
+    inner_cross: u64,
+    parent_align: u8,
+    depth: u64,
+) -> u64 {
+    var lenv: sty.Sizing = sty.Sizing.Hug;
+    var minv: u64 = 0;
+    var maxv: u64 = 0;
+    if horizontal {
+        lenv = d.w.get(c as usize);
+        minv = d.min_w.get(c as usize) as u64;
+        maxv = d.max_w.get(c as usize) as u64;
+    } else {
+        lenv = d.h.get(c as usize);
+        minv = d.min_h.get(c as usize) as u64;
+        maxv = d.max_h.get(c as usize) as u64;
+    }
+    match lenv {
+        sty.Sizing.Fixed(cells) => {
+            return met.clamp_axis(cells as u64, minv, maxv);
+        }
+        sty.Sizing.Percent(percent) => {
+            return met.clamp_axis((inner_main * (percent as u64)) / 100, minv, maxv);
+        }
+        sty.Sizing.Fill => {
+            return 0;
+        }
+        sty.Sizing.FillWeight(_) => {
+            return 0;
+        }
+        sty.Sizing.Hug => {
+            var raw: u64 = 0;
+            if horizontal {
+                // TODO(P4.2): Upstream probes wrapped children here —
+                // `row_child_height(d, l, c, probe_w, inner_cross,
+                // parent_align, depth)` then `width_for_height(...)` when
+                // `inner_cross > 0 && depth < MAX_TREE_DEPTH &&
+                // has_w_dep_h(l, c)` (the upstream engine/measure +
+                // the upstream engine/place, not yet ported).
+                raw = l.pref_w.get(c as usize) as u64;
+            } else {
+                // TODO(P4.2): Upstream calls `col_auto_height(d, l, c,
+                // inner_cross, parent_align, depth)` (the upstream engine/measure,
+                // height-for-width at the cross-resolved width); until the
+                // measure pass exists, use the measured preference height.
+                raw = l.pref_h.get(c as usize) as u64;
+            }
+            return met.clamp_axis(raw, minv, maxv);
+        }
+    }
+}
+
+// ---- remainder heap ---------------------------------------------------------------
+//
+// Candidates live in `Laid.rem_node` / `rem_val` / `rem_ord` as an implicit
+// binary heap keyed by `(rem desc, declaration order asc)`; `rem_ord` carries
+// the push order so equal remainders break ties by declaration order.
+
+fn rem_clear(l: ^slab.Laid) {
+    l.rem_node.clear();
+    l.rem_val.clear();
+    l.rem_ord.clear();
+}
+
+fn rem_push(l: ^slab.Laid, node: u32, rem: u64) {
+    const ord: u32 = l.rem_node.len() as u32;
+    l.rem_node.push(node);
+    l.rem_val.push(rem);
+    l.rem_ord.push(ord);
+}
+
+fn rem_better(ra: u64, oa: u32, rb: u64, ob: u32) -> bool {
+    return ra > rb || (ra == rb && oa < ob);
+}
+
+fn rem_sift_down(l: ^slab.Laid, start: u64, len: u64) {
+    var root: u64 = start;
+    while true {
+        const left: u64 = root * 2 + 1;
+        if left >= len {
+            break;
+        }
+        var best: u64 = root;
+        var best_r: u64 = l.rem_val.get(best as usize);
+        var best_o: u32 = l.rem_ord.get(best as usize);
+        const lr: u64 = l.rem_val.get(left as usize);
+        const lo: u32 = l.rem_ord.get(left as usize);
+        if rem_better(lr, lo, best_r, best_o) {
+            best = left;
+            best_r = lr;
+            best_o = lo;
+        }
+        const right: u64 = left + 1;
+        if right < len {
+            const rr: u64 = l.rem_val.get(right as usize);
+            const ro: u32 = l.rem_ord.get(right as usize);
+            if rem_better(rr, ro, best_r, best_o) {
+                best = right;
+            }
+        }
+        if best == root {
+            break;
+        }
+        const tn: u32 = l.rem_node.get(root as usize);
+        const bn: u32 = l.rem_node.get(best as usize);
+        l.rem_node.set(root as usize, bn);
+        l.rem_node.set(best as usize, tn);
+        const tv: u64 = l.rem_val.get(root as usize);
+        const bv: u64 = l.rem_val.get(best as usize);
+        l.rem_val.set(root as usize, bv);
+        l.rem_val.set(best as usize, tv);
+        const to: u32 = l.rem_ord.get(root as usize);
+        const bo: u32 = l.rem_ord.get(best as usize);
+        l.rem_ord.set(root as usize, bo);
+        l.rem_ord.set(best as usize, to);
+        root = best;
+    }
+}
+
+/// Distributes `extra0` leftover cells one by one to the cached eligible
+/// children in `l.rem_node`/`l.rem_val`/`l.rem_ord` with the strictly largest
+/// fractional remainder (ties broken by ascending declaration order), in
+/// `O(n + k log n)` without reallocating. Each given cell marks the child
+/// `main_frozen = 2`.
+pub fn give_remainders(l: ^slab.Laid, extra0: u64) {
+    const n: u64 = l.rem_node.len() as u64;
+    if extra0 == 0 || n == 0 {
+        return;
+    }
+    if extra0 >= n {
+        var i: u64 = 0;
+        while i < n {
+            const bu: u64 = l.rem_node.get(i as usize) as u64;
+            l.main_sz.set(bu as usize, l.main_sz.get(bu as usize) + 1);
+            l.main_frozen.set(bu as usize, 2);
+            i = i + 1;
+        }
+        return;
+    }
+    var i: u64 = n / 2;
+    while i > 0 {
+        i = i - 1;
+        rem_sift_down(l, i, n);
+    }
+    var end: u64 = n;
+    var take: u64 = extra0;
+    while take > 0 && end > 0 {
+        const bu: u64 = l.rem_node.get(0) as u64;
+        l.main_sz.set(bu as usize, l.main_sz.get(bu as usize) + 1);
+        l.main_frozen.set(bu as usize, 2);
+        end = end - 1;
+        if end > 0 {
+            const ln: u32 = l.rem_node.get(end as usize);
+            const lv: u64 = l.rem_val.get(end as usize);
+            const lo: u32 = l.rem_ord.get(end as usize);
+            l.rem_node.set(0, ln);
+            l.rem_val.set(0, lv);
+            l.rem_ord.set(0, lo);
+            rem_sift_down(l, 0, end);
+        }
+        take = take - 1;
+    }
+}
+
+/// Advances unsigned positive/negative fill-violation totals for one unfrozen
+/// child without signed overflow. Passing `pos_cap = rem_left * w_left + 1`
+/// strictly bounds the total negative violation across all unfrozen siblings,
+/// so capping `pos` preserves the exact sign of `pos - neg`.
+pub fn tui_viol_step(
+    pos: u64,
+    neg: u64,
+    pos_cap: u64,
+    share_num: u64,
+    min_num: u64,
+    max_num: u64,
+) -> (u64, u64, bool) {
+    if share_num < min_num {
+        const delta: u64 = min_num - share_num;
+        var next_pos: u64 = pos + delta;
+        if pos >= pos_cap || delta >= pos_cap - pos {
+            next_pos = pos_cap;
+        }
+        return (next_pos, neg, true);
+    }
+    if share_num > max_num {
+        const delta: u64 = share_num - max_num;
+        return (pos, sat_add(neg, delta), true);
+    }
+    return (pos, neg, false);
+}
+
+/// Scales overflowing main-axis children proportionally toward `inner_main`
+/// (clamping to min sizes when `total_min <= inner_main`) and distributes
+/// remaining cells via largest-remainder.
+fn solve_overflow(
+    d: &slab.Decl,
+    l: ^slab.Laid,
+    first: u32,
+    inner_main: u64,
+    horizontal: bool,
+    fixed_used: u64,
+    fixed_min: u64,
+    fill_min: u64,
+    total_min: u64,
+    budget: u64,
+) -> void {
+    const reserve_floors: bool = total_min <= budget;
+    var c0: u32 = first;
+    while true {
+        const cu: u64 = c0 as u64;
+        if d.kind.get(cu as usize) != slab.NodeKind.Overlay {
+            if l.main_frozen.get(cu as usize) == 0 {
+                var minv: u64 = 0;
+                if horizontal {
+                    minv = d.min_w.get(cu as usize) as u64;
+                } else {
+                    minv = d.min_h.get(cu as usize) as u64;
+                }
+                var sz: u64 = 0;
+                if reserve_floors {
+                    sz = minv;
+                }
+                l.main_sz.set(cu as usize, sz);
+                l.main_frozen.set(cu as usize, 1);
+            } else {
+                l.main_frozen.set(cu as usize, 0);
+            }
+        }
+        const nx: u32 = d.next_sibling.get(cu as usize);
+        if nx == slab.NO_NODE {
+            break;
+        }
+        c0 = nx;
+    }
+    var rem_budget: u64 = budget;
+    if reserve_floors {
+        rem_budget = budget - fill_min;
+    }
+    var rem_used: u64 = fixed_used;
+    // Freeze fixed children whose scaled size would dip below their minimum
+    // floor whenever all floors fit within budget; otherwise fall back to
+    // proportional scaling.
+    if reserve_floors && fixed_min > 0 && rem_used > 0 {
+        while true {
+            const snap_budget: u64 = rem_budget;
+            const snap_used: u64 = rem_used;
+            if snap_used == 0 {
+                break;
+            }
+            var froze: bool = false;
+            var cf: u32 = first;
+            while true {
+                const cu: u64 = cf as u64;
+                if d.kind.get(cu as usize) != slab.NodeKind.Overlay
+                    && l.main_frozen.get(cu as usize) == 0
+                {
+                    const s0: u64 = l.main_sz.get(cu as usize);
+                    var minv: u64 = 0;
+                    if horizontal {
+                        minv = d.min_w.get(cu as usize) as u64;
+                    } else {
+                        minv = d.min_h.get(cu as usize) as u64;
+                    }
+                    const floor: u64 = if minv > s0 { s0 } else { minv };
+                    if floor > 0 && s0 * snap_budget < floor * snap_used {
+                        const take: u64 = if floor > rem_budget { rem_budget } else { floor };
+                        l.main_sz.set(cu as usize, take);
+                        l.main_frozen.set(cu as usize, 1);
+                        rem_budget = rem_budget - take;
+                        rem_used = rem_used - s0;
+                        froze = true;
+                    }
+                }
+                const nx: u32 = d.next_sibling.get(cu as usize);
+                if nx == slab.NO_NODE {
+                    break;
+                }
+                cf = nx;
+            }
+            if !froze {
+                break;
+            }
+        }
+    }
+    rem_clear(l);
+    var scaled_sum: u64 = 0;
+    var c: u32 = first;
+    while true {
+        const cu: u64 = c as u64;
+        if d.kind.get(cu as usize) != slab.NodeKind.Overlay
+            && l.main_frozen.get(cu as usize) == 0
+        {
+            if rem_used > 0 {
+                const s0: u64 = l.main_sz.get(cu as usize);
+                const sc: u64 = (s0 * rem_budget) / rem_used;
+                l.main_sz.set(cu as usize, sc);
+                scaled_sum = scaled_sum + sc;
+                if s0 > 0 && sc < s0 && sc < inner_main {
+                    rem_push(l, c, (rem_budget * s0) % rem_used);
+                }
+            } else {
+                l.main_sz.set(cu as usize, 0);
+                l.main_frozen.set(cu as usize, 1);
+            }
+        }
+        const nx: u32 = d.next_sibling.get(cu as usize);
+        if nx == slab.NO_NODE {
+            break;
+        }
+        c = nx;
+    }
+    const ov_extra: u64 = sat_sub(rem_budget, scaled_sum);
+    give_remainders(l, ov_extra);
+}
+
+/// Distributes remaining main-axis space across two or more `Fill` children
+/// using CSS flexbox min/max freeze and largest-remainder rounding into
+/// `l.main_sz`.
+fn solve_fill_multi(
+    d: &slab.Decl,
+    l: ^slab.Laid,
+    first: u32,
+    inner_main: u64,
+    horizontal: bool,
+    rem: u64,
+    total_weight: u64,
+) -> void {
+    // Freeze constrained fill children (CSS flexbox min/max violation rule)
+    // before rounding.
+    var rem_left: u64 = rem;
+    var w_left: u64 = total_weight;
+    while true {
+        if w_left == 0 {
+            break;
+        }
+        const neg_bound: u64 = sat_mul(rem_left, w_left);
+        const pos_cap: u64 = sat_add(neg_bound, 1);
+        var pos_viol: u64 = 0;
+        var neg_viol: u64 = 0;
+        var any_viol: bool = false;
+        var c: u32 = first;
+        while true {
+            const cu: u64 = c as u64;
+            if d.kind.get(cu as usize) != slab.NodeKind.Overlay
+                && l.main_frozen.get(cu as usize) == 0
+            {
+                const weight: u64 = main_fill_weight(d, cu, horizontal);
+                var minv: u64 = 0;
+                var maxv0: u64 = 0;
+                if horizontal {
+                    minv = d.min_w.get(cu as usize) as u64;
+                    maxv0 = d.max_w.get(cu as usize) as u64;
+                } else {
+                    minv = d.min_h.get(cu as usize) as u64;
+                    maxv0 = d.max_h.get(cu as usize) as u64;
+                }
+                const maxv: u64 = if maxv0 < minv { minv } else { maxv0 };
+                const share_num: u64 = rem_left * weight;
+                const min_num: u64 = minv * w_left;
+                const max_num: u64 = maxv * w_left;
+                const step: (u64, u64, bool) = tui_viol_step(
+                    pos_viol, neg_viol, pos_cap, share_num, min_num, max_num,
+                );
+                pos_viol = step.0;
+                neg_viol = step.1;
+                if step.2 {
+                    any_viol = true;
+                }
+            }
+            const nx: u32 = d.next_sibling.get(cu as usize);
+            if nx == slab.NO_NODE {
+                break;
+            }
+            c = nx;
+        }
+        if !any_viol {
+            break;
+        }
+        const snap_w: u64 = w_left;
+        const snap_rem: u64 = rem_left;
+        var froze: bool = false;
+        var c2: u32 = first;
+        while true {
+            const cu: u64 = c2 as u64;
+            if d.kind.get(cu as usize) != slab.NodeKind.Overlay
+                && l.main_frozen.get(cu as usize) == 0
+            {
+                const weight: u64 = main_fill_weight(d, cu, horizontal);
+                var minv: u64 = 0;
+                var maxv0: u64 = 0;
+                if horizontal {
+                    minv = d.min_w.get(cu as usize) as u64;
+                    maxv0 = d.max_w.get(cu as usize) as u64;
+                } else {
+                    minv = d.min_h.get(cu as usize) as u64;
+                    maxv0 = d.max_h.get(cu as usize) as u64;
+                }
+                const maxv: u64 = if maxv0 < minv { minv } else { maxv0 };
+                const share_num: u64 = snap_rem * weight;
+                const min_num: u64 = minv * snap_w;
+                const max_num: u64 = maxv * snap_w;
+                const freeze_min: bool = pos_viol >= neg_viol && share_num < min_num;
+                if freeze_min || (neg_viol >= pos_viol && share_num > max_num) {
+                    const bound: u64 = if freeze_min { minv } else { maxv };
+                    const take: u64 = if bound > rem_left { rem_left } else { bound };
+                    l.main_sz.set(cu as usize, take);
+                    l.main_frozen.set(cu as usize, 1);
+                    rem_left = rem_left - take;
+                    w_left = w_left - weight;
+                    froze = true;
+                }
+            }
+            const nx: u32 = d.next_sibling.get(cu as usize);
+            if nx == slab.NO_NODE {
+                break;
+            }
+            c2 = nx;
+        }
+        if !froze {
+            break;
+        }
+    }
+    if w_left > 0 {
+        rem_clear(l);
+        var base_sum: u64 = 0;
+        var c3: u32 = first;
+        while true {
+            const cu: u64 = c3 as u64;
+            if d.kind.get(cu as usize) != slab.NodeKind.Overlay
+                && l.main_frozen.get(cu as usize) == 0
+            {
+                const weight: u64 = main_fill_weight(d, cu, horizontal);
+                const base: u64 = (rem_left * weight) / w_left;
+                l.main_sz.set(cu as usize, base);
+                base_sum = base_sum + base;
+                if weight > 0 {
+                    var maxv: u64 = 0;
+                    if horizontal {
+                        maxv = d.max_w.get(cu as usize) as u64;
+                    } else {
+                        maxv = d.max_h.get(cu as usize) as u64;
+                    }
+                    if base < maxv && base < inner_main {
+                        rem_push(l, c3, (rem_left * weight) % w_left);
+                    }
+                }
+            }
+            const nx: u32 = d.next_sibling.get(cu as usize);
+            if nx == slab.NO_NODE {
+                break;
+            }
+            c3 = nx;
+        }
+        const fill_extra: u64 = sat_sub(rem_left, base_sum);
+        give_remainders(l, fill_extra);
+    }
+}
+
+/// Places a `Row`, `Col` or `Overlay` node's non-overlay children inside
+/// `inner`. Solves main-axis child sizes into `l.main_sz` (overflow scaling,
+/// CSS flexbox min/max freeze, and largest-remainder rounding). Returns
+/// `(count, gap_eff, gaps_eff, total_main)`.
+pub fn solve_main_axis(
+    d: &slab.Decl,
+    l: ^slab.Laid,
+    first: u32,
+    inner_main: u64,
+    inner_cross: u64,
+    gap: u64,
+    align: u8,
+    horizontal: bool,
+    depth: u64,
+) -> (u64, u64, u64, u64) {
+    if first == slab.NO_NODE {
+        return (0, 0, 0, 0);
+    }
+    var count: u64 = 0;
+    var fixed_used: u64 = 0;
+    var fixed_min: u64 = 0;
+    var fill_min: u64 = 0;
+    var total_weight: u64 = 0;
+    var fill_count: u64 = 0;
+    var sole_fill: u64 = 0;
+    var c: u32 = first;
+    while true {
+        const cu: u64 = c as u64;
+        if d.kind.get(cu as usize) != slab.NodeKind.Overlay {
+            const weight: u64 = main_fill_weight(d, cu, horizontal);
+            var minv: u64 = 0;
+            if horizontal {
+                minv = d.min_w.get(cu as usize) as u64;
+            } else {
+                minv = d.min_h.get(cu as usize) as u64;
+            }
+            if weight > 0 {
+                total_weight = total_weight + weight;
+                fill_min = sat_add(fill_min, minv);
+                fill_count = fill_count + 1;
+                sole_fill = cu;
+                l.main_sz.set(cu as usize, 0);
+                l.main_frozen.set(cu as usize, 0);
+            } else {
+                const s0: u64 = main_fixed(d, l, cu, horizontal, inner_main, inner_cross, align, depth);
+                const floor: u64 = if minv > s0 { s0 } else { minv };
+                fixed_used = fixed_used + s0;
+                fixed_min = sat_add(fixed_min, floor);
+                l.main_sz.set(cu as usize, s0);
+                l.main_frozen.set(cu as usize, 1);
+            }
+            count = count + 1;
+        }
+        const nx: u32 = d.next_sibling.get(cu as usize);
+        if nx == slab.NO_NODE {
+            break;
+        }
+        c = nx;
+    }
+    if count == 0 {
+        return (0, 0, 0, 0);
+    }
+
+    const total_min: u64 = sat_add(fixed_min, fill_min);
+    const floors_fit: bool = total_min <= inner_main;
+    const used: u64 = if floors_fit { fixed_used + fill_min } else { fixed_used };
+    const gaps0: u64 = if count > 1 { gap * (count - 1) } else { 0 };
+    var gap_eff: u64 = gap;
+    if count > 1 && used + gaps0 > inner_main {
+        const gap_room: u64 = sat_sub(inner_main, used);
+        gap_eff = gap_room / (count - 1);
+    }
+    const gaps_eff: u64 = if count > 1 { gap_eff * (count - 1) } else { 0 };
+    const overflow: bool = used + gaps_eff > inner_main;
+    if !overflow {
+        if fill_count == 0 {
+            return (count, gap_eff, gaps_eff, fixed_used + gaps_eff);
+        }
+        const rem: u64 = inner_main - fixed_used - gaps_eff;
+        if fill_count == 1 {
+            var maxv0: u64 = 0;
+            if horizontal {
+                maxv0 = d.max_w.get(sole_fill as usize) as u64;
+            } else {
+                maxv0 = d.max_h.get(sole_fill as usize) as u64;
+            }
+            const maxv: u64 = if maxv0 < fill_min { fill_min } else { maxv0 };
+            const ms: u64 = if rem > maxv { maxv } else { rem };
+            l.main_sz.set(sole_fill as usize, ms);
+            return (count, gap_eff, gaps_eff, fixed_used + ms + gaps_eff);
+        }
+        solve_fill_multi(d, l, first, inner_main, horizontal, rem, total_weight);
+    } else {
+        const budget: u64 = sat_sub(inner_main, gaps_eff);
+        solve_overflow(
+            d, l, first, inner_main, horizontal,
+            fixed_used, fixed_min, fill_min, total_min, budget,
+        );
+    }
+
+    var sum: u64 = 0;
+    var cc: u32 = first;
+    while true {
+        const cu: u64 = cc as u64;
+        if d.kind.get(cu as usize) != slab.NodeKind.Overlay {
+            const ms: u64 = if l.main_sz.get(cu as usize) > inner_main { inner_main } else { l.main_sz.get(cu as usize) };
+            l.main_sz.set(cu as usize, ms);
+            sum = sum + ms;
+        }
+        const nx: u32 = d.next_sibling.get(cu as usize);
+        if nx == slab.NO_NODE {
+            break;
+        }
+        cc = nx;
+    }
+    return (count, gap_eff, gaps_eff, sum + gaps_eff);
+}

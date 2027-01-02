@@ -1,0 +1,356 @@
+// p8_leaves.craft — P8.3 demo: leaf emitters and event attachment
+// (src/leaves.craft, the P8.3 port of the upstream tui/leaves).
+//
+// Emits every leaf kind into a view tree — plain text, text with options,
+// untrusted text, rich spans with a hyperlink, spacer, divider, button, badge,
+// progress, canvas, input box — attaches click/hover/backdrop messages, dumps
+// the node tree, and asserts the resulting structure.
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use view = include(../src/view.craft);
+use leaves = include(../src/leaves.craft);
+use slab = include(../src/engine/slab.craft);
+use packed = include(../src/engine/packed.craft);
+use sty = include(../src/style.craft);
+use theme = include(../src/theme.craft);
+use nid = include(../src/id.craft);
+use color = include(../tokens/src/cell_bits.craft);
+
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+pub enum Msg {
+    Quit,
+    Tick,
+    Press,
+    Hover,
+    Backdrop,
+}
+
+fn kind_name(k: slab.NodeKind) -> str(static) {
+    match k {
+        slab.NodeKind.Box => {
+            return "Box";
+        },
+        slab.NodeKind.Row => {
+            return "Row";
+        },
+        slab.NodeKind.Col => {
+            return "Col";
+        },
+        slab.NodeKind.Text => {
+            return "Text";
+        },
+        slab.NodeKind.RichText => {
+            return "RichText";
+        },
+        slab.NodeKind.Spacer => {
+            return "Spacer";
+        },
+        slab.NodeKind.Divider => {
+            return "Divider";
+        },
+        slab.NodeKind.DividerV => {
+            return "DividerV";
+        },
+        slab.NodeKind.Button => {
+            return "Button";
+        },
+        slab.NodeKind.Badge => {
+            return "Badge";
+        },
+        slab.NodeKind.Progress => {
+            return "Progress";
+        },
+        slab.NodeKind.Canvas => {
+            return "Canvas";
+        },
+        slab.NodeKind.Input => {
+            return "Input";
+        },
+        slab.NodeKind.Scroll => {
+            return "Scroll";
+        },
+        slab.NodeKind.Overlay => {
+            return "Overlay";
+        },
+        _ => {
+            return "Node";
+        },
+    }
+}
+
+fn dump(v: ^view.View(Msg), node: u32, depth: u32) {
+    var i: u32 = 0;
+    while i < depth {
+        io.print("  ");
+        i = i + 1;
+    }
+    io.print(kind_name(v.decl.kind.get(node as usize)));
+    io.print(" #");
+    io.println(node);
+    var c: u32 = v.decl.first_child.get(node as usize);
+    while c != slab.NO_NODE {
+        dump(v, c, depth + 1);
+        c = v.decl.next_sibling.get(c as usize);
+    }
+}
+
+fn fresh() -> view.View(Msg) {
+    return view.View(Msg).new(64, 80, 24, theme.Theme.dark(theme.ColorDepth.Truecolor));
+}
+
+// ---- case: plain text leaves --------------------------------------------------------------
+
+fn case_text() -> u32 {
+    var v: view.View(Msg) = fresh();
+    var fails: u32 = 0;
+
+    // A wrapped, centred, middle-cut leaf with explicit ink.
+    var opts: sty.TextOptions = leaves.text_options();
+    opts.wrap = true;
+    opts.align = sty.TextAlign.Center;
+    opts.cut = sty.Cut.Middle;
+    opts.width = sty.Sizing.Fill;
+    leaves.text(Msg, ^v, "hello", opts);
+
+    // `text_with_suffix` keeps both pieces in one contiguous text range.
+    leaves.text_with_suffix(Msg, ^v, "a", "b", leaves.text_options());
+
+    // Untrusted text: the escape sequence and the C0 control are stripped.
+    leaves.text_untrusted(Msg, ^v, "ok\x1b[31mred\x7f", leaves.text_options());
+
+    const f: view.ViewErr = v.finish_build();
+    fails = check(f == view.ViewErr.Done, "text: finish_build clean");
+    fails = fails + check(v.decl.kind.len() == 3, "text: three leaves");
+    fails = fails + check(v.decl.kind.get(0) == slab.NodeKind.Text, "text: node0 is Text");
+    fails = fails + check(v.decl.text_len.get(0) == 5, "text: 'hello' is 5 bytes");
+    fails = fails + check(v.decl.text_off.get(1) == 5, "text: suffix starts at 5");
+    fails = fails + check(v.decl.text_len.get(1) == 2, "text: 'ab' is 2 bytes");
+    fails = fails + check(v.decl.text_off.get(2) == 7, "text: untrusted starts at 7");
+    fails = fails + check(v.decl.text_len.get(2) == 5, "text: hazard bytes dropped, 'okred' kept");
+    fails = fails + check(v.decl.style.get(0).flags == (packed.SFLAG_WRAP | packed.SFLAG_CUT_MIDDLE | packed.SFLAG_TEXT_CENTER), "text: wrap/cut/align flags pack");
+    fails = fails + check(v.decl.w.get(0) == sty.Sizing.Fill, "text: width option lands");
+    io.print("-- text leaves: ");
+    io.println(v.decl.text.as_str());
+    dump(^v, 0, 0);
+    return fails;
+}
+
+// ---- case: rich text spans and OSC 8 links ------------------------------------------------
+
+fn case_rich() -> u32 {
+    var v: view.View(Msg) = fresh();
+    var fails: u32 = 0;
+
+    const g: view.RichGroup = v.open_rich(leaves.text_options());
+    leaves.span(Msg, ^v, "bold ", sty.Style.plain());
+    leaves.link_span(Msg, ^v, "docs", "https://example.invalid", sty.Style.plain());
+    // An empty url stays unlinked and never touches the link arena.
+    leaves.link_span(Msg, ^v, " plain", "", sty.Style.plain());
+    const e: view.ViewErr = v.end_rich(g);
+
+    fails = check(e == view.ViewErr.Done, "rich: end_rich closes");
+    fails = fails + check(v.decl.kind.len() == 1, "rich: one RichText node");
+    fails = fails + check(v.decl.kind.get(0) == slab.NodeKind.RichText, "rich: node0 is RichText");
+    fails = fails + check(v.decl.span_len.get(0) == 3, "rich: three spans on the leaf");
+    fails = fails + check(v.decl.spans.len() == 3, "rich: span table has three entries");
+    fails = fails + check(v.decl.span_links.len() == 1, "rich: only the non-empty url links");
+    fails = fails + check(v.decl.span_links.get(0).span == 1, "rich: link points at span 1");
+    fails = fails + check(v.decl.text.as_str() == "bold docs plain", "rich: text is contiguous");
+    io.println("-- rich leaf spans:");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+// ---- case: fixed-shape and widget leaves ---------------------------------------------------
+
+fn case_widgets() -> u32 {
+    var v: view.View(Msg) = fresh();
+    var fails: u32 = 0;
+
+    leaves.spacer(Msg, ^v, sty.Sizing.Fill, sty.Sizing.Fixed(2));
+
+    var dopts: sty.DividerOptions = leaves.divider_options();
+    leaves.divider(Msg, ^v, dopts);
+    dopts.axis = sty.Axis.Vertical;
+    leaves.divider(Msg, ^v, dopts);
+
+    leaves.button(Msg, ^v, "go", "Go", Msg.Press, leaves.button_options());
+    var dbo: sty.ButtonOptions = leaves.button_options();
+    dbo.disabled = true;
+    leaves.button(Msg, ^v, "no", "No", Msg.Press, dbo);
+    var pbo: sty.ButtonOptions = leaves.button_options();
+    pbo.emphasis = sty.Emphasis.Primary;
+    leaves.button(Msg, ^v, "ok", "OK", Msg.Press, pbo);
+
+    leaves.badge(Msg, ^v, "hi", sty.Style.plain());
+
+    var prog: sty.ProgressOptions = leaves.progress_options();
+    prog.permille = 4200;
+    leaves.progress(Msg, ^v, prog);
+
+    var copts: sty.CanvasOptions = leaves.canvas_options();
+    copts.tag = 7;
+    copts.focusable = true;
+    leaves.canvas(Msg, ^v, "plot", copts);
+
+    var iopts: sty.InputOptions = leaves.input_options();
+    iopts.cursor_col = 3;
+    leaves.input_box(Msg, ^v, "name", "abc", iopts);
+
+    const f: view.ViewErr = v.finish_build();
+    fails = check(f == view.ViewErr.Done, "widgets: finish_build clean");
+    fails = fails + check(v.decl.kind.len() == 10, "widgets: ten leaves");
+    fails = fails + check(v.decl.kind.get(0) == slab.NodeKind.Spacer, "widgets: node0 Spacer");
+    fails = fails + check(v.decl.kind.get(1) == slab.NodeKind.Divider, "widgets: node1 Divider");
+    fails = fails + check(v.decl.kind.get(2) == slab.NodeKind.DividerV, "widgets: node2 DividerV");
+    fails = fails + check(v.decl.kind.get(3) == slab.NodeKind.Button, "widgets: node3 Button");
+    fails = fails + check(v.decl.kind.get(4) == slab.NodeKind.Button, "widgets: node4 Button");
+    fails = fails + check(v.decl.kind.get(5) == slab.NodeKind.Button, "widgets: node5 Button");
+    fails = fails + check(v.decl.kind.get(6) == slab.NodeKind.Badge, "widgets: node6 Badge");
+    fails = fails + check(v.decl.kind.get(7) == slab.NodeKind.Progress, "widgets: node7 Progress");
+    fails = fails + check(v.decl.kind.get(8) == slab.NodeKind.Canvas, "widgets: node8 Canvas");
+    fails = fails + check(v.decl.kind.get(9) == slab.NodeKind.Input, "widgets: node9 Input");
+    // Buttons carry their message index; the disabled one carries none.
+    fails = fails + check(v.decl.msg_idx.get(3) == 0, "widgets: enabled button gets msg 0");
+    fails = fails + check(v.decl.msg_idx.get(4) == slab.NO_MSG, "widgets: disabled button gets NO_MSG");
+    fails = fails + check((v.decl.focus_flags.get(4) & slab.FOCUS_DISABLED) != 0, "widgets: disabled button is marked");
+    fails = fails + check((v.decl.focus_flags.get(5) & slab.FOCUS_PRIMARY) != 0, "widgets: primary button is marked");
+    fails = fails + check(v.decl.slot.get(7) == 1000, "widgets: permille clamps to 1000");
+    fails = fails + check(v.decl.canvases.len() == 1, "widgets: one canvas slot");
+    fails = fails + check(v.decl.canvases.get(0).tag == 7, "widgets: canvas tag recorded");
+    fails = fails + check(v.decl.inputs.len() == 1, "widgets: one input slot");
+    fails = fails + check(v.decl.inputs.get(0).cursor_col == 3, "widgets: cursor column recorded");
+    fails = fails + check(v.decl.id.get(8) == nid.Id.child(nid.Id.root(), "plot"), "widgets: canvas id under root");
+    fails = fails + check(v.decl.id.get(9) == nid.Id.child(nid.Id.root(), "name"), "widgets: input id under root");
+    io.println("-- widget leaves:");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+// ---- case: input_span staging ---------------------------------------------------------------
+
+fn case_input_spans() -> u32 {
+    var v: view.View(Msg) = fresh();
+    var iopts: sty.InputOptions = leaves.input_options();
+    leaves.input_box(Msg, ^v, "name", "hello", iopts);
+    leaves.input_span(Msg, ^v, 0, 2, sty.Style.plain());
+    // Past the end of the display text: clamped to the remaining bytes.
+    leaves.input_span(Msg, ^v, 3, 99, sty.Style.plain());
+    // Ignored: no bytes, and an offset past the text.
+    leaves.input_span(Msg, ^v, 1, 0, sty.Style.plain());
+    leaves.input_span(Msg, ^v, 99, 1, sty.Style.plain());
+
+    var fails: u32 = 0;
+    const f: view.ViewErr = v.finish_build();
+    fails = fails + check(f == view.ViewErr.Done, "input: finish_build clean");
+    fails = fails + check(v.decl.spans.len() == 2, "input: two spans flushed");
+    fails = fails + check(v.decl.spans.get(0).off == 0 && v.decl.spans.get(0).len == 2, "input: first span kept");
+    fails = fails + check(v.decl.spans.get(1).len == 2, "widgets: second span clamped");
+    fails = fails + check(v.decl.span_off.get(0) == 0, "input: node span window starts at 0");
+    fails = fails + check(v.decl.span_len.get(0) == 2, "input: node carries two spans");
+    return fails;
+}
+
+// ---- case: event attachment -------------------------------------------------------------------
+
+fn case_events() -> u32 {
+    var v: view.View(Msg) = fresh();
+    var fails: u32 = 0;
+
+    // A click and a hover on the most recently emitted node.
+    leaves.text(Msg, ^v, "tap", leaves.text_options());
+    leaves.on_click(Msg, ^v, Msg.Press);
+    leaves.on_hover(Msg, ^v, Msg.Hover);
+    fails = check(v.decl.msg_idx.get(0) == 0, "events: click stores a message");
+    fails = fails + check(v.decl.hover_msg_idx.get(0) == 1, "events: hover gets the next message");
+    fails = fails + check(v.msgs.len() == 2, "events: two messages staged");
+
+    // A backdrop click inside an open overlay attaches to that overlay's slot.
+    var ov: sty.Overlay = sty.Overlay {
+        background: color.PackedColor.default(),
+        border_color: color.PackedColor.default(),
+        padding: sty.Insets.zero(),
+        width: sty.Sizing.Fill,
+        height: sty.Sizing.Fill,
+        min_width: 0,
+        max_width: 65535,
+        min_height: 0,
+        max_height: 65535,
+        offset_x: 0,
+        offset_y: 0,
+        gap: 0,
+        align: sty.Align.Stretch,
+        justify: sty.Justify.Start,
+        anchor: sty.Anchor.Center,
+        backdrop_alpha: 128,
+        focusable: false,
+        backdrop: true,
+        trap_focus: false,
+    };
+    const g: view.Group = v.open_overlay("modal", ov);
+    leaves.text(Msg, ^v, "inside", leaves.text_options());
+    leaves.on_backdrop_click(Msg, ^v, Msg.Backdrop);
+    const e: view.ViewErr = v.end(g);
+    fails = fails + check(e == view.ViewErr.Done, "events: overlay closes");
+    fails = fails + check(v.decl.overlays.len() == 1, "events: one overlay slot");
+    fails = fails + check(v.decl.overlays.get(0).backdrop_msg_idx == 2, "events: backdrop message index");
+    fails = fails + check(v.decl.kind.get(1) == slab.NodeKind.Overlay, "events: overlay is node 1");
+    fails = fails + check(v.decl.parent.get(2) == 1, "events: inner text parented by the overlay");
+    const f: view.ViewErr = v.finish_build();
+    fails = fails + check(f == view.ViewErr.Done, "events: finish_build clean");
+    io.println("-- event leaves:");
+    dump(^v, 1, 0);
+    return fails;
+}
+
+
+// ---- case: leaves nested in containers ---------------------------------------------------------
+
+fn case_tree() -> u32 {
+    var v: view.View(Msg) = fresh();
+    const g: view.Group = v.open_col(sty.Box.hug());
+    leaves.text(Msg, ^v, "title", leaves.text_options());
+    const r: view.Group = v.open_row(sty.Box.hug());
+    leaves.button(Msg, ^v, "ok", "OK", Msg.Press, leaves.button_options());
+    leaves.badge(Msg, ^v, "hi", sty.Style.plain());
+    const e1: view.ViewErr = v.end(r);
+    leaves.divider(Msg, ^v, leaves.divider_options());
+    const e2: view.ViewErr = v.end(g);
+    var fails: u32 = check(e1 == view.ViewErr.Done && e2 == view.ViewErr.Done, "tree: containers close");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "tree: finish_build clean");
+    fails = fails + check(v.decl.kind.len() == 6, "tree: six nodes");
+    fails = fails + check(v.decl.parent.get(1) == 0, "tree: text parented by the col");
+    fails = fails + check(v.decl.parent.get(2) == 0, "tree: row parented by the col");
+    fails = fails + check(v.decl.parent.get(3) == 2, "tree: button parented by the row");
+    fails = fails + check(v.decl.next_sibling.get(3) == 4, "tree: badge follows the button");
+    fails = fails + check(v.decl.next_sibling.get(1) == 2, "tree: row follows the text");
+    fails = fails + check(v.decl.last_child.get(0) == 5, "tree: divider is the col's last child");
+    io.println("-- leaf tree: col { text, row { button, badge }, divider }");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+pub fn main() -> i32 {
+    var fails: u32 = 0;
+    fails = fails + case_text();
+    fails = fails + case_rich();
+    fails = fails + case_widgets();
+    fails = fails + case_input_spans();
+    fails = fails + case_events();
+    fails = fails + case_tree();
+
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

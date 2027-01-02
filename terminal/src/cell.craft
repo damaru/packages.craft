@@ -1,0 +1,384 @@
+// cell.craft — terminal cell model.
+//
+// Port of the upstream terminal/cell: the cell/color/attribute/style
+// vocabulary, the packed two-lane `Cell`, and the rect/border helpers.
+//
+// A cell is two packed `u64` lanes:
+//   lane `a` = glyph:u32 | attr:u16 | width:2 | flags:u16
+//   lane `b` = fg:u32 | bg:u32   (each a `tokens` PackedColor word)
+//
+// The lane bit layout is described at the top of Upstream's the upstream grid. The
+// `ui.tokens.CELL_*` shift/mask constants it reads are NOT part of the ported
+// `tokens` package, so the layout is restated here as private constants. The
+// documented layout `glyph:u32 | attr:u16 | width:2 | flags:14` gives:
+//   glyph  bits  0..31   (GLYPH_MASK)
+//   attr   bits 32..47   (ATTR_SHIFT = 32)
+//   width  bits 48..49   (WIDTH_SHIFT = 48, WIDTH_MASK = 0x3)
+//   flags  bits 50..63   (FLAGS_SHIFT = 50, 14 bits; LINK_MASK = 0x3fff)
+// Upstream stores a per-glyph "pooled" flag as the top bit of the glyph field;
+// it is kept here as GLYPH_POOL_BIT (bit 31) so `is_pooled_glyph` /
+// `pooled_glyph_index` work.
+//
+// Deviations from upstream:
+//   * `Color`'s named-field variants (`Ansi { idx }`) become positional Craft
+//     variants (`Ansi(u8)`), per the project enum convention.
+//   * `Border` and `Glyphs` are unit enums, so Craft supplies structural Eq
+//     automatically (no derive call). `Color`/`Attr`/`Style`/`Cell`/
+//     `BorderGlyphs` get `derive_eq`; `Color` also gets `derive_hash`.
+//   * The `GraphemePool` and `Grid` structs declared in the upstream cell are the
+//     grid model (task P2.2); they are intentionally NOT ported here. This
+//     module carries the cell/color/attribute/style vocabulary and helpers.
+
+use derive = include(std/derive.craft);
+use cb = include(../../tokens/src/cell_bits.craft);
+use area = include(../../tokens/src/area.craft);
+
+// ---- lane layout --------------------------------------------------------------
+
+const ATTR_SHIFT: u64 = 32;
+const WIDTH_SHIFT: u64 = 48;
+const WIDTH_MASK: u64 = 0x3;
+const FLAGS_SHIFT: u64 = 50;
+const GLYPH_MASK: u64 = 0xffff_ffff;
+const GLYPH_POOL_BIT: u32 = 0x8000_0000;   // top bit of the glyph field
+const GLYPH_POOL_INDEX_MASK: u32 = 0x7fff_ffff;
+const LINK_MASK: u64 = 0x3fff;             // 14-bit flags field
+
+/// Packed `a` word of a default blank cell (`' '`, no attrs, width 1, flags 0).
+pub const BLANK_A: u64 = 32 | (1 << 48);
+/// Packed `b` word of a default blank cell (default fg and bg).
+pub const BLANK_B: u64 = 0;
+
+// ---- ANSI-16 indices ----------------------------------------------------------
+
+pub const ANSI_BLACK: u8 = 0;
+pub const ANSI_RED: u8 = 1;
+pub const ANSI_GREEN: u8 = 2;
+pub const ANSI_YELLOW: u8 = 3;
+pub const ANSI_BLUE: u8 = 4;
+pub const ANSI_MAGENTA: u8 = 5;
+pub const ANSI_CYAN: u8 = 6;
+pub const ANSI_WHITE: u8 = 7;
+pub const ANSI_BRIGHT_BLACK: u8 = 8;
+pub const ANSI_BRIGHT_RED: u8 = 9;
+pub const ANSI_BRIGHT_GREEN: u8 = 10;
+pub const ANSI_BRIGHT_YELLOW: u8 = 11;
+pub const ANSI_BRIGHT_BLUE: u8 = 12;
+pub const ANSI_BRIGHT_MAGENTA: u8 = 13;
+pub const ANSI_BRIGHT_CYAN: u8 = 14;
+pub const ANSI_BRIGHT_WHITE: u8 = 15;
+
+// ---- Color --------------------------------------------------------------------
+
+/// Terminal cell color: default, 16-color ANSI, 256-color palette, or 24-bit
+/// truecolor RGB.
+pub enum Color {
+    Default,
+    Ansi(u8),
+    Palette(u8),
+    Rgb(u8, u8, u8),
+}
+derive.derive_eq(Color);
+derive.derive_hash(Color);
+
+pub fn rgb(r: u8, g: u8, b: u8) -> Color {
+    return Color.Rgb(r, g, b);
+}
+
+pub fn ansi(idx: u8) -> Color {
+    return Color.Ansi(idx);
+}
+
+pub fn palette(idx: u8) -> Color {
+    return Color.Palette(idx);
+}
+
+pub fn hex_color(rgb24: u32) -> Color {
+    return Color.Rgb(((rgb24 >> 16) & 0xff) as u8, ((rgb24 >> 8) & 0xff) as u8, (rgb24 & 0xff) as u8);
+}
+
+/// Packs `Color` into 32 bits via `tokens.PackedColor`; `Default` packs to 0.
+/// `Ansi { idx }` uses `PackedColor.indexed`, so `0..=15` encodes with
+/// COLOR_TAG_ANSI and `16..=255` encodes with COLOR_TAG_PALETTE (matching
+/// `Palette { idx }`) and unpacks as `Palette { idx }`.
+pub fn pack_color(c: Color) -> u32 {
+    return match c {
+        Color.Default => { cb.PackedColor.default().raw }
+        Color.Ansi(idx) => { cb.PackedColor.indexed(idx).raw }
+        Color.Palette(idx) => { cb.PackedColor.palette(idx).raw }
+        Color.Rgb(r, g, b) => { cb.PackedColor.rgb(r, g, b).raw }
+    };
+}
+
+/// Unpacks a 32-bit color word produced by `pack_color`; unknown tags yield
+/// `Default`. Words packed from `Ansi { idx }` for `16..=255` carry
+/// COLOR_TAG_PALETTE, so they unpack as `Palette { idx }`.
+pub fn unpack_color(raw: u32) -> Color {
+    const tag: u32 = cb.PackedColor.from_raw(raw).tag();
+    if tag == cb.COLOR_TAG_ANSI {
+        return Color.Ansi((raw & 0xff) as u8);
+    }
+    if tag == cb.COLOR_TAG_PALETTE {
+        return Color.Palette((raw & 0xff) as u8);
+    }
+    if tag == cb.COLOR_TAG_RGB {
+        return Color.Rgb(((raw >> 16) & 0xff) as u8, ((raw >> 8) & 0xff) as u8, (raw & 0xff) as u8);
+    }
+    return Color.Default;
+}
+
+// ---- Attr ---------------------------------------------------------------------
+
+/// SGR text attribute bitflags stored in bits 32..47 of cell lane `a`.
+pub struct Attr {
+    pub bits: u16,
+}
+derive.derive_eq(Attr);
+
+pub const ATTR_NONE: Attr = Attr { bits: 0 };
+pub const ATTR_BOLD: Attr = Attr { bits: cb.ATTR_BOLD };
+pub const ATTR_DIM: Attr = Attr { bits: cb.ATTR_DIM };
+pub const ATTR_ITALIC: Attr = Attr { bits: cb.ATTR_ITALIC };
+pub const ATTR_UNDERLINE: Attr = Attr { bits: cb.ATTR_UNDERLINE };
+pub const ATTR_BLINK: Attr = Attr { bits: cb.ATTR_BLINK };
+pub const ATTR_REVERSE: Attr = Attr { bits: cb.ATTR_REVERSE };
+pub const ATTR_HIDDEN: Attr = Attr { bits: cb.ATTR_HIDDEN };
+pub const ATTR_STRIKE: Attr = Attr { bits: cb.ATTR_STRIKE };
+/// A curly underline (SGR `4:3`), for diagnostics.
+pub const ATTR_UNDERCURL: Attr = Attr { bits: cb.ATTR_UNDERCURL };
+/// An overline (SGR `53`), drawn across a cell including a blank one.
+pub const ATTR_OVERLINE: Attr = Attr { bits: cb.ATTR_OVERLINE };
+
+pub fn attr_with(a: Attr, flag: Attr) -> Attr {
+    return Attr { bits: a.bits | flag.bits };
+}
+
+pub fn attr_without(a: Attr, flag: Attr) -> Attr {
+    return Attr { bits: a.bits & ~flag.bits };
+}
+
+pub fn attr_has(a: Attr, flag: Attr) -> bool {
+    return (a.bits & flag.bits) == flag.bits;
+}
+
+// ---- Style --------------------------------------------------------------------
+
+/// Foreground, background, and attribute bundle passed to drawing operations.
+pub struct Style {
+    pub fg: Color,
+    pub bg: Color,
+    pub attr: Attr,
+}
+derive.derive_eq(Style);
+
+pub fn default_style() -> Style {
+    return Style { fg: Color.Default, bg: Color.Default, attr: ATTR_NONE };
+}
+
+pub fn style_fg(fg: Color) -> Style {
+    return Style { fg: fg, bg: Color.Default, attr: ATTR_NONE };
+}
+
+pub fn style_fg_bg(fg: Color, bg: Color) -> Style {
+    return Style { fg: fg, bg: bg, attr: ATTR_NONE };
+}
+
+pub fn style_full(fg: Color, bg: Color, attr: Attr) -> Style {
+    return Style { fg: fg, bg: bg, attr: attr };
+}
+
+// ---- Cell ---------------------------------------------------------------------
+
+/// Unpacked two-lane 16-byte cell value (`a = glyph|attr|width|flags`,
+/// `b = fg|bg`).
+pub struct Cell {
+    pub a: u64,
+    pub b: u64,
+}
+derive.derive_eq(Cell);
+
+/// Packs cell lane `a` (`glyph:u32 | attr:u16 | width:2 | flags:14`) with
+/// `flags = 0`. Clamps `width` to `0..=2` so the reserved sentinel width `3`
+/// cannot be encoded and widths `>= 4` do not wrap to `0`.
+pub fn pack_cell_a(glyph: u32, attr: Attr, width: u8) -> u64 {
+    var w: u64 = width as u64;
+    if w > 2 {
+        w = 2;
+    }
+    return (glyph as u64) | ((attr.bits as u64) << ATTR_SHIFT) | (w << WIDTH_SHIFT);
+}
+
+/// Packs cell lane `a` including explicit 14-bit `flags`.
+pub fn pack_cell_a_flags(glyph: u32, attr: Attr, width: u8, flags: u16) -> u64 {
+    return pack_cell_a(glyph, attr, width) | (((flags as u64) & LINK_MASK) << FLAGS_SHIFT);
+}
+
+/// Packs cell lane `b` (`fg:u32` in the low 32 bits, `bg:u32` in the high 32).
+pub fn pack_cell_b(fg: Color, bg: Color) -> u64 {
+    return (pack_color(fg) as u64) | ((pack_color(bg) as u64) << 32);
+}
+
+pub fn unpack_glyph(a: u64) -> u32 {
+    return (a & GLYPH_MASK) as u32;
+}
+
+pub fn is_pooled_glyph(glyph: u32) -> bool {
+    return (glyph & GLYPH_POOL_BIT) != 0;
+}
+
+pub fn pooled_glyph_index(glyph: u32) -> u32 {
+    return glyph & GLYPH_POOL_INDEX_MASK;
+}
+
+pub fn unpack_attr(a: u64) -> Attr {
+    return Attr { bits: ((a >> ATTR_SHIFT) & 0xffff) as u16 };
+}
+
+pub fn unpack_width(a: u64) -> u8 {
+    return ((a >> WIDTH_SHIFT) & WIDTH_MASK) as u8;
+}
+
+pub fn unpack_flags(a: u64) -> u16 {
+    return (a >> FLAGS_SHIFT) as u16;
+}
+
+pub fn unpack_fg_raw(b: u64) -> u32 {
+    return (b & 0xffff_ffff) as u32;
+}
+
+pub fn unpack_bg_raw(b: u64) -> u32 {
+    return (b >> 32) as u32;
+}
+
+pub fn unpack_fg(b: u64) -> Color {
+    return unpack_color(unpack_fg_raw(b));
+}
+
+pub fn unpack_bg(b: u64) -> Color {
+    return unpack_color(unpack_bg_raw(b));
+}
+
+pub fn unpack_style(a: u64, b: u64) -> Style {
+    return Style { fg: unpack_fg(b), bg: unpack_bg(b), attr: unpack_attr(a) };
+}
+
+pub fn blank_cell() -> Cell {
+    return Cell { a: BLANK_A, b: BLANK_B };
+}
+
+// ---- rectangles ---------------------------------------------------------------
+
+fn umin(a: u64, b: u64) -> u64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+fn umax(a: u64, b: u64) -> u64 {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+/// A rectangle of cells (`tokens.Area`, `x..x + w` and `y..y + h`); clamped to
+/// the `u16` field range as `ui` clamps its own.
+pub fn rect(x: u64, y: u64, w: u64, h: u64) -> area.Area {
+    return area.Area {
+        x: umin(x, 65535) as u16,
+        y: umin(y, 65535) as u16,
+        w: umin(w, 65535) as u16,
+        h: umin(h, 65535) as u16,
+    };
+}
+
+pub fn rect_empty(r: area.Area) -> bool {
+    return r.w == 0 || r.h == 0;
+}
+
+pub fn rect_contains(r: area.Area, col: u64, row: u64) -> bool {
+    return col >= (r.x as u64)
+        && row >= (r.y as u64)
+        && col - (r.x as u64) < (r.w as u64)
+        && row - (r.y as u64) < (r.h as u64);
+}
+
+/// Intersection of two rectangles in cell space; empty rectangles clamp `w`/`h`
+/// to `0`.
+pub fn rect_intersect(a: area.Area, b: area.Area) -> area.Area {
+    const ax: u64 = a.x as u64;
+    const ay: u64 = a.y as u64;
+    const bx: u64 = b.x as u64;
+    const by: u64 = b.y as u64;
+    const x0: u64 = umax(ax, bx);
+    const y0: u64 = umax(ay, by);
+    const ax1: u64 = ax + (a.w as u64);
+    const bx1: u64 = bx + (b.w as u64);
+    const x1: u64 = umin(ax1, bx1);
+    const ay1: u64 = ay + (a.h as u64);
+    const by1: u64 = by + (b.h as u64);
+    const y1: u64 = umin(ay1, by1);
+    if x1 <= x0 || y1 <= y0 {
+        return rect(x0, y0, 0, 0);
+    }
+    return rect(x0, y0, x1 - x0, y1 - y0);
+}
+
+// ---- borders ------------------------------------------------------------------
+
+/// Box-drawing line weight and corner style.
+pub enum Border {
+    Single,
+    Rounded,
+    Double,
+    Thick,
+}
+
+/// Unicode box-drawing scalars (`U+2500..U+2570`) for a `Border` variant,
+/// including tees and cross.
+pub struct BorderGlyphs {
+    pub top_left: u32,
+    pub top_right: u32,
+    pub bottom_left: u32,
+    pub bottom_right: u32,
+    pub horizontal: u32,
+    pub vertical: u32,
+    pub tee_left: u32,
+    pub tee_right: u32,
+    pub tee_top: u32,
+    pub tee_bottom: u32,
+    pub cross: u32,
+}
+derive.derive_eq(BorderGlyphs);
+
+/// Unicode box-drawing code points for `Single`, `Rounded`, `Double`, and
+/// `Thick` borders.
+pub fn border_glyphs(b: Border) -> BorderGlyphs {
+    if b == Border.Single {
+        return BorderGlyphs {
+            top_left: 0x250c, top_right: 0x2510, bottom_left: 0x2514, bottom_right: 0x2518,
+            horizontal: 0x2500, vertical: 0x2502,
+            tee_left: 0x251c, tee_right: 0x2524, tee_top: 0x252c, tee_bottom: 0x2534, cross: 0x253c,
+        };
+    }
+    if b == Border.Rounded {
+        return BorderGlyphs {
+            top_left: 0x256d, top_right: 0x256e, bottom_left: 0x2570, bottom_right: 0x256f,
+            horizontal: 0x2500, vertical: 0x2502,
+            tee_left: 0x251c, tee_right: 0x2524, tee_top: 0x252c, tee_bottom: 0x2534, cross: 0x253c,
+        };
+    }
+    if b == Border.Double {
+        return BorderGlyphs {
+            top_left: 0x2554, top_right: 0x2557, bottom_left: 0x255a, bottom_right: 0x255d,
+            horizontal: 0x2550, vertical: 0x2551,
+            tee_left: 0x2560, tee_right: 0x2563, tee_top: 0x2566, tee_bottom: 0x2569, cross: 0x256c,
+        };
+    }
+    return BorderGlyphs {
+        top_left: 0x250f, top_right: 0x2513, bottom_left: 0x2517, bottom_right: 0x251b,
+        horizontal: 0x2501, vertical: 0x2503,
+        tee_left: 0x2523, tee_right: 0x252b, tee_top: 0x2533, tee_bottom: 0x253b, cross: 0x254b,
+    };
+}

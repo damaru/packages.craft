@@ -1,0 +1,411 @@
+// dialog.craft — Phase-11 kit dialog widgets (task P11.2).
+//
+// Port of the upstream tui/kit/dialog (185 lines): `modal` and
+// `confirm_dialog`. These compose the P11.1 chrome layer (kit/chrome.craft),
+// the P8 `View<Msg>` builder (src/view.craft) and the leaf emitters
+// (src/leaves.craft) into the dialog widgets Upstream ships in
+// `tui/kit/dialog` (upstream). Hug-width sizing additionally reads the tokens
+// measurement helpers (packages/tokens/src/measure.craft) and the engine line
+// scanner (src/engine/metrics.craft).
+//
+// Deviations from upstream (recorded in examples/tui/PORT-PLAN.md under P11.2):
+//   * Upstream marks `modal` `@inline` and gives it a trailing-closure body;
+//     Craft has no trailing closures and a closure cannot capture a generic
+//     `View(M)` (the P8.1 note), so `modal` takes a named
+//     `body: (^View(M)) -> void` callback, opens the overlay, emits the
+//     title, runs the body, and closes it, returning the close's `ViewErr`
+//     (the P11.1 `panel`/`card` shape). Upstream's `defer v.end(move g)` becomes
+//     that explicit close.
+//   * Upstream's `options: X = X {}` default parameters become constructors:
+//     `confirm_options()` for `ConfirmOptions` and `Overlay.default()` (added
+//     to src/style.craft) for `modal`'s overlay.
+//   * Upstream's `Overlay { background, border, border_color, padding, ..overlay }`
+//     struct spread has no Craft counterpart, so `resolve_modal_overlay`
+//     copies the passed overlay and overwrites the resolved fields in place
+//     (the P11.1 `resolve_panel_box` pattern); semantics match Upstream's
+//     conditional defaults exactly.
+//   * Upstream's `dialog_label_widths` is `priv`; Craft has no package-private
+//     tier and the generic `confirm_dialog` must reach it (and `sat_add_u64`),
+//     so both are `pub` and stay internal to the tui package by convention
+//     (the P3.4/P3.6 precedent).
+//   * Or-patterns are buggy in craft 0.1.0, so Upstream's `.Hug | .Fill |
+//     .FillWeight(_)` height arms are written as separate arms.
+//
+// The public API mirrors Upstream's names and semantics; see PORT-PLAN.md P11.2.
+
+use sty = include(../style.craft);
+use theme = include(../theme.craft);
+use view = include(../view.craft);
+use leaves = include(../leaves.craft);
+use chrome = include(./chrome.craft);
+use meas = include(../../tokens/src/measure.craft);
+use metrics = include(../engine/metrics.craft);
+
+// ---- data ---------------------------------------------------------------------------
+
+/// Button-label and sizing options for `confirm_dialog`. Mirrors Upstream's
+/// `ConfirmOptions` field defaults (`"OK"` / `"Cancel"` / `Fixed(44)` /
+/// `Hug`), exposed through `confirm_options()` because Craft structs have no
+/// field defaults.
+pub struct ConfirmOptions {
+    pub ok_label: str,
+    pub cancel_label: str,
+    pub width: sty.Sizing,
+    pub height: sty.Sizing,
+}
+
+/// The `ConfirmOptions` defaults (Upstream's `ConfirmOptions {}`).
+pub fn confirm_options() -> ConfirmOptions {
+    return ConfirmOptions {
+        ok_label: "OK",
+        cancel_label: "Cancel",
+        width: sty.Sizing.Fixed(44),
+        height: sty.Sizing.Hug,
+    };
+}
+
+// ---- shared helpers -------------------------------------------------------------------------
+
+/// Applies `modal` defaults (`background = th.overlay`, `border = Rounded`,
+/// `border_color = th.border_focus`, `padding = Insets.x(1)`) to any field
+/// left at its default, matching Upstream's `resolve_modal_overlay`. Other
+/// fields are kept as passed (Upstream's `..overlay` spread becomes
+/// copy-and-overwrite, the P11.1 `resolve_panel_box` pattern).
+pub fn resolve_modal_overlay(overlay: sty.Overlay, th: theme.Theme) -> sty.Overlay {
+    var o: sty.Overlay = overlay;
+    if o.background.is_default() {
+        o.background = th.overlay;
+    }
+    if overlay.border == sty.Border.None {
+        o.border = sty.Border.Rounded;
+    }
+    if overlay.border_color.is_default() {
+        o.border_color = th.border_focus;
+    }
+    if overlay.padding == sty.Insets.zero() {
+        o.padding = sty.Insets.x(1);
+    }
+    return o;
+}
+
+/// Saturating `a + b` over u64 (Upstream's `std.u64.saturating_add`). `pub` so
+/// the generic `confirm_dialog` can reach it (P3.4 precedent); internal to
+/// the tui package by convention.
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > 0xFFFF_FFFF_FFFF_FFFF - b {
+        return 0xFFFF_FFFF_FFFF_FFFF;
+    }
+    return a + b;
+}
+
+/// Returns `(full_width, first_visible_grapheme_width)` for a button label
+/// under `wm` (matching layout and painting), clamped to `[1, 1024]` with
+/// `first <= full`. Upstream's `priv dialog_label_widths`; `pub` because the
+/// generic `confirm_dialog` reaches it (P3.4 precedent), internal by
+/// convention.
+pub fn dialog_label_widths(s: str, wm: meas.WidthMethod) -> (u16, u16) {
+    const raw: u64 = meas.str_width_with(s, wm);
+    const full_u: u64 = if raw < 1 { 1 } else { raw };
+    const full: u16 = if full_u > 1024 { 1024 } else { full_u as u16 };
+    var g1_u: u64 = 0;
+    var i: u64 = 0;
+    const n: u64 = s.len as u64;
+    while i < n && g1_u == 0 {
+        const ce: u64 = meas.cluster_bounded(s, i, n);
+        if ce <= i {
+            break;
+        }
+        g1_u = meas.cluster_width_with(s, i, ce, wm);
+        i = ce;
+    }
+    const g1: u16 = if g1_u < 1 {
+        1
+    } else if g1_u > full as u64 {
+        full
+    } else {
+        g1_u as u16
+    };
+    return (full, g1);
+}
+
+// ---- widgets --------------------------------------------------------------------------------
+
+/// Focus-trapping overlay modal with optional bold title and divider.
+///
+/// Opens the overlay sized/colored by `resolve_modal_overlay(options, theme)`,
+/// emits the title (when non-empty), runs `body` inside the overlay, then
+/// closes it. Returns the close's `ViewErr`.
+pub fn modal(
+    M: type,
+    v: ^view.View(M),
+    key: str,
+    title: str,
+    options: sty.Overlay,
+    body: (^view.View(M)) -> void,
+) -> view.ViewErr {
+    const th: theme.Theme = v.theme;
+    const o: sty.Overlay = resolve_modal_overlay(options, th);
+    const g: view.Group = v.open_overlay(key, o);
+    chrome.emit_title(M, v, title);
+    body(v);
+    return v.end(g);
+}
+
+/// Confirmation overlay dialog with title, wrapped prompt, and Cancel +
+/// primary OK buttons.
+///
+/// Resolves the dialog box from `options.width`/`options.height` against the
+/// viewport (the same hug/pad/stack arithmetic as Upstream), opens a focus-trapping
+/// backdrop overlay, emits the title when the box is tall enough, wraps the
+/// prompt in a clipped zero-minimum box so vertical overflow trims the prompt
+/// rather than hiding the buttons, and lays the actions out as a side-by-side
+/// row (shedding gap/padding, then widths, then protecting each button's first
+/// grapheme with an `N`/`Y` fallback) or — when both first graphemes cannot
+/// fit side by side and height allows — a stacked column. Returns the close's
+/// `ViewErr`.
+pub fn confirm_dialog(
+    M: type,
+    v: ^view.View(M),
+    key: str,
+    title: str,
+    prompt: str,
+    on_ok: M,
+    on_cancel: M,
+    options: ConfirmOptions,
+) -> view.ViewErr {
+    const th: theme.Theme = v.theme;
+    const vw: u16 = v.width();
+    const vh: u16 = v.height();
+    const wm: meas.WidthMethod = v.width_method;
+    const cancel_dims: (u16, u16) = dialog_label_widths(options.cancel_label, wm);
+    const c_txt: u16 = cancel_dims.0;
+    const c_g1: u16 = cancel_dims.1;
+    const ok_dims: (u16, u16) = dialog_label_widths(options.ok_label, wm);
+    const o_txt: u16 = ok_dims.0;
+    const o_g1: u16 = ok_dims.1;
+
+    // Target width from the sizing policy (Upstream's `match options.width`).
+    var target_w: u16 = vw;
+    match options.width {
+        sty.Sizing.Fixed(cells) => {
+            target_w = cells;
+        },
+        sty.Sizing.Percent(percent) => {
+            const p: u64 = if percent > 100 { 100 } else { percent as u64 };
+            target_w = ((vw as u64 * p) / 100) as u16;
+        },
+        sty.Sizing.Hug => {
+            var max_w: u64 = meas.str_width_with(title, wm);
+            const btn_sum: u64 = c_txt as u64 + o_txt as u64 + 6;
+            if btn_sum > max_w {
+                max_w = btn_sum;
+            }
+            const plen: u64 = prompt.len as u64;
+            var pos: u64 = 0;
+            while true {
+                const lb: (u64, u64) = metrics.line_bounds(prompt, pos, plen);
+                const lw: u64 = meas.str_width_range_with(prompt, pos, lb.0, wm, 0);
+                if lw > max_w {
+                    max_w = lw;
+                }
+                if lb.1 >= plen {
+                    break;
+                }
+                pos = lb.1 + 1;
+            }
+            const total: u64 = sat_add_u64(max_w, 4);
+            target_w = if total > vw as u64 { vw } else { total as u16 };
+        },
+        sty.Sizing.Fill => {
+            target_w = vw;
+        },
+        sty.Sizing.FillWeight(_) => {
+            target_w = vw;
+        },
+    }
+
+    // Target height from the same sizing vocabulary (or-pattern arms split:
+    // or-patterns are buggy in craft 0.1.0).
+    var target_h: u16 = vh;
+    match options.height {
+        sty.Sizing.Fixed(cells) => {
+            target_h = cells;
+        },
+        sty.Sizing.Percent(percent) => {
+            const p: u64 = if percent > 100 { 100 } else { percent as u64 };
+            target_h = ((vh as u64 * p) / 100) as u16;
+        },
+        sty.Sizing.Hug => {
+            target_h = vh;
+        },
+        sty.Sizing.Fill => {
+            target_h = vh;
+        },
+        sty.Sizing.FillWeight(_) => {
+            target_h = vh;
+        },
+    }
+
+    const dlg_w: u16 = if vw < target_w { vw } else { target_w };
+    const dlg_h: u16 = if vh < target_h { vh } else { target_h };
+    const pad_x: u8 = if dlg_w <= 8 || (dlg_w >= 4 && c_g1 + o_g1 > dlg_w - 4) {
+        0
+    } else {
+        1
+    };
+    const chrome_x: u16 = 2 + pad_x as u16 * 2;
+    const avail: u16 = if dlg_w > chrome_x { dlg_w - chrome_x } else { 0 };
+    // Stack actions vertically when both first graphemes cannot fit side by
+    // side and height allows.
+    const stack_actions: bool = avail >= 1 && dlg_h >= 4 && c_g1 + o_g1 > avail;
+    const pad_y: u8 = if dlg_h <= 5 || (stack_actions && dlg_h <= 6) {
+        0
+    } else {
+        1
+    };
+    const gap: u8 = if dlg_h <= 6 || (stack_actions && dlg_h <= 8) {
+        0
+    } else {
+        1
+    };
+
+    var ov: sty.Overlay = sty.Overlay.default();
+    ov.width = sty.Sizing.Fixed(dlg_w);
+    ov.height = options.height;
+    ov.gap = gap;
+    ov.background = th.overlay;
+    ov.border_color = th.border_focus;
+    ov.border = sty.Border.Rounded;
+    ov.padding = sty.Insets.xy(pad_x, pad_y);
+    ov.backdrop = true;
+    ov.trap_focus = true;
+    const og: view.Group = v.open_overlay(key, ov);
+
+    if (!stack_actions && dlg_h >= 4) || (stack_actions && dlg_h >= 5) {
+        chrome.emit_title(M, v, title);
+    }
+
+    // Wrap the prompt in a clipped zero-minimum box and reserve the action
+    // row(s) so vertical overflow trims the prompt rather than hiding the
+    // buttons behind a focus trap.
+    var pb: sty.Box = sty.Box.hug();
+    pb.width = sty.Sizing.Fill;
+    pb.height = sty.Sizing.Hug;
+    pb.min_height = 0;
+    pb.clip = true;
+    const pbg: view.Group = v.open_box_keyed("prompt", pb);
+    var to: sty.TextOptions = leaves.text_options();
+    to.width = sty.Sizing.Fill;
+    to.wrap = true;
+    leaves.text(M, v, prompt, to);
+    const _pe: view.ViewErr = v.end(pbg);
+
+    const tight: sty.Insets = sty.Insets.zero();
+    if stack_actions {
+        const cancel_text: str = if avail >= c_g1 { options.cancel_label } else { "N" };
+        const ok_text: str = if avail >= o_g1 { options.ok_label } else { "Y" };
+        var ab: sty.Box = sty.Box.hug();
+        ab.width = sty.Sizing.Fill;
+        ab.min_height = 2;
+        const abg: view.Group = v.open_col_keyed("actions", ab);
+        var cbo: sty.ButtonOptions = leaves.button_options();
+        cbo.width = sty.Sizing.Fill;
+        cbo.padding = tight;
+        leaves.button(M, v, "cancel", cancel_text, on_cancel, cbo);
+        var obo: sty.ButtonOptions = leaves.button_options();
+        obo.width = sty.Sizing.Fill;
+        obo.padding = tight;
+        obo.emphasis = sty.Emphasis.Primary;
+        leaves.button(M, v, "ok", ok_text, on_ok, obo);
+        const _ae: view.ViewErr = v.end(abg);
+    } else {
+        // Shed gap (2 -> 1 -> 0) and button padding (1 -> 0) before truncating
+        // either label; when truncation is unavoidable, protect each button's
+        // first visible grapheme (or substitute distinct 1-cell fallback labels
+        // when a wide first grapheme cannot fit).
+        var act_gap: u8 = 0;
+        var cancel_opts: sty.ButtonOptions = leaves.button_options();
+        var ok_opts: sty.ButtonOptions = leaves.button_options();
+        var fb_cancel: bool = false;
+        var fb_ok: bool = false;
+        if c_txt + o_txt + 6 <= avail {
+            act_gap = 2;
+            ok_opts.emphasis = sty.Emphasis.Primary;
+        } else if c_txt + o_txt + 5 <= avail {
+            act_gap = 1;
+            cancel_opts.width = sty.Sizing.Fixed(c_txt + 2);
+            ok_opts.width = sty.Sizing.Fixed(o_txt + 2);
+            ok_opts.emphasis = sty.Emphasis.Primary;
+        } else if c_txt + o_txt + 4 <= avail {
+            act_gap = 0;
+            cancel_opts.width = sty.Sizing.Fixed(c_txt + 2);
+            ok_opts.width = sty.Sizing.Fixed(o_txt + 2);
+            ok_opts.emphasis = sty.Emphasis.Primary;
+        } else if c_txt + o_txt + 1 <= avail {
+            act_gap = 1;
+            cancel_opts.width = sty.Sizing.Fixed(c_txt);
+            cancel_opts.padding = tight;
+            ok_opts.width = sty.Sizing.Fixed(o_txt);
+            ok_opts.padding = tight;
+            ok_opts.emphasis = sty.Emphasis.Primary;
+        } else if c_txt + o_txt <= avail {
+            act_gap = 0;
+            cancel_opts.width = sty.Sizing.Fixed(c_txt);
+            cancel_opts.padding = tight;
+            ok_opts.width = sty.Sizing.Fixed(o_txt);
+            ok_opts.padding = tight;
+            ok_opts.emphasis = sty.Emphasis.Primary;
+        } else if avail < 2 {
+            act_gap = 0;
+            cancel_opts.width = sty.Sizing.Fill;
+            cancel_opts.padding = tight;
+            ok_opts.width = sty.Sizing.Fill;
+            ok_opts.padding = tight;
+            ok_opts.emphasis = sty.Emphasis.Primary;
+            fb_cancel = avail < c_g1;
+            fb_ok = avail < o_g1;
+        } else {
+            // Split the remaining budget: first graphemes guaranteed, then
+            // cancel gets half the slack, ok the rest, then a final top-up.
+            const bgap: u8 = if avail >= c_g1 + o_g1 + 1 { 1 } else { 0 };
+            const budget: u16 = avail - bgap as u16;
+            var cw: u16 = 1;
+            var ow: u16 = 1;
+            if c_g1 + o_g1 <= budget {
+                cw = c_g1;
+                ow = o_g1;
+            }
+            var rem: u16 = budget - cw - ow;
+            const add_c: u16 = if c_txt - cw < rem / 2 { c_txt - cw } else { rem / 2 };
+            cw = cw + add_c;
+            rem = rem - add_c;
+            const add_o: u16 = if o_txt - ow < rem { o_txt - ow } else { rem };
+            ow = ow + add_o;
+            rem = rem - add_o;
+            if rem > 0 && cw < c_txt {
+                const add_c2: u16 = if c_txt - cw < rem { c_txt - cw } else { rem };
+                cw = cw + add_c2;
+            }
+            act_gap = bgap;
+            cancel_opts.width = sty.Sizing.Fixed(cw);
+            cancel_opts.padding = tight;
+            ok_opts.width = sty.Sizing.Fixed(ow);
+            ok_opts.padding = tight;
+            ok_opts.emphasis = sty.Emphasis.Primary;
+            fb_cancel = cw < c_g1;
+            fb_ok = ow < o_g1;
+        }
+        const cancel_text: str = if fb_cancel { "N" } else { options.cancel_label };
+        const ok_text: str = if fb_ok { "Y" } else { options.ok_label };
+        var rb: sty.Box = sty.Box.hug();
+        rb.width = sty.Sizing.Fill;
+        rb.min_height = 1;
+        rb.gap = act_gap;
+        rb.justify = sty.Justify.End;
+        const rg: view.Group = v.open_row_keyed("actions", rb);
+        leaves.button(M, v, "cancel", cancel_text, on_cancel, cancel_opts);
+        leaves.button(M, v, "ok", ok_text, on_ok, ok_opts);
+        const _re: view.ViewErr = v.end(rg);
+    }
+    return v.end(og);
+}

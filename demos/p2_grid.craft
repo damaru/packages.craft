@@ -1,0 +1,169 @@
+// p2_grid.craft — P2.2 demo: the Upstream-API terminal grid.
+//
+// Builds/resizes/clears/iterates grids on the two-lane cell model, exercises the
+// grapheme pool (intern/dedup/round-trip), the damage bitset
+// (mark/settle/commit), the scissor clip stack, the link flags field, `put_u64`,
+// and the backward-compatible facade (`get`/`set`/`text`/`glyph`/`fill`/`border`).
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use text = include(std/str.craft);
+use grid = include(../terminal/src/grid.craft);
+use cm = include(../terminal/src/cell.craft);
+use area = include(../tokens/src/area.craft);
+
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn str_eq(a: str, b: str) -> bool {
+    if a.len != b.len {
+        return false;
+    }
+    var i: usize = 0;
+    while i < a.len {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+
+    // ---- construction + blank init ------------------------------------------------
+    var g: grid.Grid = grid.Grid.new(12, 6);
+    fails = fails + check(g.w == 12 && g.h == 6, "new dims");
+    fails = fails + check(g.get(0, 0).ch == 32, "fresh grid is blank");
+
+    // ---- compat facade: set / get / glyph / text / fill / border -----------------
+    g.set(1, 1, 65, 0, 0, 0);            // 'A' (border interior)
+    g.glyph(2, 1, 66, 0, 0, 0);          // 'B' (border interior)
+    g.text(6, 1, "hi", 0, 0, 0);       // outside the border box
+    g.fill(8, 3, 2, 2, 88, 0, 0, 0);   // 'X' block
+    g.border(0, 0, 5, 4, 0, 0, 0);
+    fails = fails + check(g.get(1, 1).ch == 65, "set/get ch");
+    fails = fails + check(g.get(2, 1).ch == 66, "glyph");
+    fails = fails + check(g.get(6, 1).ch == 104 && g.get(7, 1).ch == 105, "text");
+    fails = fails + check(g.get(8, 3).ch == 88 && g.get(9, 4).ch == 88, "fill");
+    fails = fails + check(g.get(0, 0).ch == grid.BOX_TL, "border top-left");
+    fails = fails + check(g.get(4, 3).ch == grid.BOX_BR, "border bottom-right");
+    fails = fails + check(g.get(2, 0).ch == grid.BOX_H, "border top edge");
+    g.set(99, 99, 65, 0, 0, 0);        // out of bounds: no-op
+    fails = fails + check(g.get(11, 5).ch == 32, "oob set is noop");
+
+    // ---- clear ------------------------------------------------------------------
+    g.clear();
+    fails = fails + check(g.get(1, 1).ch == 32 && g.get(0, 0).ch == 32, "clear blanks");
+
+    // ---- rich put_char / cell_style / cell_width ------------------------------
+    var r: grid.Grid = grid.Grid.new(6, 3);
+    const st: cm.Style = cm.Style { fg: cm.Color.Ansi(2), bg: cm.Color.Default, attr: cm.ATTR_BOLD };
+    r.put_char(1, 1, 65, st);
+    const cs: cm.Style = r.cell_style(1, 1);
+    fails = fails + check(cs.attr.bits == cm.ATTR_BOLD.bits, "cell_style attr");
+    fails = fails + check(cs.fg == cm.Color.Ansi(2), "cell_style fg");
+    fails = fails + check(r.cell_width(1, 1) == 1, "cell_width 1");
+    // a proper wide pair: head width 2 + continuation width 0
+    r.set_lanes(3, 0, cm.pack_cell_a(0x20000, cm.ATTR_NONE, 2), cm.BLANK_B);
+    r.set_lanes(4, 0, cm.pack_cell_a(0, cm.ATTR_NONE, 0), cm.BLANK_B);
+    fails = fails + check(r.cell_width(3, 0) == 2, "wide head width 2");
+    fails = fails + check(r.cell_width(4, 0) == 0, "wide continuation width 0");
+    fails = fails + check(r.verify_invariants(), "wide pair invariants hold");
+
+    // ---- grapheme pool ----------------------------------------------------------
+    var p: grid.Grid = grid.Grid.new(4, 2);
+    const pid: u32 = grid.pool_intern(^p.pool, "é");
+    const pid2: u32 = grid.pool_intern(^p.pool, "é");
+    fails = fails + check(pid == pid2, "intern dedup");
+    fails = fails + check(grid.pool_len(^p.pool) == 1, "pool len after dedup");
+    p.set_lanes(0, 0, cm.pack_cell_a(pid, cm.ATTR_NONE, 1), cm.BLANK_B);
+    var t0: text.String = p.cell_text(0, 0);
+    fails = fails + check(str_eq(t0.as_str(), "é"), "pooled cell_text");
+    fails = fails + check(p.cell_width(0, 0) == 1, "pooled cell width 1");
+    var ps: text.String = grid.pool_str(^p.pool, 0);
+    fails = fails + check(str_eq(ps.as_str(), "é"), "pool_str");
+    // a stale pooled index (>= pool_len) renders as '?'
+    p.set_lanes(1, 0, cm.pack_cell_a(0x8000_0000 | 5, cm.ATTR_NONE, 1), cm.BLANK_B);
+    var t1: text.String = p.cell_text(1, 0);
+    fails = fails + check(str_eq(t1.as_str(), "?"), "stale pooled renders '?'");
+    fails = fails + check(p.verify_invariants(), "pool grid invariants");
+
+    // ---- inline glyph cell_text -------------------------------------------------
+    var q: grid.Grid = grid.Grid.new(4, 1);
+    q.put_char(0, 0, 65, cm.default_style());
+    var qi: text.String = q.cell_text(0, 0);
+    fails = fails + check(str_eq(qi.as_str(), "A"), "inline cell_text");
+
+    // ---- resize: retain overlap, blank split wide glyph, invalidate front -------
+    var rz: grid.Grid = grid.Grid.new(6, 2);
+    rz.set_lanes(0, 0, cm.pack_cell_a(65, cm.ATTR_NONE, 1), cm.BLANK_B);   // 'A'
+    rz.set_lanes(5, 0, cm.pack_cell_a(66, cm.ATTR_NONE, 1), cm.BLANK_B);   // 'B' (last col)
+    rz.set_lanes(0, 1, cm.pack_cell_a(67, cm.ATTR_NONE, 1), cm.BLANK_B);   // 'C'
+    rz.resize(4, 3);
+    fails = fails + check(rz.w == 4 && rz.h == 3, "resize dims");
+    fails = fails + check(rz.get(0, 0).ch == 65, "resize retains (0,0)");
+    fails = fails + check(rz.get(0, 1).ch == 67, "resize retains (0,1)");
+    fails = fails + check(rz.get(3, 2).ch == 32, "resize new row blank");
+    fails = fails + check(rz.verify_invariants(), "resize invariants");
+    // wide glyph split by a narrower right edge is blanked
+    var wz: grid.Grid = grid.Grid.new(6, 1);
+    wz.set_lanes(4, 0, cm.pack_cell_a(0x20000, cm.ATTR_NONE, 2), cm.BLANK_B);
+    wz.set_lanes(5, 0, cm.pack_cell_a(0, cm.ATTR_NONE, 0), cm.BLANK_B);
+    fails = fails + check(wz.verify_invariants(), "pre-resize wide invariants");
+    wz.resize(5, 1);
+    fails = fails + check(wz.cell(4, 0).a == cm.BLANK_A, "split wide glyph blanked");
+    fails = fails + check(wz.verify_invariants(), "post-resize wide invariants");
+
+    // ---- damage tracking ---------------------------------------------------------
+    var d: grid.Grid = grid.Grid.new(4, 2);
+    fails = fails + check(!d.has_damage(), "fresh grid has no damage");
+    d.set(0, 0, 65, 0, 0, 0);
+    fails = fails + check(d.has_damage(), "set marks damage");
+    fails = fails + check(d.is_row_damaged(0), "row 0 damaged");
+    fails = fails + check(!d.is_row_damaged(1), "row 1 not damaged");
+    fails = fails + check(d.settle_damage() == 1, "settle counts changed row");
+    d.commit();
+    fails = fails + check(!d.has_damage(), "commit clears damage");
+    fails = fails + check(!d.row_differs(0), "row 0 matches after commit");
+    fails = fails + check(d.verify_damage(), "verify_damage after commit");
+
+    // ---- clip stack ---------------------------------------------------------------
+    var cl: grid.Grid = grid.Grid.new(10, 10);
+    fails = fails + check(cl.clip_rect().x == 0 && cl.clip_rect().w == 10, "initial clip full");
+    cl.push_clip(area.Area.new(2, 2, 4, 4));
+    fails = fails + check(cl.clip_rect().x == 2 && cl.clip_rect().w == 4, "push_clip narrows");
+    cl.pop_clip();
+    fails = fails + check(cl.clip_rect().w == 10, "pop_clip restores");
+
+    // ---- links --------------------------------------------------------------------
+    var lk: grid.Grid = grid.Grid.new(8, 1);
+    const slot: u64 = lk.link_slot("http://x");
+    fails = fails + check(slot == 1, "link_slot allocates slot 1");
+    fails = fails + check(lk.link_slot("http://x") == 1, "link_slot dedups");
+    lk.set_link(0, 0, 3, slot);
+    fails = fails + check(grid.cell_link(lk.cell(0, 0).a) == 1, "set_link stamps flags");
+    fails = fails + check(grid.cell_link(lk.cell(3, 0).a) == 0, "set_link respects width");
+
+    // ---- put_u64 -------------------------------------------------------------------
+    var nu: grid.Grid = grid.Grid.new(10, 1);
+    const st0: cm.Style = cm.default_style();
+    const endc: u32 = nu.put_u64(0, 0, 4, 42, st0);
+    fails = fails + check(endc == 4, "put_u64 returns end col");
+    fails = fails + check(nu.get(2, 0).ch == 52, "put_u64 tens digit");
+    fails = fails + check(nu.get(3, 0).ch == 50, "put_u64 ones digit");
+    fails = fails + check(nu.get(0, 0).ch == 32, "put_u64 pads with blanks");
+
+    if fails != 0 {
+        io.println("FAIL count:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

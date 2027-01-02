@@ -1,0 +1,210 @@
+// snapshot_harness.craft - P14.5: headless snapshot (golden frame) mode.
+//
+// Pure compute: builds a small app view tree, drives a scripted message/event
+// sequence through the settle + runtime surface, renders each frame into the
+// terminal grid and dumps the painted grid as plain text between fixed marker
+// lines. No terminal fd, no pty, no clock, no environment: the same binary
+// always prints byte-identical output, which tests/test_snapshot.py compares
+// against tests/goldens/snapshots.txt.
+//
+// Determinism rules (keep them when extending):
+//   * NOW_NS is a fixed literal - no clock is ever read;
+//   * terminal size, theme, caps and RunConfig are fixed literals;
+//   * no env vars, no argv, no filesystem reads, no randomness;
+//   * frames are dumped with capture_row, which trims trailing spaces.
+//
+// Output grammar:
+//   === scenario <name> ===
+//   === frame <n> ===
+//   <one line per grid row, trailing spaces trimmed>
+//
+// Build:
+//   craft build --os-binding posix examples/tui/tests/snapshot_harness.craft \
+//       -o /tmp/snapshot_harness
+// Regenerate the golden: UPDATE_GOLDENS=1 python3 examples/tui/tests/test_snapshot.py
+
+use io = include(std/io.craft);
+use text = include(std/str.craft);
+use vec = include(std/vec.craft);
+use rt = include(../src/runtime.craft);
+use settle = include(../src/engine/settle.craft);
+use view = include(../src/view.craft);
+use leaves = include(../src/leaves.craft);
+use sty = include(../src/style.craft);
+use th = include(../src/theme.craft);
+use tok = include(../tokens/src/theme.craft);
+use sc = include(../terminal/src/subcell.craft);
+use hl = include(../src/engine/hostloop.craft);
+use slab = include(../src/engine/slab.craft);
+use esc = include(../terminal/src/escape.craft);
+
+// ---- fixed fixtures ---------------------------------------------------------------------------
+
+/// Fixed terminal geometry: small enough to read, big enough to lay out a card.
+const COLS: u16 = 30;
+const ROWS: u16 = 7;
+/// Fixed "now" for every render; no clock is ever consulted.
+const NOW_NS: u64 = 1_000;
+
+fn caps() -> hl.Caps {
+    return hl.Caps {
+        color: th.ColorDepth.Truecolor,
+        glyphs: sc.Glyphs.Octant,
+        bce: false,
+        rep: false,
+        explicit_cursor_pos: false,
+        kitty_keyboard: false,
+    };
+}
+
+fn run_cfg() -> rt.RunConfig {
+    var c: rt.RunConfig = rt.RunConfig.new();
+    c.alt_screen = true;
+    c.mouse = false;
+    c.kitty = false;
+    c.probes = false;
+    c.tick_ms = 0;
+    return c;
+}
+
+// ---- the tiny app -------------------------------------------------------------------------------
+
+/// Messages the app understands.
+pub enum Msg {
+    Inc,
+    Dec,
+    Reset,
+}
+
+/// App state: the only thing a frame's content depends on.
+struct App {
+    pub count: i32,
+}
+
+// (No `-> str` helper here: a borrowed `str` cannot be returned without a
+// source lifetime, so the state word is selected inline in `draw`.)
+
+fn card_box() -> sty.Box {
+    var b: sty.Box = sty.Box.hug();
+    b.padding = sty.Insets.xy(2, 1);
+    return b;
+}
+
+fn draw(app: ^App, v: ^view.View(Msg)) -> void {
+    const g: view.Group = v.open_col_keyed("card", card_box());
+    leaves.text(Msg, v, "SNAPSHOT", leaves.text_options());
+    var state: str = "STATE: PLUS";
+    if app.count <= 0 {
+        state = "STATE: ZERO";
+    }
+    if app.count < 0 {
+        state = "STATE: NEG";
+    }
+    leaves.text(Msg, v, state, leaves.text_options());
+    leaves.divider(Msg, v, leaves.divider_options());
+    leaves.button(Msg, v, "inc", "COUNT", Msg.Inc, leaves.button_options());
+    const _e: view.ViewErr = v.end(g);
+}
+
+/// The app's message handler: the only state transition in the harness.
+fn on_msg(app: ^App, m: Msg) -> rt.Action {
+    match m {
+        Msg.Inc => {
+            app.count = app.count + 1;
+        }
+        Msg.Dec => {
+            app.count = app.count - 1;
+        }
+        Msg.Reset => {
+            app.count = 0;
+        }
+    }
+    return rt.Action.Redraw;
+}
+
+/// Unhandled events change no state; they only ask for a redraw.
+fn on_event(app: ^App, ev: esc.Event) -> rt.Action {
+    return rt.Action.Redraw;
+}
+
+// ---- frame dumping ------------------------------------------------------------------------------
+
+/// Prints the painted grid as plain text after a fixed marker line.
+fn dump(rtm: ^rt.Runtime(Msg), marker: str) -> void {
+    io.println(marker);
+    var row: u64 = 0;
+    const rows: u64 = ROWS as u64;
+    while row < rows {
+        const line: text.String = rtm.capture_row(row);
+        io.println(line.as_str());
+        row = row + 1;
+    }
+}
+
+/// The centre cell of the first Button node in the laid-out frame, as grid
+/// coordinates. Derived from the layout (never hardcoded) so the click stays
+/// valid if the frame changes.
+fn button_center(rtm: ^rt.Runtime(Msg)) -> (u32, u32) {
+    const total: u32 = rtm.node_count() as u32;
+    var i: u32 = 0;
+    while i < total {
+        const is_button: bool = match rtm.node_kind(i) {
+            Option.Some(k) => { k == slab.NodeKind.Button }
+            Option.None => { false }
+        };
+        if is_button {
+            match rtm.node_rect_at(i) {
+                Option.Some(a) => {
+                    const cx: u32 = (a.x as u32) + ((a.w as u32) / 2);
+                    const cy: u32 = (a.y as u32) + ((a.h as u32) / 2);
+                    return (cx, cy);
+                }
+                Option.None => {}
+            }
+        }
+        i = i + 1;
+    }
+    // No button in the frame: still deterministic.
+    return (0, 0);
+}
+
+// ---- scenarios -----------------------------------------------------------------------------------
+
+/// Scenario A - a static frame: one render of the initial state, no input at
+/// all. Proves layout + paint alone are deterministic.
+fn scenario_static() -> void {
+    io.println("=== scenario static ===");
+    var runtime: rt.Runtime(Msg) = rt.Runtime(Msg).new(COLS, ROWS, tok.Theme.Dark, caps(), run_cfg());
+    var app: App = App { count: 0 };
+    const _bytes: u64 = settle.render(Msg, App, ^runtime, ^app, draw, NOW_NS);
+    dump(^runtime, "=== frame 1 ===");
+}
+
+/// Scenario B - a frame after an input event. Frame 1 is the initial render;
+/// then a left mouse press is routed through settle.dispatch_events onto the
+/// button, which dispatches Msg.Inc through on_msg and advances app state; the
+/// second dump is the post-event frame. The two dumps must differ.
+fn scenario_after_input() -> void {
+    io.println("=== scenario after_input ===");
+    var runtime: rt.Runtime(Msg) = rt.Runtime(Msg).new(COLS, ROWS, tok.Theme.Dark, caps(), run_cfg());
+    var app: App = App { count: 0 };
+
+    const _first: u64 = settle.render(Msg, App, ^runtime, ^app, draw, NOW_NS);
+    dump(^runtime, "=== frame 1 ===");
+
+    var events: vec.Vec(esc.Event) = vec.Vec(esc.Event).new();
+    const hit: (u32, u32) = button_center(^runtime);
+    events.push(esc.Event.Mouse(esc.MOUSE_PRESS, 0, hit.0, hit.1, 0, 0, 0));
+    const _done: bool = settle.dispatch_events(
+        Msg, App, ^runtime, ^app, &events, NOW_NS, draw, on_msg, on_event
+    );
+
+    const _second: u64 = settle.render(Msg, App, ^runtime, ^app, draw, NOW_NS);
+    dump(^runtime, "=== frame 2 ===");
+}
+
+fn main() -> i32 {
+    scenario_static();
+    scenario_after_input();
+    return 0;
+}

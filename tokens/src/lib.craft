@@ -1,0 +1,17 @@
+// lib.craft — root of the `tokens` package (port of Upstream's pkg/ui/tokens).
+//
+// Foundational terminal-UI tokens shared by `terminal` and `tui`. Consumers
+// include the specific submodule they need, e.g.
+//   use color = include(<...>/packages/tokens/src/cell_bits.craft);
+
+use _cell_bits = include(./cell_bits.craft);
+use _keys = include(./keys.craft);
+use _pt64 = include(./pt64.craft);
+use _area = include(./area.craft);
+use _theme = include(./theme.craft);
+use _kitty = include(./kitty.craft);
+use _spec = include(./spec.craft);
+use _measure = include(./measure.craft);
+use _text = include(./text.craft);
+use _bidi = include(./bidi.craft);
+use _rich_text = include(./rich_text.craft);

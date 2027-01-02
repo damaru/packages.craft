@@ -1,0 +1,185 @@
+// p5_scratch.craft — P5.1 demo: the rasterizer scratch model (`PaintScratch`),
+// saturating geometry/clip helpers, and rich-span flattening.
+//
+// Simulates several "frames" of the sweep-line span flattener: attach spans and
+// flatten into a reused `PaintScratch`, read the resulting style runs, reset
+// (clear), and reattach — asserting the warm-frame reuse invariant (capacity is
+// retained across clear, so a warm rebuild does not reallocate), the empty /
+// sentinel states, `span_at` over both sorted-disjoint and flattened runs,
+// `spans_sorted_disjoint`, and the geometry/clip helpers. Prints PASS and exits
+// 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use vec = include(std/vec.craft);
+use scratch = include(../src/engine/scratch.craft);
+use slab = include(../src/engine/slab.craft);
+use area = include(../tokens/src/area.craft);
+
+// Labelled check: prints FAIL with the description when `ok` is false.
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+
+    // ---- geometry / clip helpers -------------------------------------------------
+    // Fully inside the clip.
+    fails = fails + check(
+        scratch.has_visible_area(0, 0, 5, 3, area.Area.new(0, 0, 10, 10), 80, 24),
+        "has_visible_area inside",
+    );
+    // Entirely to the right of the clip -> no overlap.
+    fails = fails + check(
+        !scratch.has_visible_area(100, 0, 5, 3, area.Area.new(0, 0, 10, 10), 80, 24),
+        "has_visible_area disjoint",
+    );
+    // Zero width -> never visible.
+    fails = fails + check(
+        !scratch.has_visible_area(0, 0, 0, 3, area.Area.new(0, 0, 10, 10), 80, 24),
+        "has_visible_area zero width",
+    );
+    // Empty clip -> never visible.
+    fails = fails + check(
+        !scratch.has_visible_area(0, 0, 5, 3, area.Area.zero(), 80, 24),
+        "has_visible_area empty clip",
+    );
+    // Partial overlap on the left edge.
+    fails = fails + check(
+        scratch.has_visible_area(-2, 0, 5, 3, area.Area.new(0, 0, 10, 10), 80, 24),
+        "has_visible_area left overlap",
+    );
+
+    // shifted_clip: rect clipped to a visible region.
+    const sc1: area.Area = scratch.shifted_clip(-2, 0, 10, 5, area.Area.new(0, 0, 20, 20));
+    fails = fails + check(sc1.x == 0 && sc1.y == 0 && sc1.w == 8 && sc1.h == 5, "shifted_clip left clamp");
+    // Fully outside -> empty.
+    const sc2: area.Area = scratch.shifted_clip(100, 100, 5, 5, area.Area.new(0, 0, 20, 20));
+    fails = fails + check(area.Area.is_empty(sc2), "shifted_clip outside empty");
+
+    // clipped_area: rect clipped to the viewport.
+    const ca1: area.Area = scratch.clipped_area(-5, -5, 100, 100, 80, 24);
+    fails = fails + check(ca1.x == 0 && ca1.y == 0 && ca1.w == 80 && ca1.h == 24, "clipped_area viewport clamp");
+    const ca2: area.Area = scratch.clipped_area(10, 10, 5, 5, 80, 24);
+    fails = fails + check(ca2.x == 10 && ca2.y == 10 && ca2.w == 5 && ca2.h == 5, "clipped_area interior");
+    const ca3: area.Area = scratch.clipped_area(200, 200, 5, 5, 80, 24);
+    fails = fails + check(area.Area.is_empty(ca3), "clipped_area outside empty");
+
+    // ---- spans_sorted_disjoint ---------------------------------------------------
+    var dsort: slab.Decl = slab.Decl.new(16);
+    dsort.spans.push(slab.RichSpan { off: 0, len: 3, fg: 1, bg: 0 });
+    dsort.spans.push(slab.RichSpan { off: 3, fg: 0, bg: 0, len: 3 });
+    dsort.spans.push(slab.RichSpan { off: 6, len: 2, fg: 0, bg: 0 });
+    fails = fails + check(scratch.spans_sorted_disjoint(&dsort, 0, 3), "spans_sorted_disjoint true");
+    var dov: slab.Decl = slab.Decl.new(16);
+    dov.spans.push(slab.RichSpan { off: 0, len: 5, fg: 1, bg: 0 });
+    dov.spans.push(slab.RichSpan { off: 2, len: 3, fg: 2, bg: 0 });
+    fails = fails + check(!scratch.spans_sorted_disjoint(&dov, 0, 2), "spans_sorted_disjoint overlap");
+
+    // ---- PaintScratch flatten: single span --------------------------------------
+    var sc: scratch.PaintScratch = scratch.PaintScratch.new();
+    var d1: slab.Decl = slab.Decl.new(16);
+    d1.spans.push(slab.RichSpan { off: 0, len: 4, fg: 7, bg: 0 });
+    d1.span_attr.push(0);
+    scratch.flatten_spans_into_scratch(&d1.spans, &d1.span_attr, 0, 1, 0, 4, 0, 0, 0, ^sc);
+    fails = fails + check(sc.run_start.len() == 1, "single span run count");
+    fails = fails + check(sc.run_start.get(0) == 0 && sc.run_end.get(0) == 4, "single span run bounds");
+    fails = fails + check(sc.run_fg.get(0) == 7 && sc.run_bg.get(0) == 0 && sc.run_attr.get(0) == 0, "single span run style");
+
+    // ---- warm-frame reuse: clear then re-flatten, capacity retained -------------
+    const run_cap_before: usize = sc.run_start.capacity();
+    const ev_cap_before: usize = sc.ev_pos.capacity();
+    sc.clear();
+    fails = fails + check(sc.run_start.len() == 0 && sc.run_fg.len() == 0, "clear empties runs");
+    fails = fails + check(sc.run_start.capacity() == run_cap_before, "clear retains run capacity");
+    fails = fails + check(sc.ev_pos.capacity() == ev_cap_before, "clear retains event capacity");
+    // Re-attach the same frame; results must match and capacity must not grow.
+    scratch.flatten_spans_into_scratch(&d1.spans, &d1.span_attr, 0, 1, 0, 4, 0, 0, 0, ^sc);
+    fails = fails + check(sc.run_start.len() == 1 && sc.run_fg.get(0) == 7, "reflatten same result");
+    fails = fails + check(sc.run_start.capacity() == run_cap_before, "warm reflatten no realloc");
+
+    // ---- PaintScratch flatten: overlapping spans (sweep line) -------------------
+    // A=[0,4) fg=1, B=[2,6) fg=2 over [0,6). Expected runs: [0,2) fg=1, [2,6) fg=2.
+    var d2: slab.Decl = slab.Decl.new(16);
+    d2.spans.push(slab.RichSpan { off: 0, len: 4, fg: 1, bg: 0 });
+    d2.spans.push(slab.RichSpan { off: 2, len: 4, fg: 2, bg: 0 });
+    d2.span_attr.push(0);
+    d2.span_attr.push(0);
+    scratch.flatten_spans_into_scratch(&d2.spans, &d2.span_attr, 0, 2, 0, 6, 0, 0, 0, ^sc);
+    fails = fails + check(sc.run_start.len() == 2, "overlap run count");
+    if sc.run_start.len() == 2 {
+        fails = fails + check(sc.run_start.get(0) == 0 && sc.run_end.get(0) == 2 && sc.run_fg.get(0) == 1, "overlap run 0");
+        fails = fails + check(sc.run_start.get(1) == 2 && sc.run_end.get(1) == 6 && sc.run_fg.get(1) == 2, "overlap run 1");
+    }
+
+    // ---- span_at over sorted-disjoint spans -------------------------------------
+    // d2 spans are [0,4) fg=1 and [2,6) fg=2 — overlapping, so use sorted path on a
+    // disjoint Decl instead.
+    var d3: slab.Decl = slab.Decl.new(16);
+    d3.spans.push(slab.RichSpan { off: 0, len: 3, fg: 7, bg: 0 });
+    d3.spans.push(slab.RichSpan { off: 3, len: 3, fg: 0, bg: 9 });
+    d3.span_attr.push(0);
+    d3.span_attr.push(0);
+    const (f0, b0, a0, n0, c0): (u32, u32, u16, u64, u64) =
+        scratch.span_at(&d3, &sc, true, 2, 0, 6, 0, 0, 0, 0);
+    fails = fails + check(f0 == 7 && b0 == 0 && a0 == 0 && n0 == 3, "span_at disjoint rel=0");
+    const (f1, b1, _a1, n1, _c1): (u32, u32, u16, u64, u64) =
+        scratch.span_at(&d3, &sc, true, 2, 3, 6, 0, 0, 0, 0);
+    fails = fails + check(f1 == 0 && b1 == 9 && n1 == 6, "span_at disjoint rel=3");
+    // rel inside the second span [3,6): fg falls back to base (span fg=0).
+    const (f2, _b2, _a2, _n2, _c2): (u32, u32, u16, u64, u64) =
+        scratch.span_at(&d3, &sc, true, 2, 4, 6, 0, 0, 0, 0);
+    fails = fails + check(f2 == 0, "span_at disjoint rel=4");
+    // Past the end -> base style.
+    const (f3, _b3, _a3, n3, _c3): (u32, u32, u16, u64, u64) =
+        scratch.span_at(&d3, &sc, true, 2, 99, 6, 0, 0, 0, 0);
+    fails = fails + check(f3 == 0 && n3 == 6, "span_at past end base");
+
+    // ---- span_at over flattened sweep-line runs ---------------------------------
+    // Reuse d2's scratch (runs [0,2) fg=1, [2,6) fg=2).
+    scratch.flatten_spans_into_scratch(&d2.spans, &d2.span_attr, 0, 2, 0, 6, 0, 0, 0, ^sc);
+    const (sf0, _sb0, _sa0, sn0, _sc0): (u32, u32, u16, u64, u64) =
+        scratch.span_at(&d2, &sc, false, 2, 0, 6, 0, 0, 0, 0);
+    fails = fails + check(sf0 == 1 && sn0 == 2, "span_at sweep run0");
+    const (sf1, _sb1, _sa1, sn1, _sc1): (u32, u32, u16, u64, u64) =
+        scratch.span_at(&d2, &sc, false, 2, 3, 6, 0, 0, 0, 0);
+    fails = fails + check(sf1 == 2 && sn1 == 6, "span_at sweep run1");
+    const (sf2, _sb2, _sa2, sn2, _sc2): (u32, u32, u16, u64, u64) =
+        scratch.span_at(&d2, &sc, false, 2, 100, 6, 0, 0, 0, 0);
+    fails = fails + check(sf2 == 0 && sn2 == 6, "span_at sweep past end base");
+
+    // ---- empty / sentinel states --------------------------------------------------
+    // lo >= hi -> no runs.
+    scratch.flatten_spans_into_scratch(&d2.spans, &d2.span_attr, 0, 2, 5, 5, 0, 0, 0, ^sc);
+    fails = fails + check(sc.run_start.len() == 0, "empty range lo==hi no runs");
+    // Span entirely outside [lo, hi) -> no runs.
+    scratch.flatten_spans_into_scratch(&d2.spans, &d2.span_attr, 0, 2, 100, 104, 0, 0, 0, ^sc);
+    fails = fails + check(sc.run_start.len() == 0, "out-of-range span no runs");
+    // Empty span list -> no runs.
+    var d4: slab.Decl = slab.Decl.new(4);
+    scratch.flatten_spans_into_scratch(&d4.spans, &d4.span_attr, 0, 0, 0, 10, 0, 0, 0, ^sc);
+    fails = fails + check(sc.run_start.len() == 0, "empty span list no runs");
+
+    // ---- flatten_spans_append ----------------------------------------------------
+    var out_spans: vec.Vec(slab.RichSpan) = vec.Vec(slab.RichSpan).new();
+    var out_attrs: vec.Vec(u16) = vec.Vec(u16).new();
+    const appended: u64 = scratch.flatten_spans_append(&d2.spans, &d2.span_attr, 0, 6, ^sc, ^out_spans, ^out_attrs);
+    fails = fails + check(appended == 2, "flatten_spans_append count");
+    fails = fails + check(out_spans.len() == 2 && out_attrs.len() == 2, "flatten_spans_append lens");
+    if out_spans.len() == 2 {
+        fails = fails + check(out_spans.get(0).off == 0 && out_spans.get(0).len == 2 && out_spans.get(0).fg == 1, "append run 0");
+        fails = fails + check(out_spans.get(1).off == 2 && out_spans.get(1).len == 4 && out_spans.get(1).fg == 2, "append run 1");
+    }
+
+    // ---- verdict ------------------------------------------------------------------
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

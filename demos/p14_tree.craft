@@ -1,0 +1,551 @@
+// p14_tree.craft — P14.2 demo: the tree widget on the vlist/Fenwick substrate.
+//
+// Drives examples/tui/src/kit/tree.craft headlessly. That module ports the
+// Claw `tea` plugin tree component (../claw/plugins/tea/tea_tree.c):
+//
+//   * tea_tree.c flatten/tree_rebuild -> tree.Tree.rebuild (flat rows riding
+//     vlist.VList, one height-1 Fenwick row per visible node)
+//   * tea_tree.c tree_update keys     -> tree.Tree.handle_key (TreeMsg)
+//   * tea_tree.c tree_view lines      -> tree.tree_row_text / tree.tree_rows
+//
+// Every expectation is hand-computed from tea's semantics and from the
+// src/kit/tree.craft docs. The sample tree (ids in insertion order):
+//
+//   root(0) [expanded]
+//   ├── alpha(1) [collapsed]
+//   │   ├── alpha1(2)
+//   │   └── alpha2(3)
+//   ├── beta(4) [expanded]
+//   │   ├── beta1(5)
+//   │   └── beta2(6) [collapsed]
+//   │       └── beta2a(7)
+//   └── gamma(8)
+//
+// With root+beta expanded the flat list is
+// [0, 1, 4, 5, 6, 8] — root, alpha, beta, beta1, beta2, gamma (alpha's and
+// beta2's children stay hidden while they are collapsed).
+//
+// Prints PASS and exits 0, or FAIL lines and a non-zero status.
+
+use io = include(std/io.craft);
+use text = include(std/str.craft);
+use view = include(../src/view.craft);
+use tree = include(../src/kit/tree.craft);
+use vlist = include(../src/vlist.craft);
+use slab = include(../src/engine/slab.craft);
+use theme = include(../src/theme.craft);
+use nid = include(../src/id.craft);
+use esc = include(../terminal/src/escape.craft);
+use keys = include(../tokens/src/keys.craft);
+
+pub enum Msg {
+    Tick,
+}
+
+// ---- helpers ------------------------------------------------------------------------------
+
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn check_u64(got: u64, want: u64, label: str) -> u32 {
+    if got != want {
+        io.println("FAIL:", label, "(got", got, "want", want, ")");
+        return 1;
+    }
+    return 0;
+}
+
+fn check_i64(got: i64, want: i64, label: str) -> u32 {
+    if got != want {
+        io.println("FAIL:", label, "(got", got, "want", want, ")");
+        return 1;
+    }
+    return 0;
+}
+
+fn check_str(got: str, want: str, label: str) -> u32 {
+    if got != want {
+        io.println("FAIL:", label, "(got", got, "want", want, ")");
+        return 1;
+    }
+    return 0;
+}
+
+fn check_window(t: ref(tree.Tree), want_first: u64, want_end: u64, label: str) -> u32 {
+    const w: (u64, u64) = t.window();
+    var f: u32 = 0;
+    f = f + check_u64(w.0, want_first, label);
+    f = f + check_u64(w.1, want_end, label);
+    return f;
+}
+
+fn check_kind(v: ^view.View(Msg), node: u32, want: slab.NodeKind, label: str) -> u32 {
+    const got: slab.NodeKind = v.decl.kind.get(node as usize);
+    if got != want {
+        io.println("FAIL:", label, "(got", kind_name(got), ")");
+        return 1;
+    }
+    return 0;
+}
+
+fn leaf_text(v: ^view.View(Msg), node: u32) -> str {
+    const off: usize = v.decl.text_off.get(node as usize) as usize;
+    const len: usize = v.decl.text_len.get(node as usize) as usize;
+    return v.decl.text.as_str()[off..off + len];
+}
+
+fn key_ev(code: u32) -> esc.Event {
+    return esc.Event.Key(code, 0, esc.KEY_PRESS, code, Option.None);
+}
+
+fn rel_ev(code: u32) -> esc.Event {
+    return esc.Event.Key(code, 0, esc.KEY_RELEASE, code, Option.None);
+}
+
+fn fresh(cols: u16, rows: u16) -> view.View(Msg) {
+    return view.View(Msg).new(64, cols, rows, theme.Theme.dark(theme.ColorDepth.Truecolor));
+}
+
+fn kind_name(k: slab.NodeKind) -> str(static) {
+    match k {
+        slab.NodeKind.Row => {
+            return "Row";
+        },
+        slab.NodeKind.Col => {
+            return "Col";
+        },
+        slab.NodeKind.Text => {
+            return "Text";
+        },
+        _ => {
+            return "Node";
+        },
+    }
+}
+
+fn dump(v: ^view.View(Msg), node: u32, depth: u32) {
+    io.print("  ");
+    io.println(kind_name(v.decl.kind.get(node as usize)));
+    var c: u32 = v.decl.first_child.get(node as usize);
+    while c != slab.NO_NODE {
+        dump(v, c, depth + 1);
+        c = v.decl.next_sibling.get(c as usize);
+    }
+}
+
+
+fn msg_kind(m: tree.TreeMsg) -> u64 {
+    match m {
+        tree.TreeMsg.None => {
+            return 0;
+        },
+        tree.TreeMsg.Moved => {
+            return 1;
+        },
+        tree.TreeMsg.Expanded(_) => {
+            return 2;
+        },
+        tree.TreeMsg.Collapsed(_) => {
+            return 3;
+        },
+        tree.TreeMsg.Activated(_) => {
+            return 4;
+        },
+    }
+}
+
+fn msg_payload(m: tree.TreeMsg) -> u64 {
+    match m {
+        tree.TreeMsg.Expanded(id) => {
+            return id;
+        },
+        tree.TreeMsg.Collapsed(id) => {
+            return id;
+        },
+        tree.TreeMsg.Activated(id) => {
+            return id;
+        },
+        _ => {
+            return 0;
+        },
+    }
+}
+
+fn check_msg(m: tree.TreeMsg, want_kind: u64, want_payload: u64, label: str) -> u32 {
+    var f: u32 = 0;
+    f = f + check_u64(msg_kind(m), want_kind, label);
+    if want_kind >= 2 {
+        f = f + check_u64(msg_payload(m), want_payload, label);
+    }
+    return f;
+}
+
+// ---- the sample tree -------------------------------------------------------------------------
+
+// ids: root=0 alpha=1 alpha1=2 alpha2=3 beta=4 beta1=5 beta2=6 beta2a=7
+// gamma=8. root and beta start expanded; alpha and beta2 start collapsed.
+fn sample_tree() -> tree.Tree {
+    var t: tree.Tree = tree.tree();
+    const root: u64 = t.add(tree.NO_PARENT, "root");
+    const alpha: u64 = t.add(root, "alpha");
+    const _a1: u64 = t.add(alpha, "alpha1");
+    const _a2: u64 = t.add(alpha, "alpha2");
+    const beta: u64 = t.add(root, "beta");
+    const _b1: u64 = t.add(beta, "beta1");
+    const _b2: u64 = t.add(beta, "beta2");
+    const _b2a: u64 = t.add(6, "beta2a");
+    const _g: u64 = t.add(root, "gamma");
+    const _e1: bool = t.expand(root);
+    const _e2: bool = t.expand(beta);
+    return t;
+}
+
+// ---- 1. flattened order, expand/collapse -------------------------------------------------------
+
+fn case_flat_order() -> u32 {
+    var fails: u32 = 0;
+    var t: tree.Tree = sample_tree();
+    // root+beta expanded: [root, alpha, beta, beta1, beta2, gamma].
+    const want: [6]u64 = [0, 1, 4, 5, 6, 8];
+    fails = fails + check_u64(t.row_count(), 6, "flat: row count");
+    fails = fails + check_u64(t.rows.len(), 6, "flat: fenwick len");
+    fails = fails + check_i64(t.rows.total_rows(), 6, "flat: fenwick total");
+    var i: usize = 0;
+    while i < 6 {
+        fails = fails + check_u64(t.flat.get(i), want[i], "flat: order");
+        i = i + 1;
+    }
+    // unit row heights: top(i) == i.
+    i = 0;
+    while i < 6 {
+        fails = fails + check_i64(t.rows.top(i as u64), i as i64, "flat: top");
+        i = i + 1;
+    }
+    // depths and child lists (insertion order kept, no sorting).
+    fails = fails + check_u64(t.nodes.get_ref(0).depth, 0, "flat: root depth");
+    fails = fails + check_u64(t.nodes.get_ref(1).depth, 1, "flat: alpha depth");
+    fails = fails + check_u64(t.nodes.get_ref(5).depth, 2, "flat: beta1 depth");
+    fails = fails + check_u64(t.nodes.get_ref(0).children.len() as u64, 3, "flat: root kids");
+    fails = fails + check_u64(t.nodes.get_ref(0).children.get(1), 4, "flat: root kid 1");
+    fails = fails + check_u64(t.nodes.get_ref(1).children.get(0), 2, "flat: alpha kid 0");
+    // Right/`l` on the cursor row expands; Left/`h` collapses (tea's keys).
+    fails = fails + check(t.move_to(1), "flat: move to alpha");
+    match t.handle_key(key_ev(keys.KEY_RIGHT)) {
+        tree.TreeMsg.Expanded(id) => {
+            fails = fails + check(id == 1, "flat: right expands alpha");
+        },
+        _ => {
+            fails = fails + check(false, "flat: right expands alpha");
+        },
+    }
+    const expanded: [8]u64 = [0, 1, 2, 3, 4, 5, 6, 8];
+    fails = fails + check_u64(t.row_count(), 8, "flat: 8 rows after alpha open");
+    i = 0;
+    while i < 8 {
+        fails = fails + check_u64(t.flat.get(i), expanded[i], "flat: expanded order");
+        i = i + 1;
+    }
+    match t.handle_key(key_ev(keys.KEY_LEFT)) {
+        tree.TreeMsg.Collapsed(id) => {
+            fails = fails + check(id == 1, "flat: left collapses alpha");
+        },
+        _ => {
+            fails = fails + check(false, "flat: left collapses alpha");
+        },
+    }
+    fails = fails + check_u64(t.row_count(), 6, "flat: 6 rows after alpha closed");
+    // beta2 opens through the method API (tea's `open`), on the cursor row.
+    fails = fails + check(t.move_to(4), "flat: cursor to beta2");
+    fails = fails + check(t.open(), "flat: open beta2");
+    fails = fails + check_u64(t.row_count(), 7, "flat: 7 rows after beta2 open");
+    match t.node_at(5) {
+        Some(id) => {
+            fails = fails + check(id == 7, "flat: beta2a at row 5");
+        },
+        None => {
+            fails = fails + check(false, "flat: beta2a row missing");
+        },
+    }
+    fails = fails + check(t.close(), "flat: close beta2");
+    fails = fails + check_u64(t.row_count(), 6, "flat: 6 rows after beta2 close");
+    // the root collapses to a single row and back.
+    fails = fails + check(t.move_to(0), "flat: cursor to root");
+    fails = fails + check(t.close(), "flat: close root");
+    fails = fails + check_u64(t.row_count(), 1, "flat: root alone");
+    fails = fails + check(t.toggle(), "flat: toggle root open");
+    fails = fails + check_u64(t.row_count(), 6, "flat: 6 rows after toggle");
+    // a leaf never changes (tea's `c->n` guard).
+    fails = fails + check(t.move_to(3), "flat: cursor to beta1");
+    fails = fails + check(!t.toggle(), "flat: leaf toggle is a no-op");
+    // set_size mirrors tea's setSize and returns the cursor.
+    const cur: u64 = t.set_size(40, 1);
+    fails = fails + check_u64(cur, 3, "flat: set_size keeps cursor");
+    fails = fails + check_u64(t.viewport_rows(), 1, "flat: height 1 with help is 1 row");
+    const cur2: u64 = t.set_size(0, 0);
+    fails = fails + check_u64(t.width, 1, "flat: width clamps to 1");
+    fails = fails + check_u64(t.height, 1, "flat: height clamps to 1");
+    fails = fails + check_u64(cur2, 3, "flat: set_size keeps the cursor");
+    return fails;
+}
+
+// ---- 2. cursor movement and Fenwick windows ------------------------------------------------------
+
+fn case_cursor_windows() -> u32 {
+    var fails: u32 = 0;
+    var t: tree.Tree = sample_tree();
+    // 6 rows; a 4-row frame with the help line shows 3.
+    const cur: u64 = t.set_size(40, 4);
+    fails = fails + check(cur == 0, "win: set_size returns the cursor");
+    fails = fails + check_u64(t.viewport_rows(), 3, "win: viewport rows");
+    fails = fails + check_window(&t, 0, 3, "win: initial window");
+    // down steps the cursor; the offset follows tea's fixups only when the
+    // cursor leaves the window.
+    fails = fails + check(t.move(1) && t.cursor == 1, "win: down to 1");
+    fails = fails + check_window(&t, 0, 3, "win: still windowed at 1");
+    fails = fails + check(t.move(1) && t.cursor == 2, "win: down to 2");
+    fails = fails + check_window(&t, 0, 3, "win: still windowed at 2");
+    fails = fails + check(t.move(1) && t.cursor == 3, "win: down to 3");
+    // 3 >= 0 + 3 -> offset = 3 - 3 + 1 = 1.
+    fails = fails + check_u64(t.offset, 1, "win: offset scrolled");
+    fails = fails + check_window(&t, 1, 4, "win: window after scroll");
+    // direct visible_range agrees with the window helper.
+    const wr: vlist.VisibleRange = t.rows.visible_range(3, 0);
+    fails = fails + check_u64(wr.first, 1, "vr: first");
+    fails = fails + check_u64(wr.end, 4, "win: vr end");
+    fails = fails + check_i64(wr.offset_y, 1, "vr: offset_y");
+    fails = fails + check_i64(wr.total_rows, 6, "vr: total_rows");
+    fails = fails + check(!wr.at_bottom, "win: not at bottom");
+    // one more down slides the window; the next pins it at the bottom.
+    fails = fails + check(t.move(1) && t.cursor == 4, "win: down to 4");
+    fails = fails + check_u64(t.offset, 2, "win: offset slid to 2");
+    fails = fails + check_window(&t, 2, 5, "win: middle window");
+    fails = fails + check(t.move(1) && t.cursor == 5, "win: down to 5");
+    fails = fails + check_u64(t.offset, 3, "win: offset clamped to max");
+    fails = fails + check_window(&t, 3, 6, "win: bottom window");
+    // the cursor stops at the last row; up steps back inside.
+    fails = fails + check(!t.move(1), "win: down at the end is a no-op");
+    fails = fails + check(t.move(0 - 1) && t.cursor == 4, "win: up to 4");
+    // home/end re-window at the ends.
+    fails = fails + check(t.goto_first() && t.cursor == 0, "win: home");
+    fails = fails + check_u64(t.offset, 0, "win: offset back to 0");
+    fails = fails + check_window(&t, 0, 3, "win: top window");
+    fails = fails + check(t.goto_last() && t.cursor == 5, "win: end");
+    fails = fails + check_u64(t.offset, 3, "win: offset at max");
+    // page keys step a viewport (3 rows here).
+    fails = fails + check(t.move_to(0), "win: cursor to 0");
+    fails = fails + check_msg(t.handle_key(key_ev(keys.KEY_PAGE_DOWN)), 1, 0, "win: pgdn");
+    fails = fails + check_u64(t.cursor, 3, "win: pgdn lands on 3");
+    fails = fails + check_window(&t, 1, 4, "win: window after pgdn");
+    fails = fails + check(msg_kind(t.handle_key(key_ev(keys.KEY_LEFT))) == 0, "win: left ignored");
+    fails = fails + check(msg_kind(t.handle_key(key_ev(98))) == 1, "win: b page up");
+    fails = fails + check_u64(t.cursor, 0, "win: b lands on 0");
+    // seek/top sanity over the Fenwick substrate.
+    const s0: vlist.Seek = t.rows.seek(0);
+    fails = fails + check_u64(s0.row, 0, "seek: y=0 row");
+    fails = fails + check_i64(s0.top, 0, "seek: y=0 top");
+    const s2: vlist.Seek = t.rows.seek(2);
+    fails = fails + check_u64(s2.row, 2, "seek: y=2 row");
+    fails = fails + check_i64(s2.top, 2, "seek: y=2 top");
+    const s6: vlist.Seek = t.rows.seek(6);
+    fails = fails + check_u64(s6.row, 6, "seek: y=total row");
+    fails = fails + check_i64(s6.top, 6, "seek: y=total top");
+    return fails;
+}
+
+// ---- 3. focusable gate, activation, selection ---------------------------------------------------
+
+fn case_focus_activate() -> u32 {
+    var fails: u32 = 0;
+    var t: tree.Tree = sample_tree();
+    // open alpha so alpha2 (id 3) is a visible row.
+    fails = fails + check(t.expand(1), "focus: expand alpha");
+    // flat = [root, alpha, alpha1, alpha2, beta, beta1, beta2, gamma] (8 rows)
+    fails = fails + check_u64(t.row_count(), 8, "focus: 8 rows");
+    // alpha2 is not focusable: Down from alpha1 lands on beta, skipping it.
+    const nm: mut(_, tree.TreeNode) = t.nodes.get_mut(3);
+    nm.focusable = false;
+    fails = fails + check(t.move_to(2), "focus: cursor to alpha1");
+    fails = fails + check(t.move(1) && t.cursor == 4, "focus: down skips alpha2");
+    fails = fails + check_u64(t.cursor, 4, "focus: landed on beta");
+    // ... and Up from beta skips back over it too.
+    fails = fails + check(t.move(0 - 1) && t.cursor == 2, "focus: up skips alpha2");
+    // move_to ignores the gate (programmatic placement).
+    fails = fails + check(t.move_to(3), "focus: move_to lands on alpha2");
+    fails = fails + check_u64(t.cursor, 3, "focus: cursor on alpha2");
+    // Enter activates the cursor node and commits the selection.
+    match t.handle_key(key_ev(keys.KEY_ENTER)) {
+        tree.TreeMsg.Activated(id) => {
+            fails = fails + check(id == 3, "focus: activated alpha2");
+        },
+        _ => {
+            fails = fails + check(false, "focus: enter did not activate");
+        },
+    }
+    fails = fails + check_u64(t.selected, 3, "focus: selection committed");
+    // select moves the committed row and clamps.
+    fails = fails + check(t.select(5), "focus: select 5");
+    fails = fails + check(!t.select(5), "focus: re-select is a no-op");
+    fails = fails + check(t.select(99), "focus: select clamps");
+    fails = fails + check_u64(t.selected, 7, "focus: clamped to last row");
+    match t.selected_node() {
+        Some(id) => {
+            fails = fails + check(id == 8, "focus: selected node is gamma");
+        },
+        None => {
+            fails = fails + check(false, "focus: selected node missing");
+        },
+    }
+    // cursor_label reads the label under the cursor (tea's `selected`).
+    fails = fails + check(t.move_to(1), "focus: cursor to alpha");
+    fails = fails + check_str(t.cursor_label(), "alpha", "focus: cursor label");
+    // an empty tree refuses everything.
+    t.clear();
+    fails = fails + check_u64(t.row_count(), 0, "focus: cleared rows");
+    fails = fails + check(!t.move(1), "focus: empty move");
+    fails = fails + check(!t.goto_first(), "focus: empty goto_first");
+    fails = fails + check(!t.goto_last(), "focus: empty goto_last");
+    fails = fails + check(!t.move_to(0), "focus: empty move_to");
+    fails = fails + check(!t.select(0), "focus: empty select");
+    fails = fails + check(!t.open(), "focus: empty open");
+    fails = fails + check(!t.close(), "focus: empty close");
+    fails = fails + check(!t.toggle(), "focus: empty toggle");
+    match t.activate() {
+        tree.TreeMsg.None => {
+        },
+        _ => {
+            fails = fails + check(false, "focus: empty activate");
+        },
+    }
+    return fails;
+}
+
+// ---- 4. key routing ----------------------------------------------------------------------------
+
+fn case_keys() -> u32 {
+    var fails: u32 = 0;
+    var t: tree.Tree = sample_tree();
+    // flat = [root, alpha, beta, beta1, beta2, gamma]; cursor 0.
+    fails = fails + check_msg(t.handle_key(key_ev(keys.KEY_DOWN)), 1, 0, "keys: down moved");
+    fails = fails + check_msg(t.handle_key(key_ev(106)), 1, 0, "keys: j moved");
+    fails = fails + check_u64(t.cursor, 2, "keys: j to 2");
+    fails = fails + check_msg(t.handle_key(key_ev(57352)), 1, 0, "keys: up moved");
+    fails = fails + check_u64(t.cursor, 1, "keys: up to 1");
+    fails = fails + check(msg_kind(t.handle_key(key_ev(107))) == 1, "keys: k moved");
+    fails = fails + check_u64(t.cursor, 0, "keys: k to 0");
+    // Right on the expanded root changes nothing.
+    fails = fails + check_msg(t.handle_key(key_ev(keys.KEY_RIGHT)), 0, 0, "keys: right on open root");
+    fails = fails + check_u64(t.row_count(), 6, "keys: root stayed open");
+    // ... on collapsed alpha it expands (and `l` does the same).
+    fails = fails + check(t.move_to(1), "keys: cursor to alpha");
+    fails = fails + check_msg(t.handle_key(key_ev(keys.KEY_RIGHT)), 2, 1, "keys: right expands alpha");
+    fails = fails + check_u64(t.row_count(), 8, "keys: alpha open");
+    fails = fails + check_msg(t.handle_key(key_ev(104)), 3, 1, "keys: h collapses alpha");
+    fails = fails + check_u64(t.row_count(), 6, "keys: alpha closed");
+    // leaves ignore right/left.
+    fails = fails + check(t.move_to(3), "keys: cursor to beta1");
+    fails = fails + check(msg_kind(t.handle_key(key_ev(57351))) == 0, "keys: leaf right");
+    fails = fails + check(msg_kind(t.handle_key(key_ev(57350))) == 0, "keys: leaf left");
+    // enter activates and commits.
+    fails = fails + check(t.move_to(2), "keys: cursor to beta");
+    fails = fails + check_msg(t.handle_key(key_ev(keys.KEY_ENTER)), 4, 4, "keys: enter activates beta");
+    fails = fails + check_u64(t.selected, 2, "keys: selection committed");
+    // home/end jump; a second press is a no-op.
+    fails = fails + check(msg_kind(t.handle_key(key_ev(keys.KEY_HOME))) == 1, "keys: home");
+    fails = fails + check_u64(t.cursor, 0, "keys: home lands on 0");
+    fails = fails + check(msg_kind(t.handle_key(key_ev(103))) == 0, "keys: g at first");
+    fails = fails + check(msg_kind(t.handle_key(key_ev(keys.KEY_END))) == 1, "keys: end");
+    fails = fails + check_u64(t.cursor, 5, "keys: end lands on last");
+    fails = fails + check(msg_kind(t.handle_key(key_ev(71))) == 0, "keys: G at last");
+    // page keys clamp to the ends at this viewport (11 rows).
+    fails = fails + check(msg_kind(t.handle_key(key_ev(keys.KEY_PAGE_DOWN))) == 0, "keys: pgdn at last");
+    fails = fails + check(t.move_to(0), "keys: cursor to 0");
+    fails = fails + check(msg_kind(t.handle_key(key_ev(102))) == 1, "keys: f pages down");
+    fails = fails + check_u64(t.cursor, 5, "keys: f clamps to last");
+    fails = fails + check(msg_kind(t.handle_key(key_ev(32))) == 0, "keys: space at last");
+    fails = fails + check(msg_kind(t.handle_key(key_ev(98))) == 1, "keys: b pages up");
+    fails = fails + check_u64(t.cursor, 0, "keys: b clamps to first");
+    // releases and unrelated keys are ignored.
+    fails = fails + check(msg_kind(t.handle_key(rel_ev(57353))) == 0, "keys: release ignored");
+    fails = fails + check(msg_kind(t.handle_key(key_ev(120))) == 0, "keys: x ignored");
+    fails = fails + check_u64(t.cursor, 0, "keys: cursor kept");
+    return fails;
+}
+
+// ---- 5. declaration builder ----------------------------------------------------------------------
+
+fn case_builder() -> u32 {
+    var fails: u32 = 0;
+    var t: tree.Tree = sample_tree();
+    t.cursor = 2;
+    t.focused = true;
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    var v: view.View(Msg) = fresh(80, 24);
+    const ce: view.ViewErr = tree.tree_rows(Msg, ^v, "files", &t);
+    fails = fails + check(ce == view.ViewErr.Done, "build: column closes");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "build: finish_build");
+    // Col + one Row and one Text leaf per visible row (6 rows).
+    fails = fails + check_u64(v.decl.kind.len() as u64, 13, "build: 13 nodes");
+    fails = fails + check_kind(^v, 0, slab.NodeKind.Col, "build: root Col");
+    fails = fails + check_kind(^v, 1, slab.NodeKind.Row, "build: row 0");
+    fails = fails + check_kind(^v, 2, slab.NodeKind.Text, "build: leaf 0");
+    // ids: the column is keyed, each row under an index scope.
+    const col_id: nid.Id = nid.Id.child(nid.Id.root(), "files");
+    fails = fails + check(v.decl.id.get(0) == col_id, "build: column id");
+    fails = fails + check(
+        v.decl.id.get(1) == nid.Id.child(nid.Id.index(col_id, 0), "row"), "build: row 0 id"
+    );
+    fails = fails + check(
+        v.decl.id.get(11) == nid.Id.child(nid.Id.index(col_id, 5), "row"), "build: row 5 id"
+    );
+    fails = fails + check(v.decl.id.get(2) == nid.Id.none(), "build: leaf unkeyed");
+    // leaf texts: two-space prefix (cursor `→ `), per-depth indent, glyph.
+    fails = fails + check_str(leaf_text(^v, 2), "  ▼ root", "build: root text");
+    fails = fails + check_str(leaf_text(^v, 4), "    ▶ alpha", "build: alpha text");
+    fails = fails + check_str(leaf_text(^v, 6), "→   ▼ beta", "build: beta text");
+    fails = fails + check_str(leaf_text(^v, 8), "        beta1", "build: beta1 text");
+    fails = fails + check_str(leaf_text(^v, 10), "      ▶ beta2", "build: beta2 text");
+    fails = fails + check_str(leaf_text(^v, 12), "      gamma", "build: gamma text");
+    // the concatenated text keeps the row order.
+    var want: text.String = text.String.new();
+    want.push_str("  ▼ root");
+    want.push_str("    ▶ alpha");
+    want.push_str("→   ▼ beta");
+    want.push_str("        beta1");
+    fails = fails + check_str(
+        v.decl.text.as_str(),
+        "  ▼ root    ▶ alpha→   ▼ beta        beta1      ▶ beta2      gamma",
+        "build: concatenated text",
+    );
+    // the focused column and the cursor row are focusable; the rest are not.
+    fails = fails + check((v.decl.focus_flags.get(0) & slab.FOCUS_CAN) != 0, "build: col focusable");
+    fails = fails + check((v.decl.focus_flags.get(5) & slab.FOCUS_CAN) != 0, "build: cursor row");
+    fails = fails + check((v.decl.focus_flags.get(1) & slab.FOCUS_CAN) == 0, "build: row 0 plain");
+    fails = fails + check((v.decl.focus_flags.get(11) & slab.FOCUS_CAN) == 0, "build: row 5 plain");
+    // cursor and root rows take the accent ink, the rest stay quiet.
+    fails = fails + check(v.decl.style.get(2).fg == th.accent.foreground.raw, "build: root accent");
+    fails = fails + check(v.decl.style.get(6).fg == th.accent.foreground.raw, "build: cursor accent");
+    fails = fails + check(v.decl.style.get(8).fg == th.quiet.foreground.raw, "build: beta1 quiet");
+    io.println("-- tree declaration:");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+pub fn main() -> i32 {
+    var fails: u32 = 0;
+    fails = fails + case_flat_order();
+    fails = fails + case_cursor_windows();
+    fails = fails + case_focus_activate();
+    fails = fails + case_keys();
+    fails = fails + case_builder();
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

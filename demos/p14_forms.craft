@@ -1,0 +1,556 @@
+// p14_forms.craft — P14.1 demo: kit form widgets (checkbox, radio, radio group,
+// paginator).
+//
+// Drives examples/tui/src/kit/forms.craft headlessly. That module ports the
+// Claw `tea` plugin form components:
+//
+//   * tea_checkbox.c    -> forms.Checkbox / forms.checkbox_row
+//   * tea_radio.c       -> forms.Radio / forms.radio_row
+//   * tea_radio_group.c -> forms.RadioGroup / forms.radio_group_row
+//   * tea_paginator.c   -> forms.Paginator / forms.paginator_row
+//
+// Every expectation is hand-computed from those tea components and from the
+// semantics src/kit/forms.craft documents:
+//
+//   * checkbox — `checked` flips on Space (32) and Enter (13) only; a disabled
+//     box never flips, `toggle` reports the state it kept and `handle` false;
+//   * radio — Space/Enter select, `select` reports whether that is new, and a
+//     disabled option never selects (`handle` answers `None`);
+//   * radio group — `selected` is the cursor index clamped into range at
+//     construction and after every jump; `move_by` steps one option at a time
+//     without wrapping, `goto` clamps, Space/Enter confirm the cursor's option,
+//     and an empty option list falls back to tea's two placeholders
+//     (`"Option 1"`/`"1"`, `"Option 2"`/`"2"`);
+//   * paginator — `pages = ceil(total / per_page)` never below 1, a `per_page`
+//     below 1 raised to 1, the page index clamped into `0..pages - 1`,
+//     Left/`h` and Right/`l` stepping pages, `set_total` re-clamping;
+//   * declaration trees — node kinds, ids, text and packed styles for
+//     `checkbox_row`, `radio_row`, `radio_group_row` and `paginator_row`,
+//     including the `Id.index` scopes `radio_group_row` opens per option.
+//
+// Prints PASS and exits 0, or FAIL lines and a non-zero status.
+
+use io = include(std/io.craft);
+use vec = include(std/vec.craft);
+use view = include(../src/view.craft);
+use forms = include(../src/kit/forms.craft);
+use slab = include(../src/engine/slab.craft);
+use sty = include(../src/style.craft);
+use theme = include(../src/theme.craft);
+use nid = include(../src/id.craft);
+use color = include(../tokens/src/cell_bits.craft);
+use esc = include(../terminal/src/escape.craft);
+use keys = include(../tokens/src/keys.craft);
+
+pub enum Msg {
+    Tick,
+}
+
+// ---- helpers ------------------------------------------------------------------------------
+
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn check_u64(got: u64, want: u64, label: str) -> u32 {
+    if got != want {
+        io.println("FAIL:", label, "(got", got, "want", want, ")");
+        return 1;
+    }
+    return 0;
+}
+
+fn check_str(got: str, want: str, label: str) -> u32 {
+    if got != want {
+        io.println("FAIL:", label, "(got", got, "want", want, ")");
+        return 1;
+    }
+    return 0;
+}
+
+fn kind_name(k: slab.NodeKind) -> str(static) {
+    match k {
+        slab.NodeKind.Row => {
+            return "Row";
+        },
+        slab.NodeKind.Col => {
+            return "Col";
+        },
+        slab.NodeKind.Box => {
+            return "Box";
+        },
+        slab.NodeKind.Text => {
+            return "Text";
+        },
+        _ => {
+            return "Node";
+        },
+    }
+}
+
+fn kind_is(v: ^view.View(Msg), node: u32, want: slab.NodeKind, label: str) -> bool {
+    const got: slab.NodeKind = v.decl.kind.get(node as usize);
+    if got != want {
+        io.println("FAIL:", label, "(got", kind_name(got), ")");
+        return false;
+    }
+    return true;
+}
+
+fn dump(v: ^view.View(Msg), node: u32, depth: u32) {
+    var i: u32 = 0;
+    while i < depth {
+        io.print("  ");
+        i = i + 1;
+    }
+    io.print(kind_name(v.decl.kind.get(node as usize)));
+    io.print(" #");
+    io.println(node);
+    var c: u32 = v.decl.first_child.get(node as usize);
+    while c != slab.NO_NODE {
+        dump(v, c, depth + 1);
+        c = v.decl.next_sibling.get(c as usize);
+    }
+}
+
+fn fresh(cols: u16, rows: u16) -> view.View(Msg) {
+    return view.View(Msg).new(64, cols, rows, theme.Theme.dark(theme.ColorDepth.Truecolor));
+}
+
+// Key-event helpers mirroring demos/p11_table.craft's `test_event`.
+fn key_ev(code: u32) -> esc.Event {
+    return esc.Event.Key(code, 0, esc.KEY_PRESS, code, Option.None);
+}
+
+fn rel_ev(code: u32) -> esc.Event {
+    return esc.Event.Key(code, 0, esc.KEY_RELEASE, code, Option.None);
+}
+
+// `Option` probes: `is_none` separates "no opinion" from a definite answer.
+fn opt_is_none(o: Option(bool)) -> bool {
+    match o {
+        None => {
+            return true;
+        },
+        Some(_) => {
+            return false;
+        },
+    }
+}
+
+fn opt_bool(o: Option(bool)) -> bool {
+    match o {
+        Some(b) => {
+            return b;
+        },
+        None => {
+            return false;
+        },
+    }
+}
+
+// ---- checkbox -------------------------------------------------------------------------------
+
+fn case_checkbox() -> u32 {
+    var fails: u32 = 0;
+    var c: forms.Checkbox = forms.checkbox("Notify");
+    fails = fails + check_str(c.label, "Notify", "cb: label kept");
+    fails = fails + check(!c.checked, "cb: starts unchecked");
+    fails = fails + check(!c.focused, "cb: starts unfocused");
+    fails = fails + check(!c.disabled, "cb: starts enabled");
+    // toggle flips and reports the new state.
+    fails = fails + check(c.toggle(), "cb: toggle on reports true");
+    fails = fails + check(c.checked, "cb: toggle set checked");
+    fails = fails + check(!c.toggle(), "cb: toggle off reports false");
+    fails = fails + check(!c.checked, "cb: toggle cleared checked");
+    // Space (32) and Enter (13) flip; anything else is ignored.
+    fails = fails + check(c.handle(key_ev(32)), "cb: space flips");
+    fails = fails + check(c.checked, "cb: space checked it");
+    fails = fails + check(c.handle(key_ev(13)), "cb: enter flips");
+    fails = fails + check(!c.checked, "cb: enter un-checked it");
+    fails = fails + check(!c.handle(key_ev(120)), "cb: unrelated key ignored");
+    fails = fails + check(!c.checked, "cb: unrelated key kept state");
+    // A disabled box never flips, and `handle` reports false.
+    var d: forms.Checkbox = forms.checkbox("Locked");
+    d.disabled = true;
+    fails = fails + check(!d.toggle(), "cb: disabled toggle reports false");
+    fails = fails + check(!d.checked, "cb: disabled toggle did not flip");
+    d.checked = true;
+    fails = fails + check(d.toggle(), "cb: disabled toggle returns kept state");
+    fails = fails + check(d.checked, "cb: disabled toggle kept checked");
+    fails = fails + check(!d.handle(key_ev(32)), "cb: disabled ignores space");
+    fails = fails + check(d.checked, "cb: disabled space kept checked");
+    fails = fails + check(!d.handle(key_ev(13)), "cb: disabled ignores enter");
+    fails = fails + check(d.checked, "cb: disabled enter kept checked");
+    return fails;
+}
+
+// ---- radio ----------------------------------------------------------------------------------
+
+fn case_radio() -> u32 {
+    var fails: u32 = 0;
+    // tea's `add_option(g, label, label)` fallback: the value defaults to the
+    // label; `radio_value` carries tea's `{ label, value }` map entry.
+    var a: forms.Radio = forms.radio("Small");
+    fails = fails + check_str(a.label, "Small", "radio: label kept");
+    fails = fails + check_str(a.value, "Small", "radio: value defaults to label");
+    fails = fails + check(!a.selected, "radio: starts unselected");
+    fails = fails + check(!a.focused && !a.disabled, "radio: unfocused and enabled");
+    var b: forms.Radio = forms.radio_value("Medium", "medium");
+    fails = fails + check_str(b.label, "Medium", "radio_value: label kept");
+    fails = fails + check_str(b.value, "medium", "radio_value: value kept");
+    // select reports whether the selection is new.
+    fails = fails + check(a.select(), "radio: first select is new");
+    fails = fails + check(a.selected, "radio: select marked it");
+    fails = fails + check(!a.select(), "radio: re-select is not new");
+    var d: forms.Radio = forms.radio("Locked");
+    d.disabled = true;
+    fails = fails + check(!d.select(), "radio: disabled select reports false");
+    fails = fails + check(!d.selected, "radio: disabled stays unselected");
+    // handle answers Some(new?) for Space/Enter and None otherwise.
+    var e: forms.Radio = forms.radio("First");
+    fails = fails + check(opt_bool(e.handle(key_ev(32))), "radio: first select is new");
+    fails = fails + check(!opt_bool(e.handle(key_ev(32))), "radio: re-select not new");
+    fails = fails + check(!opt_bool(e.handle(key_ev(13))), "radio: enter not new");
+    fails = fails + check(e.selected, "radio: still selected");
+    fails = fails + check(opt_is_none(e.handle(key_ev(120))), "radio: other key None");
+    fails = fails + check(e.selected, "radio: other key kept selection");
+    fails = fails + check(opt_is_none(e.handle(rel_ev(32))), "radio: release is None");
+    fails = fails + check(e.selected, "radio: release kept selection");
+    var d2: forms.Radio = forms.radio("Locked");
+    d2.disabled = true;
+    fails = fails + check(opt_is_none(d2.handle(key_ev(32))), "radio: disabled None");
+    fails = fails + check(!d2.selected, "radio: disabled space never selects");
+    fails = fails + check(opt_is_none(d2.handle(key_ev(13))), "radio: disabled enter None");
+    fails = fails + check(!d2.selected, "radio: disabled enter never selects");
+    return fails;
+}
+
+// ---- radio group ------------------------------------------------------------------------------
+
+// The three-option list the declaration tree case reuses: labels Small/Medium/
+// Large with an explicit value on the middle option.
+fn three_options() -> vec.Vec(forms.Radio) {
+    var opts: vec.Vec(forms.Radio) = vec.Vec(forms.Radio).new();
+    opts.push(forms.radio("Small"));
+    opts.push(forms.radio_value("Medium", "medium"));
+    opts.push(forms.radio("Large"));
+    return opts;
+}
+
+fn case_radio_group() -> u32 {
+    var fails: u32 = 0;
+    const opts: vec.Vec(forms.Radio) = three_options();
+    var g: forms.RadioGroup = forms.RadioGroup.new(&opts, 9);
+    fails = fails + check_u64(g.selected, 2, "rg: new clamps past the end");
+    fails = fails + check(!g.focused, "rg: starts unfocused");
+    fails = fails + check(!g.disabled, "rg: starts enabled");
+    fails = fails + check(g.move_by(-1), "rg: up steps one");
+    fails = fails + check_u64(g.selected, 1, "rg: up lands on 1");
+    fails = fails + check(g.move_by(-1), "rg: up steps one more");
+    fails = fails + check_u64(g.selected, 0, "rg: up lands on 0");
+    fails = fails + check(!g.move_by(-1), "rg: past the start is a no-op");
+    fails = fails + check(!g.move_by(0), "rg: zero delta is a no-op");
+    fails = fails + check(g.move_by(1), "rg: move down steps one");
+    fails = fails + check_u64(g.selected, 1, "rg: down lands on 1");
+    fails = fails + check(g.move_by(5), "rg: a large step clamps to the end");
+    fails = fails + check_u64(g.selected, 2, "rg: clamped to the last option");
+    fails = fails + check(!g.move_by(1), "rg: at the end is a no-op");
+    // goto clamps into range.
+    fails = fails + check(g.goto(0), "rg: goto 0 moves");
+    fails = fails + check_u64(g.selected, 0, "rg: goto 0 lands");
+    fails = fails + check(!g.goto(0), "rg: goto the same cursor is a no-op");
+    fails = fails + check(g.goto(2), "rg: goto past the end moves");
+    fails = fails + check_u64(g.selected, 2, "rg: goto clamps to the last");
+    // value() and label() report the cursor's option.
+    fails = fails + check_str(g.value(), "Large", "rg: value of the last option");
+    fails = fails + check_str(g.label(), "Large", "rg: label of the last option");
+    const mv: bool = g.goto(1);
+    fails = fails + check(mv, "rg: goto 1 moves");
+    fails = fails + check_str(g.value(), "medium", "rg: value of option 1");
+    fails = fails + check_str(g.label(), "Medium", "rg: label of option 1");
+    // An empty option list falls back to tea's two placeholders, and the
+    // cursor clamps into the last of them.
+    const none_opts: vec.Vec(forms.Radio) = vec.Vec(forms.Radio).new();
+    var ph: forms.RadioGroup = forms.RadioGroup.new(&none_opts, 5);
+    fails = fails + check_u64(ph.selected, 1, "rg: placeholder clamps to last");
+    fails = fails + check_str(ph.value(), "2", "rg: placeholder value");
+    fails = fails + check_str(ph.label(), "Option 2", "rg: placeholder label");
+    fails = fails + check(ph.move_by(-1), "rg: placeholder moves down");
+    fails = fails + check_u64(ph.selected, 0, "rg: placeholder lands on 0");
+    return fails;
+}
+
+// ---- paginator ------------------------------------------------------------------------------
+
+fn case_paginator() -> u32 {
+    var fails: u32 = 0;
+    var p: forms.Paginator = forms.paginator(3, 10);
+    fails = fails + check_u64(p.page, 0, "pg: starts on page 0");
+    fails = fails + check_u64(p.per_page, 3, "pg: per_page kept");
+    fails = fails + check_u64(p.total, 10, "pg: total kept");
+    fails = fails + check(!p.arabic, "pg: arabic off by default");
+    fails = fails + check_u64(p.pages(), 4, "pg: ceil(10/3) = 4");
+    // per_page below 1 is raised to 1; a zero total still has one page.
+    fails = fails + check_u64(forms.paginator(0, 10).per_page, 1, "pg: per_page 0 raised");
+    fails = fails + check_u64(forms.paginator(0, 10).pages(), 10, "pg: 10 items at 1 per page");
+    fails = fails + check_u64(forms.paginator(3, 0).pages(), 1, "pg: zero total is one page");
+    fails = fails + check_u64(forms.paginator(4, 9).pages(), 3, "pg: 9 at 4 per page is 3");
+    // items_on_page: the clamped remainder.
+    var ip: forms.Paginator = forms.paginator(3, 10);
+    fails = fails + check_u64(ip.items_on_page(), 3, "pg: full first page");
+    const n1: u64 = ip.next();
+    fails = fails + check_u64(n1, 1, "pg: next to page 1");
+    fails = fails + check_u64(ip.items_on_page(), 3, "pg: second page full");
+    const n2: u64 = ip.next();
+    fails = fails + check_u64(n2, 2, "pg: next to page 2");
+    const n3: u64 = ip.next();
+    fails = fails + check_u64(n3, 3, "pg: next reaches the last page");
+    fails = fails + check_u64(ip.items_on_page(), 1, "pg: short last page");
+    const n4: u64 = ip.next();
+    fails = fails + check_u64(n4, 3, "pg: next clamps at the end");
+    fails = fails + check_u64(ip.prev(), 2, "pg: prev steps back");
+    fails = fails + check_u64(ip.goto(0), 0, "pg: goto 0");
+    fails = fails + check_u64(ip.prev(), 0, "pg: prev clamps at the start");
+    fails = fails + check_u64(ip.goto(99), 3, "pg: goto clamps high");
+    // Labels: "page x of y", and tea's "x/N" under `arabic`.
+    var lb: forms.Paginator = forms.paginator(3, 10);
+    fails = fails + check_str(lb.text().as_str(), "page 1 of 4", "pg: first label");
+    fails = fails + check_u64(lb.goto(3), 3, "pg: goto last page");
+    fails = fails + check_str(lb.text().as_str(), "page 4 of 4", "pg: last label");
+    lb.arabic = true;
+    fails = fails + check_str(lb.text().as_str(), "4/4", "pg: arabic label");
+    fails = fails + check_str(lb.fraction().as_str(), "4/4", "pg: fraction at last");
+    fails = fails + check_u64(lb.goto(2), 2, "pg: goto middle");
+    fails = fails + check_str(lb.fraction().as_str(), "3/4", "pg: fraction at page 3");
+    // Left/`h` and Right/`l` step pages.
+    var hd: forms.Paginator = forms.paginator(3, 10);
+    fails = fails + check(!hd.handle(key_ev(57350)), "pg: Left at page 0 is a no-op");
+    fails = fails + check(hd.handle(key_ev(57351)), "pg: Right steps forward");
+    fails = fails + check_u64(hd.page, 1, "pg: Right landed on 1");
+    fails = fails + check(hd.handle(key_ev(108)), "pg: l steps forward");
+    fails = fails + check_u64(hd.page, 2, "pg: l landed on 2");
+    fails = fails + check(hd.handle(key_ev(104)), "pg: h steps back");
+    fails = fails + check_u64(hd.page, 1, "pg: h landed on 1");
+    fails = fails + check(hd.handle(key_ev(57350)), "pg: Left steps back");
+    fails = fails + check_u64(hd.page, 0, "pg: Left landed on 0");
+    fails = fails + check(!hd.handle(key_ev(57350)), "pg: Left at page 0 is a no-op");
+    fails = fails + check(!hd.handle(key_ev(120)), "pg: unrelated key ignored");
+    fails = fails + check_u64(hd.page, 0, "pg: unrelated key kept the page");
+    // set_total re-clamps the page.
+    var st: forms.Paginator = forms.paginator(3, 10);
+    fails = fails + check_u64(st.goto(3), 3, "pg: goto last of 4");
+    const np: u64 = st.set_total(4);
+    fails = fails + check_u64(np, 4, "pg: set_total returns the total");
+    fails = fails + check_u64(st.pages(), 2, "pg: 4 items at 3 per page is 2");
+    fails = fails + check_u64(st.page, 1, "pg: set_total re-clamped the page");
+    fails = fails + check_u64(st.set_total(100), 100, "pg: set_total returns the total");
+    fails = fails + check_u64(st.pages(), 34, "pg: 100 at 3 per page is 34");
+    return fails;
+}
+
+// ---- declaration trees ----------------------------------------------------------------------------
+
+fn case_tree_checkbox() -> u32 {
+    var fails: u32 = 0;
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    var c: forms.Checkbox = forms.checkbox("Notify");
+    c.checked = true;
+    c.focused = true;
+    var v: view.View(Msg) = fresh(80, 24);
+    const ce: view.ViewErr = forms.checkbox_row(Msg, ^v, "notify", &c);
+    fails = fails + check(ce == view.ViewErr.Done, "cbtree: row closes");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "cbtree: finish_build");
+    fails = fails + check_u64(v.decl.kind.len() as u64, 2, "cbtree: 2 nodes");
+    fails = fails + check(kind_is(^v, 0, slab.NodeKind.Row, "cbtree: root is Row"), "cbtree: row kind");
+    fails = fails + check(kind_is(^v, 1, slab.NodeKind.Text, "cbtree: leaf kind"), "cbtree: text kind");
+    fails = fails + check(
+        v.decl.id.get(0) == nid.Id.child(nid.Id.root(), "notify"), "cbtree: row id"
+    );
+    fails = fails + check(v.decl.id.get(1) == nid.Id.none(), "cbtree: leaf unkeyed");
+    fails = fails + check(
+        (v.decl.focus_flags.get(0) & slab.FOCUS_CAN) != 0, "cbtree: focused row focusable"
+    );
+    const t_off: usize = v.decl.text_off.get(1) as usize;
+    const t_len: usize = v.decl.text_len.get(1) as usize;
+    fails = fails + check_str(
+        v.decl.text.as_str()[t_off..t_off + t_len], "[x] Notify", "cbtree: text"
+    );
+    fails = fails + check(
+        v.decl.style.get(1).fg == th.accent.foreground.raw, "cbtree: accent fg"
+    );
+    // Unfocused and unchecked: quiet ink and the empty box glyph.
+    var u: forms.Checkbox = forms.checkbox("Notify");
+    var w: view.View(Msg) = fresh(80, 24);
+    const ue: view.ViewErr = forms.checkbox_row(Msg, ^w, "notify", &u);
+    fails = fails + check(ue == view.ViewErr.Done, "cbtree: quiet row closes");
+    fails = fails + check(w.finish_build() == view.ViewErr.Done, "cbtree: quiet finish");
+    fails = fails + check_u64(w.decl.text.len() as u64, 10, "cbtree: quiet text length");
+    const q_off: usize = w.decl.text_off.get(1) as usize;
+    const q_len: usize = w.decl.text_len.get(1) as usize;
+    fails = fails + check_str(
+        w.decl.text.as_str()[q_off..q_off + q_len], "[ ] Notify", "cbtree: quiet text"
+    );
+    fails = fails + check(
+        w.decl.style.get(1).fg == th.quiet.foreground.raw, "cbtree: quiet fg"
+    );
+    fails = fails + check(
+        (w.decl.focus_flags.get(0) & slab.FOCUS_CAN) == 0, "cbtree: unfocused row"
+    );
+    io.println("-- checkbox tree:");
+    dump(^w, 0, 0);
+    return fails;
+}
+
+fn case_tree_radio() -> u32 {
+    var fails: u32 = 0;
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    var r: forms.Radio = forms.radio("Small");
+    r.selected = true;
+    r.focused = true;
+    var v: view.View(Msg) = fresh(80, 24);
+    const re: view.ViewErr = forms.radio_row(Msg, ^v, "size", &r);
+    fails = fails + check(re == view.ViewErr.Done, "radiotree: row closes");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "radiotree: finish_build");
+    fails = fails + check_u64(v.decl.kind.len() as u64, 2, "radiotree: 2 nodes");
+    fails = fails + check(kind_is(^v, 0, slab.NodeKind.Row, "radiotree: root kind"), "root");
+    fails = fails + check(kind_is(^v, 1, slab.NodeKind.Text, "radiotree: leaf kind"), "leaf");
+    fails = fails + check(
+        v.decl.id.get(0) == nid.Id.child(nid.Id.root(), "size"), "radiotree: row id"
+    );
+    const t_off: usize = v.decl.text_off.get(1) as usize;
+    const t_len: usize = v.decl.text_len.get(1) as usize;
+    fails = fails + check_str(
+        v.decl.text.as_str()[t_off..t_off + t_len], "(*) Small", "radiotree: text"
+    );
+    fails = fails + check(
+        v.decl.style.get(1).fg == th.accent.foreground.raw, "radiotree: accent fg"
+    );
+    io.println("-- radio tree:");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+fn case_tree_group() -> u32 {
+    var fails: u32 = 0;
+    var g: forms.RadioGroup = forms.RadioGroup.new(&three_options(), 1);
+    g.focused = true;
+    var v: view.View(Msg) = fresh(80, 24);
+    const ge: view.ViewErr = forms.radio_group_row(Msg, ^v, "size", &g);
+    fails = fails + check(ge == view.ViewErr.Done, "grouptree: col closes");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "grouptree: finish_build");
+    // Col root + one Row and one Text leaf per option.
+    fails = fails + check_u64(v.decl.kind.len() as u64, 7, "grouptree: 7 nodes");
+    fails = fails + check(kind_is(^v, 0, slab.NodeKind.Col, "grouptree: root is Col"), "root");
+    fails = fails + check(kind_is(^v, 1, slab.NodeKind.Row, "grouptree: option 0 is Row"), "row0");
+    fails = fails + check(kind_is(^v, 2, slab.NodeKind.Text, "grouptree: option 0 leaf"), "leaf0");
+    fails = fails + check(kind_is(^v, 3, slab.NodeKind.Row, "grouptree: option 1 is Row"), "row1");
+    fails = fails + check(kind_is(^v, 5, slab.NodeKind.Row, "grouptree: option 2 is Row"), "row2");
+    fails = fails + check(
+        v.decl.id.get(0) == nid.Id.child(nid.Id.root(), "size"), "grouptree: column id"
+    );
+    const col_id: nid.Id = nid.Id.child(nid.Id.root(), "size");
+    fails = fails + check(
+        v.decl.id.get(1) == nid.Id.child(nid.Id.index(col_id, 0), "opt"), "grouptree: opt 0 id"
+    );
+    fails = fails + check(
+        v.decl.id.get(3) == nid.Id.child(nid.Id.index(col_id, 1), "opt"), "grouptree: opt 1 id"
+    );
+    fails = fails + check(
+        v.decl.id.get(5) == nid.Id.child(nid.Id.index(col_id, 2), "opt"), "grouptree: opt 2 id"
+    );
+    // The cursor row is the only focusable one.
+    fails = fails + check(
+        (v.decl.focus_flags.get(3) & slab.FOCUS_CAN) != 0, "grouptree: cursor row focusable"
+    );
+    fails = fails + check(
+        (v.decl.focus_flags.get(1) & slab.FOCUS_CAN) == 0, "grouptree: opt 0 not focusable"
+    );
+    fails = fails + check(
+        (v.decl.focus_flags.get(5) & slab.FOCUS_CAN) == 0, "grouptree: opt 2 not focusable"
+    );
+    // Every leaf carries the group's text, concatenated in order.
+    fails = fails + check_str(
+        v.decl.text.as_str(), "( ) Small(*) Medium( ) Large", "grouptree: concatenated text"
+    );
+    const l0: usize = v.decl.text_off.get(2) as usize;
+    const n0: usize = v.decl.text_len.get(2) as usize;
+    fails = fails + check_str(
+        v.decl.text.as_str()[l0..l0 + n0], "( ) Small", "grouptree: leaf 0"
+    );
+    const l1: usize = v.decl.text_off.get(4) as usize;
+    const n1: usize = v.decl.text_len.get(4) as usize;
+    fails = fails + check_str(
+        v.decl.text.as_str()[l1..l1 + n1], "(*) Medium", "grouptree: leaf 1"
+    );
+    const l2: usize = v.decl.text_off.get(6) as usize;
+    const n2: usize = v.decl.text_len.get(6) as usize;
+    fails = fails + check_str(
+        v.decl.text.as_str()[l2..l2 + n2], "( ) Large", "grouptree: leaf 2"
+    );
+    // tea's rg_view accents only the cursor row: the focused group's other rows
+    // stay quiet, so the accent marks the cursor and not the whole column.
+    const gth: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    fails = fails + check(
+        v.decl.style.get(2).fg == gth.quiet.foreground.raw, "grouptree: off-cursor leaf quiet"
+    );
+    fails = fails + check(
+        v.decl.style.get(4).fg == gth.accent.foreground.raw, "grouptree: cursor leaf accent"
+    );
+    fails = fails + check(
+        v.decl.style.get(6).fg == gth.quiet.foreground.raw, "grouptree: trailing leaf quiet"
+    );
+    io.println("-- radio group tree:");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+fn case_tree_paginator() -> u32 {
+    var fails: u32 = 0;
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    var p: forms.Paginator = forms.paginator(3, 10);
+    var v: view.View(Msg) = fresh(80, 24);
+    const pe: view.ViewErr = forms.paginator_row(Msg, ^v, "pager", &p);
+    fails = fails + check(pe == view.ViewErr.Done, "pmtree: row closes");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "pmtree: finish_build");
+    fails = fails + check_u64(v.decl.kind.len() as u64, 2, "pmtree: 2 nodes");
+    fails = fails + check(kind_is(^v, 0, slab.NodeKind.Row, "pmtree: root is Row"), "root");
+    fails = fails + check(kind_is(^v, 1, slab.NodeKind.Text, "pmtree: leaf kind"), "leaf");
+    fails = fails + check(
+        v.decl.id.get(0) == nid.Id.child(nid.Id.root(), "pager"), "pmtree: row id"
+    );
+    const off: usize = v.decl.text_off.get(1) as usize;
+    const len: usize = v.decl.text_len.get(1) as usize;
+    fails = fails + check_str(
+        v.decl.text.as_str()[off..off + len], "page 1 of 4", "pmtree: text"
+    );
+    fails = fails + check(
+        v.decl.style.get(1).fg == th.quiet.foreground.raw, "pmtree: quiet fg"
+    );
+    io.println("-- paginator tree:");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+pub fn main() -> i32 {
+    var fails: u32 = 0;
+    fails = fails + case_checkbox();
+    fails = fails + case_radio();
+    fails = fails + case_radio_group();
+    fails = fails + case_paginator();
+    fails = fails + case_tree_checkbox();
+    fails = fails + case_tree_radio();
+    fails = fails + case_tree_group();
+    fails = fails + case_tree_paginator();
+
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

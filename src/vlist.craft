@@ -1,0 +1,571 @@
+// vlist.craft — Phase-10 Fenwick-tree virtualized list.
+//
+// Port of the upstream tui/vlist (430 lines): a pure-integer retained
+// virtualized list backed by an exact `i64`-row Fenwick tree. Amortized
+// O(log N) `push`/`prepend` (with occasional O(capacity) buffer growth or
+// front-slack recentering) and worst-case O(log N) `set_height`, `seek`, and
+// viewport seeking, with no floating-point layout coordinates.
+//
+// The public API mirrors Upstream's names and semantics. Deviations from upstream
+// are recorded in examples/tui/PORT-PLAN.md under P10.3. Structural notes:
+//
+//   * Upstream's `mut l: VList` in-out params are `self: ^VList` methods and its
+//     by-value read-only params are `self: ref(VList)` (Craft has no `mut`
+//     value params, and `VList` owns two `Vec`s so it is not Copy).
+//   * Upstream's `priv` struct fields stay private here; all construction goes
+//     through `VList.new` / `VList.clear`.
+//   * `std.num.clamp` becomes the module-private `clamp_i64`, and the
+//     `.saturating_add` calls become `sat_add_i64` (Craft arithmetic wraps).
+//   * `effective_offset` reads only `follow_tail` / `total` / `offset_y`, so
+//     it takes those three scalars plus `vh`: Craft cannot downgrade an
+//     exclusive `^VList` to a shared borrow at a call site, and the helper is
+//     needed from both `^self` mutators and `ref(self)` readers.
+
+use derive = include(std/derive.craft);
+use vec = include(std/vec.craft);
+
+const I64_MAX: i64 = 9223372036854775807;
+const I64_MIN: i64 = 0 - I64_MAX - 1;
+
+/// Result of `VList.seek`: a row index and the y offset of that row's top edge.
+pub struct Seek {
+    pub row: u64,
+    pub top: i64,
+}
+derive.derive_eq(Seek);
+
+/// Half-open visible row window plus the effective viewport y offset and total height.
+pub struct VisibleRange {
+    pub first: u64,
+    pub end: u64,
+    pub first_y: i64,
+    pub offset_y: i64,
+    pub total_rows: i64,
+    pub at_bottom: bool,
+}
+derive.derive_eq(VisibleRange);
+
+/// Variable-height virtualized list with an exact Fenwick tree over `i64` row
+/// heights. The fields mirror Upstream's `priv` layout: a slot-indexed height
+/// buffer plus its Fenwick tree, the live window `[lo, hi)`, the stored scroll
+/// offset, the exact total height, and the tail-follow flag.
+pub struct VList {
+    heights: vec.Vec(i64),
+    bit: vec.Vec(i64),
+    cap: u64,
+    lo: u64,
+    hi: u64,
+    offset_y: i64,
+    total: i64,
+    follow_tail: bool,
+}
+
+// ---- Fenwick helpers (Upstream: priv fns) --------------------------------------------------
+
+fn lowbit(i: u64) -> u64 {
+    return i & (0 - i);
+}
+
+fn pow2_at_least(n: u64) -> u64 {
+    var c: u64 = 16;
+    while c < n && c < 0x4000_0000_0000_0000 {
+        c = c * 2;
+    }
+    return c;
+}
+
+fn clamp_viewport_h(viewport_h: i64) -> i64 {
+    if viewport_h < 0 {
+        return 0;
+    }
+    return viewport_h;
+}
+
+fn max_offset(total: i64, viewport_h: i64) -> i64 {
+    if total > viewport_h {
+        return total - viewport_h;
+    }
+    return 0;
+}
+
+fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo {
+        return lo;
+    }
+    if x > hi {
+        return hi;
+    }
+    return x;
+}
+
+/// Upstream's `i64::saturating_add`; Craft arithmetic wraps, so the overflow
+/// edges of the Fenwick accumulators are restored explicitly.
+fn sat_add_i64(a: i64, b: i64) -> i64 {
+    const r: i64 = a + b;
+    if a > 0 && b > 0 && r < 0 {
+        return I64_MAX;
+    }
+    if a < 0 && b < 0 && r > 0 {
+        return I64_MIN;
+    }
+    return r;
+}
+
+fn bit_add(bit: ^vec.Vec(i64), cap: u64, slot: u64, delta: i64) {
+    var i: u64 = slot + 1;
+    while i <= cap {
+        const idx: usize = i as usize;
+        bit.set(idx, sat_add_i64(bit.get(idx), delta));
+        i = i + lowbit(i);
+    }
+}
+
+fn bit_prefix(bit: &vec.Vec(i64), count: u64) -> i64 {
+    var acc: i64 = 0;
+    var i: u64 = count;
+    while i > 0 {
+        acc = sat_add_i64(acc, bit.get(i as usize));
+        i = i - lowbit(i);
+    }
+    return acc;
+}
+
+fn rebuild_bit(l: ^VList) {
+    const cap: u64 = l.cap;
+    var i: u64 = 0;
+    while i <= cap {
+        l.bit.set(i as usize, 0);
+        i = i + 1;
+    }
+    var s: u64 = l.lo;
+    while s < l.hi {
+        l.bit.set((s + 1) as usize, l.heights.get(s as usize));
+        s = s + 1;
+    }
+    var j: u64 = 1;
+    while j <= cap {
+        const parent: u64 = j + lowbit(j);
+        if parent <= cap {
+            l.bit.set(
+                parent as usize,
+                sat_add_i64(l.bit.get(parent as usize), l.bit.get(j as usize)),
+            );
+        }
+        j = j + 1;
+    }
+}
+
+fn recenter(l: ^VList) {
+    const cap: u64 = l.cap;
+    const old_lo: u64 = l.lo;
+    const count: u64 = l.hi - old_lo;
+    const new_lo: u64 = (cap - count) / 2;
+    if new_lo > old_lo {
+        var k: u64 = count;
+        while k > 0 {
+            k = k - 1;
+            l.heights.set(
+                (new_lo + k) as usize,
+                l.heights.get((old_lo + k) as usize),
+            );
+        }
+    } else if new_lo < old_lo {
+        var k: u64 = 0;
+        while k < count {
+            l.heights.set(
+                (new_lo + k) as usize,
+                l.heights.get((old_lo + k) as usize),
+            );
+            k = k + 1;
+        }
+    }
+    const new_hi: u64 = new_lo + count;
+    var s: u64 = 0;
+    while s < new_lo {
+        l.heights.set(s as usize, 0);
+        s = s + 1;
+    }
+    s = new_lo + count;
+    while s < cap {
+        l.heights.set(s as usize, 0);
+        s = s + 1;
+    }
+    l.lo = new_lo;
+    l.hi = new_lo + count;
+    rebuild_bit(l);
+}
+
+fn ensure_space(l: ^VList) {
+    const count: u64 = l.hi - l.lo;
+    if l.cap >= 16 && count <= l.cap / 2 {
+        recenter(l);
+    } else {
+        grow(l);
+    }
+}
+
+fn grow(l: ^VList) {
+    const new_cap: u64 = l.cap * 2;
+    const new_lo: u64 = new_cap / 4;
+    const count: u64 = l.hi - l.lo;
+    const old_lo: u64 = l.lo;
+    var new_heights: vec.Vec(i64) = vec.Vec(i64).filled(new_cap as usize, 0);
+    var new_bit: vec.Vec(i64) = vec.Vec(i64).filled((new_cap + 1) as usize, 0);
+    var k: u64 = 0;
+    while k < count {
+        new_heights.set((new_lo + k) as usize, l.heights.get((old_lo + k) as usize));
+        k = k + 1;
+    }
+    l.heights = new_heights;
+    l.bit = new_bit;
+    l.cap = new_cap;
+    l.lo = new_lo;
+    l.hi = new_lo + count;
+    rebuild_bit(l);
+}
+
+/// Upstream's `effective_offset`: the follow-tail branch pins the viewport to the
+/// bottom, otherwise the stored offset is clamped into `0..=max_offset`. Takes
+/// the three fields it reads by value because Craft cannot downgrade an
+/// exclusive borrow at a call site and both `^self` mutators and `ref(self)`
+/// readers need it.
+fn effective_offset(follow_tail: bool, offset_y: i64, total: i64, vh: i64) -> i64 {
+    const max_off: i64 = max_offset(total, vh);
+    if follow_tail && total > vh {
+        return total - vh;
+    }
+    return clamp_i64(offset_y, 0, max_off);
+}
+
+// ---- public API --------------------------------------------------------------------------
+
+/// Creates an empty virtualized list with power-of-two capacity `>= 16` and
+/// front slack (`lo = cap / 4`, `hi = lo`) so prepends are O(log N) immediately.
+pub fn VList.new(cap: u64) -> VList {
+    const c: u64 = pow2_at_least(cap);
+    var heights: vec.Vec(i64) = vec.Vec(i64).filled(c as usize, 0);
+    var bit: vec.Vec(i64) = vec.Vec(i64).filled((c + 1) as usize, 0);
+    const lo: u64 = c / 4;
+    return VList {
+        heights: heights,
+        bit: bit,
+        cap: c,
+        lo: lo,
+        hi: lo,
+        offset_y: 0,
+        total: 0,
+        follow_tail: false,
+    };
+}
+
+/// Clears all rows and tree state in place, keeping allocated capacity.
+pub fn VList.clear(self: ^VList) {
+    const cap_now: u64 = self.cap;
+    const bit_n: u64 = cap_now + 1;
+    var i: u64 = 0;
+    while i < cap_now {
+        self.heights.set(i as usize, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while i < bit_n {
+        self.bit.set(i as usize, 0);
+        i = i + 1;
+    }
+    const lo: u64 = cap_now / 4;
+    self.lo = lo;
+    self.hi = lo;
+    self.offset_y = 0;
+    self.total = 0;
+    self.follow_tail = false;
+}
+
+/// Number of live rows.
+pub fn VList.len(self: ref(VList)) -> u64 {
+    return self.hi - self.lo;
+}
+
+/// Sum of all live row heights.
+pub fn VList.total_rows(self: ref(VList)) -> i64 {
+    return self.total;
+}
+
+/// Stored vertical scroll offset.
+pub fn VList.offset(self: ref(VList)) -> i64 {
+    return self.offset_y;
+}
+
+/// Whether the list is pinned to its bottom edge.
+pub fn VList.is_following_tail(self: ref(VList)) -> bool {
+    return self.follow_tail;
+}
+
+/// Enables or disables tail following; enabling snaps `offset_y` to the bottom
+/// for `viewport_h`.
+pub fn VList.set_follow_tail(self: ^VList, on: bool, viewport_h: i64) {
+    const vh: i64 = clamp_viewport_h(viewport_h);
+    if !on && self.follow_tail {
+        self.offset_y = effective_offset(self.follow_tail, self.offset_y, self.total, vh);
+    }
+    self.follow_tail = on;
+    if on {
+        self.offset_y = max_offset(self.total, vh);
+    }
+}
+
+/// Height of `row` in cells, or 0 when out of range.
+pub fn VList.height(self: ref(VList), row: u64) -> i64 {
+    if row >= self.hi - self.lo {
+        return 0;
+    }
+    return self.heights.get((self.lo + row) as usize);
+}
+
+/// Sum of heights of rows `0..row`, clamped to `total`.
+pub fn VList.top(self: ref(VList), row: u64) -> i64 {
+    const n: u64 = self.hi - self.lo;
+    if row == 0 {
+        return 0;
+    }
+    if row >= n {
+        return self.total;
+    }
+    const s: i64 = bit_prefix(&self.bit, self.lo + row);
+    if s > self.total {
+        return self.total;
+    }
+    if s < 0 {
+        return 0;
+    }
+    return s;
+}
+
+/// Appends a row of height `h` (clamped to `>= 0`), growing the buffer when
+/// full. Returns `true` when applied, or `false` without mutating `self` if
+/// appending would overflow the exact `i64` total height.
+pub fn VList.push(self: ^VList, h: i64) -> bool {
+    var hv: i64 = h;
+    if hv < 0 {
+        hv = 0;
+    }
+    if hv > I64_MAX - self.total {
+        return false;
+    }
+    if self.hi == self.cap {
+        ensure_space(self);
+    }
+    const s: u64 = self.hi;
+    const cap_now: u64 = self.cap;
+    self.heights.set(s as usize, hv);
+    bit_add(^self.bit, cap_now, s, hv);
+    self.hi = s + 1;
+    self.total = self.total + hv;
+    return true;
+}
+
+/// Prepends a row of height `h` (clamped to `>= 0`), growing with front slack
+/// when needed. When not following the tail, shifts `offset_y` by `h` so
+/// visible content stays anchored. Returns `true` when applied, or `false`
+/// without mutating `self` if prepending would overflow the exact `i64` total.
+pub fn VList.prepend(self: ^VList, h: i64) -> bool {
+    var hv: i64 = h;
+    if hv < 0 {
+        hv = 0;
+    }
+    if hv > I64_MAX - self.total {
+        return false;
+    }
+    if self.lo == 0 {
+        ensure_space(self);
+    }
+    const s: u64 = self.lo - 1;
+    const cap_now: u64 = self.cap;
+    self.lo = s;
+    self.heights.set(s as usize, hv);
+    bit_add(^self.bit, cap_now, s, hv);
+    self.total = self.total + hv;
+    if !self.follow_tail {
+        self.offset_y = sat_add_i64(self.offset_y, hv);
+    }
+    return true;
+}
+
+/// Removes the tail row in O(log N) Fenwick rollback; returns `false` when
+/// empty. Clamps `offset_y` to `total` when not following the tail.
+pub fn VList.pop(self: ^VList) -> bool {
+    if self.hi == self.lo {
+        return false;
+    }
+    const s: u64 = self.hi - 1;
+    const cap_now: u64 = self.cap;
+    const old: i64 = self.heights.get(s as usize);
+    self.hi = s;
+    bit_add(^self.bit, cap_now, s, 0 - old);
+    self.heights.set(s as usize, 0);
+    self.total = self.total - old;
+    if !self.follow_tail && self.offset_y > self.total {
+        self.offset_y = self.total;
+    }
+    return true;
+}
+
+/// Pops tail rows until `hi - lo <= new_len`.
+pub fn VList.truncate(self: ^VList, new_len: u64) {
+    while self.hi - self.lo > new_len {
+        self.pop();
+    }
+}
+
+/// Replaces row `row`'s height (clamped to `>= 0`). Rows above the viewport
+/// keep the viewport anchored by adjusting `offset_y` when not following the
+/// tail. Returns `true` when applied (including an unchanged in-bounds row),
+/// or `false` without mutating `self` when `row >= len` or the increase would
+/// overflow the exact `i64` total height.
+pub fn VList.set_height(self: ^VList, row: u64, h: i64) -> bool {
+    const n: u64 = self.hi - self.lo;
+    if row >= n {
+        return false;
+    }
+    var nh: i64 = h;
+    if nh < 0 {
+        nh = 0;
+    }
+    const s: u64 = self.lo + row;
+    const old: i64 = self.heights.get(s as usize);
+    const delta: i64 = nh - old;
+    if delta == 0 {
+        return true;
+    }
+    if delta > 0 && delta > I64_MAX - self.total {
+        return false;
+    }
+    const anchor: i64 = bit_prefix(&self.bit, s);
+    const cap_now: u64 = self.cap;
+    self.heights.set(s as usize, nh);
+    bit_add(^self.bit, cap_now, s, delta);
+    self.total = self.total + delta;
+    if !self.follow_tail {
+        if anchor + old <= self.offset_y {
+            const adjusted: i64 = sat_add_i64(self.offset_y, delta);
+            if adjusted < 0 {
+                self.offset_y = 0;
+            } else {
+                self.offset_y = adjusted;
+            }
+        } else if anchor < self.offset_y {
+            var max_in_row: i64 = anchor;
+            if nh > 0 {
+                max_in_row = anchor + nh - 1;
+            }
+            if self.offset_y > max_in_row {
+                self.offset_y = max_in_row;
+            }
+        }
+    }
+    return true;
+}
+
+/// O(log N) Fenwick binary lifting: largest `row` in `0..len` whose
+/// `top(row) <= y`. Empty lists or `y <= 0` yield `{ row: 0, top: 0 }`;
+/// `y >= total` yields `{ len, total }`.
+pub fn VList.seek(self: ref(VList), y: i64) -> Seek {
+    const n: u64 = self.hi - self.lo;
+    if n == 0 || y <= 0 {
+        return Seek { row: 0, top: 0 };
+    }
+    if y >= self.total {
+        return Seek { row: n, top: self.total };
+    }
+    return seek_raw(self, y);
+}
+
+/// O(log N) Fenwick binary lifting for the unique positive-height row covering
+/// `y` (`0 <= y < total`), skipping zero-height rows whose `top == y`
+/// (including at `y == 0`).
+fn seek_raw(l: ref(VList), y: i64) -> Seek {
+    const limit: u64 = l.hi;
+    var idx: u64 = 0;
+    var acc: i64 = 0;
+    var step: u64 = l.cap;
+    while step > 0 {
+        const next: u64 = idx + step;
+        if next <= limit {
+            const cand: i64 = sat_add_i64(acc, l.bit.get(next as usize));
+            if cand <= y {
+                idx = next;
+                acc = cand;
+            }
+        }
+        step = step >> 1;
+    }
+    return Seek { row: idx - l.lo, top: acc };
+}
+
+/// Scrolls to `y`, clamped to `0..=max(0, total - viewport_h)`; pins tail
+/// following at the bottom.
+pub fn VList.scroll_to(self: ^VList, y: i64, viewport_h: i64) {
+    const vh: i64 = clamp_viewport_h(viewport_h);
+    const max_off: i64 = max_offset(self.total, vh);
+    const clamped: i64 = clamp_i64(y, 0, max_off);
+    self.offset_y = clamped;
+    self.follow_tail = clamped >= max_off;
+}
+
+/// Scrolls by `dy` cells. An upward scroll always disengages tail following.
+pub fn VList.scroll_by(self: ^VList, dy: i64, viewport_h: i64) {
+    const vh: i64 = clamp_viewport_h(viewport_h);
+    const eff: i64 = effective_offset(self.follow_tail, self.offset_y, self.total, vh);
+    const target: i64 = sat_add_i64(eff, dy);
+    if dy < 0 {
+        self.follow_tail = false;
+        self.scroll_to(target, vh);
+        self.follow_tail = false;
+    } else {
+        self.scroll_to(target, vh);
+    }
+}
+
+/// Current visible row window plus the effective viewport offset and tail
+/// state.
+pub fn VList.visible_range(self: ref(VList), viewport_h: i64, overscan: u64) -> VisibleRange {
+    const n: u64 = self.hi - self.lo;
+    const vh: i64 = clamp_viewport_h(viewport_h);
+    const max_off: i64 = max_offset(self.total, vh);
+    const eff: i64 = effective_offset(self.follow_tail, self.offset_y, self.total, vh);
+    var first_raw: u64 = 0;
+    var end_raw: u64 = 0;
+    if n == 0 || vh == 0 || self.total == 0 || eff >= self.total {
+        const r: u64 = self.seek(eff).row;
+        first_raw = r;
+        end_raw = r;
+    } else {
+        const bottom: i64 = sat_add_i64(eff, vh);
+        var vis_end: i64 = bottom;
+        if bottom > self.total {
+            vis_end = self.total;
+        }
+        first_raw = seek_raw(self, eff).row;
+        end_raw = seek_raw(self, vis_end - 1).row + 1;
+    }
+    var first: u64 = 0;
+    if first_raw > overscan {
+        first = first_raw - overscan;
+    }
+    var er_cl: u64 = end_raw;
+    if end_raw > n {
+        er_cl = n;
+    }
+    var end: u64 = er_cl + overscan;
+    if overscan >= n - er_cl {
+        end = n;
+    }
+    const first_y: i64 = self.top(first);
+    return VisibleRange {
+        first: first,
+        end: end,
+        first_y: first_y,
+        offset_y: eff,
+        total_rows: self.total,
+        at_bottom: eff >= max_off,
+    };
+}

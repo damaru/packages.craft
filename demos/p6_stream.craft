@@ -1,0 +1,171 @@
+// p6_stream.craft — P6.2 demo: fragmented terminal-input reassembly.
+//
+// Feeds byte sequences through the P6.2 stream assembler
+// (packages/terminal/src/stream.craft), which buffers partial sequences across
+// reads and drives the P6.1 escape decoder. Each case is fed atomically, in
+// 2-byte chunks, and byte-at-a-time; all three must reassemble to the same
+// decoded events. Covers byte-at-a-time CSI, split OSC control strings,
+// bracketed-paste bursts (incl. a closer split across feeds), SS3 keys, focus
+// reports and split UTF-8 scalars. The pty-driven end-to-end check is
+// demos/p6_stream_reader.craft run under tests/pty_harness.py. Prints PASS and
+// exits 0, or prints FAIL lines and exits non-zero.
+//
+// NOTE: the input helpers take the byte buffer as a borrowed `str`, never by
+// value — a `text.String` passed by value is moved (its buffer transferred), so
+// reusing it across calls would read freed memory.
+
+use io = include(std/io.craft);
+use text = include(std/str.craft);
+use esc = include(../terminal/src/escape.craft);
+use stream = include(../terminal/src/stream.craft);
+
+// Build a byte buffer from a literal.
+fn mkb(const N: usize, bs: [N]u8) -> text.String {
+    var out: text.String = text.String.new();
+    var i: usize = 0;
+    while i < N {
+        out.push_byte(bs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Drain every available event from `st` into `out`, joined by "|". Paste events
+// render as `Paste[payload]` using the stream's captured payload.
+fn drain(st: ^stream.Stream, out: ^text.String, final: bool) -> void {
+    while true {
+        match st.next(final) {
+            Option.Some(ev) => {
+                if out.len() > 0 {
+                    out.push_str("|");
+                }
+                match ev {
+                    esc.Event.Paste(_) => {
+                        out.push_str("Paste[");
+                        const p: text.String = st.last_paste();
+                        out.push_str(p.as_str());
+                        out.push_str("]");
+                    }
+                    _ => {
+                        const d: text.String = esc.describe(ev);
+                        out.push_str(d.as_str());
+                    }
+                }
+            }
+            Option.None => {
+                break;
+            }
+        }
+    }
+}
+
+// Feed `data` (a borrowed byte view) to a fresh stream in chunks of at most
+// `frag` bytes, draining after each chunk, then flush. Returns the joined event
+// renderings. `data` is borrowed so the caller's buffer stays valid across calls.
+fn render(data: str, frag: usize) -> text.String {
+    var s: stream.Stream = stream.Stream.new();
+    var out: text.String = text.String.new();
+    var off: usize = 0;
+    while off < data.len {
+        var end: usize = off + frag;
+        if end > data.len {
+            end = data.len;
+        }
+        s.feed(data[off..end]);
+        off = end;
+        drain(^s, ^out, false);
+    }
+    drain(^s, ^out, true);
+    return out;
+}
+
+// Check that `data` reassembles to `want` at atomic, 2-byte and 1-byte feeds.
+fn check(label: str, data: text.String, want: str) -> u32 {
+    var fails: u32 = 0;
+    const ds: str = data.as_str();
+    if render(data.as_str(), data.len() + 1).as_str() != want {
+        io.println("FAIL:", label, "(atomic)");
+        io.println("   got:", render(data.as_str(), data.len() + 1).as_str());
+        io.println("  want:", want);
+        fails = fails + 1;
+    }
+    if render(data.as_str(), 2).as_str() != want {
+        io.println("FAIL:", label, "(2-byte)");
+        io.println("   got:", render(data.as_str(), 2).as_str());
+        io.println("  want:", want);
+        fails = fails + 1;
+    }
+    if render(data.as_str(), 1).as_str() != want {
+        io.println("FAIL:", label, "(1-byte)");
+        io.println("   got:", render(data.as_str(), 1).as_str());
+        io.println("  want:", want);
+        fails = fails + 1;
+    }
+    return fails;
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+
+    // Byte-at-a-time CSI: ESC [ A reassembles to one up-arrow key.
+    fails = fails + check("CSI A", mkb(3, [0x1b, 0x5b, 0x41]), "Key(57352,0,1,57352,-)");
+
+    // SS3 function key split across feeds.
+    fails = fails + check("SS3 P", mkb(3, [0x1b, 0x4f, 0x50]), "Key(57364,0,1,57364,-)");
+
+    // Tilde key (Home) split across feeds.
+    fails = fails + check("CSI 1~ Home", mkb(4, [0x1b, 0x5b, 0x31, 0x7e]), "Key(57356,0,1,57356,-)");
+
+    // Split OSC control string terminated by BEL.
+    fails = fails + check("OSC BEL", mkb(7, [0x1b, 0x5d, 0x30, 0x3b, 0x68, 0x69, 0x07]), "Unknown(0,7)");
+
+    // Split OSC control string terminated by ST (ESC \).
+    fails = fails + check("OSC ST", mkb(8, [0x1b, 0x5d, 0x30, 0x3b, 0x68, 0x69, 0x1b, 0x5c]), "Unknown(0,8)");
+
+    // Bracketed paste burst; the closer is split across feeds at frag=1.
+    fails = fails + check("paste burst", mkb(17, [0x1b, 0x5b, 0x32, 0x30, 0x30, 0x7e, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x1b, 0x5b, 0x32, 0x30, 0x31, 0x7e]), "Paste[hello]");
+
+    // Empty paste: opener immediately followed by closer.
+    fails = fails + check("empty paste", mkb(12, [0x1b, 0x5b, 0x32, 0x30, 0x30, 0x7e, 0x1b, 0x5b, 0x32, 0x30, 0x31, 0x7e]), "Paste[]");
+
+    // Paste whose payload contains a stray ESC (not a delimiter). The expected
+    // rendering carries the raw 0x1b byte, so it is built with push_byte.
+    const esc_paste: text.String = mkb(16, [0x1b, 0x5b, 0x32, 0x30, 0x30, 0x7e, 0x61, 0x1b, 0x58, 0x62, 0x1b, 0x5b, 0x32, 0x30, 0x31, 0x7e]);
+    var esc_want: text.String = text.String.new();
+    esc_want.push_str("Paste[a");
+    esc_want.push_byte(0x1b);
+    esc_want.push_str("Xb]");
+    if render(esc_paste.as_str(), 1).as_str() != esc_want.as_str() {
+        io.println("FAIL: paste with ESC inside");
+        io.println("   got:", render(esc_paste.as_str(), 1).as_str());
+        io.println("  want:", esc_want.as_str());
+        fails = fails + 1;
+    }
+
+    // Focus in / focus out reports split across feeds.
+    fails = fails + check("focus in out", mkb(6, [0x1b, 0x5b, 0x49, 0x1b, 0x5b, 0x4f]), "Focus(1)|Focus(0)");
+
+    // Split UTF-8 scalar (e-acute) fed one byte at a time.
+    fails = fails + check("utf8 split", mkb(2, [0xc3, 0xa9]), "Key(233,0,1,233,-)");
+
+    // Mixed stream: plain text, a key, a paste, more text.
+    fails = fails + check("mixed", mkb(20, [0x61, 0x1b, 0x5b, 0x41, 0x1b, 0x5b, 0x32, 0x30, 0x30, 0x7e, 0x7a, 0x7a, 0x1b, 0x5b, 0x32, 0x30, 0x31, 0x7e, 0x62, 0x63]), "Key(97,0,1,97,-)|Key(57352,0,1,57352,-)|Paste[zz]|Key(98,0,1,98,-)|Key(99,0,1,99,-)");
+
+    // Fragmented vs atomic must agree exactly on a longer mixed input.
+    const long: text.String = mkb(22, [0x1b, 0x5b, 0x41, 0x1b, 0x5b, 0x32, 0x30, 0x30, 0x7e, 0x71, 0x1b, 0x5b, 0x32, 0x30, 0x31, 0x7e, 0x1b, 0x4f, 0x50, 0x1b, 0x5b, 0x49]);
+    const atomic_r: text.String = render(long.as_str(), long.len() + 1);
+    const frag_r: text.String = render(long.as_str(), 1);
+    if atomic_r.as_str() != frag_r.as_str() {
+        io.println("FAIL: fragmented != atomic");
+        io.println("   atomic:", atomic_r.as_str());
+        io.println("   frag:  ", frag_r.as_str());
+        fails = fails + 1;
+    }
+
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

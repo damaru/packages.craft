@@ -1,0 +1,354 @@
+// screen.craft — terminal screen model (task P12.1).
+//
+// Port of the upstream terminal/screen, scoped to the parts whose
+// dependencies exist in this port. Upstream's `Screen` is the frame owner: it
+// keeps the cell grid, the encoder, the input decoder, the output buffer and
+// the present/damage bookkeeping across frames. `present` encodes the grid
+// diff into `out`; `read_event` decodes events and acts on what the terminal
+// says about itself.
+//
+// This port keeps the parts whose dependencies exist in the tree:
+//   - the grid (grid.craft, P2.2) as the cell store and scissor/damage owner,
+//   - the full-frame encoder (encode.craft) as the `out` producer,
+//   - the present/damage/staleness bookkeeping (`Drawn`, `stale`, `present`,
+//     `sc_resize_grid`, `sc_apply_term_size`, `fit`),
+//   - cell access and the scissor/viewport stack delegated to the grid,
+//   - the resize/fit path (`fit`, `trows`, `inline`),
+//   - `wait_deadline` over `esc_due`.
+//
+// Deferred (their modules are not ported yet — see PORT-PLAN P12.3..P12.6):
+//   - `Look` / `Caps` / `Ground` / `Modes`: Upstream's screen reads a `Look` for
+//     its colour depth, glyphs, links, width method and ground, and syncs a
+//     `Caps` from terminal replies. Those types do not exist in this port, so
+//     the packed look key Upstream computes via `look_key(look, cols, rows)` is
+//     supplied by the caller as an opaque `look: u64` (see `Screen.stale` /
+//     `Screen.present`), and `hover` / `ground` are plain fields on the screen.
+//   - the incremental `diff` encoder (P12.3): `present` encodes the whole grid
+//     with the existing full-frame `encode` instead of a diff. Semantics
+//     ("produce this frame's bytes when stale") are preserved; only the
+//     byte-level delta is not yet minimized.
+//   - `Host` integration (`Host.show`, `sc_heard`, `sc_resized`, `sc_ground`,
+//     `sc_sync_caps_in`, `sc_apply_caps`, palette handling) and the input
+//     decoder (`read_event`, `keys_from_start`, `keys_from_host`): these need
+//     the host (P12.6), caps/replies (P12.4) and stream/input (P6) wiring that
+//     is not yet connected to a screen. The resize/resume bookkeeping they
+//     drive is reduced here to the grid-resize + dirty + drawn reset that
+//     `Screen.fit` performs.
+//
+// Deviations from upstream (see the task report):
+//   * Coordinates/dimensions are `u32` (Upstream `u16`/`u64`), clamped to
+//     `grid.GRID_MAX_DIM` (65535), matching grid.craft's convention.
+//   * `out` is a `std/str.String` frame buffer rather than `std.bytes.Bytes`
+//     (the ported encoder writes a `String`).
+//   * `Drawn` stores `hover: Option(Spot)` and `ground: u32` directly (Upstream
+//     reads them off `Look`); `look` is the caller-supplied packed key.
+//   * `present` uses the full-frame encoder and commits the grid afterwards
+//     (front := next) so the damage bitset reflects only new changes; Upstream's
+//     `diff` advances the sent state incrementally instead.
+
+use text = include(std/str.craft);
+use derive = include(std/derive.craft);
+use grid = include(./grid.craft);
+use cm = include(./cell.craft);
+use area = include(../../tokens/src/area.craft);
+use enc = include(./encode.craft);
+
+// ---- look proxies (Look/Caps not yet ported) ---------------------------------
+
+/// A cell the pointer is over (Upstream `terminal.Spot`).
+pub struct Spot {
+    pub col: u16,
+    pub row: u16,
+}
+derive.derive_eq(Spot);
+
+/// The last presented frame's stamp: app revision, packed look key, hover cell
+/// and ground stamp (Upstream `terminal.Drawn`).
+pub struct Drawn {
+    pub rev: u64,
+    pub look: u64,
+    pub hover: Option(Spot),
+    pub ground: u32,
+}
+
+fn spot_eq(a: Spot, b: Spot) -> bool {
+    return a.col == b.col && a.row == b.row;
+}
+
+fn spot_opt_eq(a: Option(Spot), b: Option(Spot)) -> bool {
+    return match a {
+        Option.None => match b {
+            Option.None => true,
+            Option.Some(_) => false,
+        },
+        Option.Some(x) => match b {
+            Option.None => false,
+            Option.Some(y) => spot_eq(x, y),
+        },
+    };
+}
+
+fn drawn_eq(a: Drawn, b: Drawn) -> bool {
+    if a.rev != b.rev || a.look != b.look || a.ground != b.ground {
+        return false;
+    }
+    return spot_opt_eq(a.hover, b.hover);
+}
+
+// ---- helpers -------------------------------------------------------------------
+
+fn clamp_dim(v: u32) -> u32 {
+    if v > grid.GRID_MAX_DIM {
+        return grid.GRID_MAX_DIM;
+    }
+    return v;
+}
+
+fn min_u32(a: u32, b: u32) -> u32 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+/// Builds the frame stamp for `(rev, look)` against the current hover/ground.
+fn mk_drawn(rev: u64, look: u64, hover: Option(Spot), ground: u32) -> Drawn {
+    return Drawn { rev: rev, look: look, hover: hover, ground: ground };
+}
+
+
+// ---- Screen --------------------------------------------------------------------
+
+/// The terminal screen: a cell grid, the encoded frame buffer, the size the
+/// terminal reported, and the present/damage bookkeeping. Mirrors Upstream's
+/// `terminal.Screen` for the ported subset (see the file header).
+pub struct Screen {
+    /// The cell grid (cell store, scissor stack, damage bits).
+    pub grid: grid.Grid,
+    /// The most recent encoded frame (empty until the first `present`).
+    pub out: text.String,
+    /// Current grid width in columns.
+    pub cols: u32,
+    /// Current grid height in rows.
+    pub rows: u32,
+    /// The terminal's own row count (Upstream `trows`); an inline screen may have
+    /// fewer grid rows than this.
+    pub trows: u32,
+    /// Rows of an inline screen (`HostOptions.inline`); 0 for the alternate
+    /// screen. Bounds the grid height when non-zero.
+    pub inline: u32,
+    /// Whether the caller requested a repaint on the next `present`.
+    pub dirty: bool,
+    /// The stamp of the last presented frame, or `None` before the first.
+    pub drawn: Option(Drawn),
+    /// Whether the terminal reports focus (DEC mode 1004); true until it says
+    /// otherwise.
+    pub focused: bool,
+    /// Whether the terminal has reported the size the screen has in band
+    /// (DEC mode 2048), so a host report of that size is not another change.
+    pub inband: bool,
+    /// When a pending incomplete escape/reply/paste expires; 0 for none.
+    pub esc_due: u64,
+    /// Whether the next input read is freshly arrived (Upstream `fresh`).
+    pub fresh: bool,
+    /// The cell the pointer is over (a minimal stand-in for `Look.hover`).
+    pub hover: Option(Spot),
+    /// Ground stamp (a minimal stand-in for `Look.ground`).
+    pub ground: u32,
+}
+
+/// Creates a `cols x rows` screen with a clean grid, an empty output buffer,
+/// and `drawn = None` (so the first `present` always encodes).
+pub fn Screen.new(cols: u32, rows: u32) -> Screen {
+    const c: u32 = clamp_dim(cols);
+    const r: u32 = clamp_dim(rows);
+    return Screen {
+        grid: grid.Grid.new(c, r),
+        out: text.String.new(),
+        cols: c,
+        rows: r,
+        trows: r,
+        inline: 0,
+        dirty: true,
+        drawn: Option.None,
+        focused: true,
+        inband: false,
+        esc_due: 0,
+        fresh: true,
+        hover: Option.None,
+        ground: 0,
+    };
+}
+
+/// Whether the frame stamp changed or the screen needs a repaint: dirty, or no
+/// stamp yet, or a stamp whose `(rev, look, hover, ground)` differs.
+pub fn Screen.stale(self: ref Screen, rev: u64, look: u64) -> bool {
+    if self.dirty {
+        return true;
+    }
+    const cur: Drawn = mk_drawn(rev, look, self.hover, self.ground);
+    return match self.drawn {
+        Option.Some(prev) => !drawn_eq(prev, cur),
+        Option.None => true,
+    };
+}
+
+/// Resizes only the backing grid when dimensions changed; returns whether they
+/// did (Upstream `sc_resize_grid`, minus the encoder/out-capacity bookkeeping).
+fn sc_resize_grid(u: ^Screen, cols: u32, rows: u32) -> bool {
+    if cols != u.cols || rows != u.rows {
+        u.cols = cols;
+        u.rows = rows;
+        u.dirty = true;
+        u.grid.resize(cols, rows);
+        return true;
+    }
+    return false;
+}
+
+/// Applies a clamped terminal size, updating `trows` and clamping grid rows to
+/// `inline`. Returns whether the terminal or grid dimensions changed. The
+/// encoder `rows_clamped` flag and the inline `inline_area` reservation are
+/// deferred with the P12.3 encoder.
+fn sc_apply_term_size(scr: ^Screen, cols: u32, rows: u32) -> bool {
+    const cc: u32 = clamp_dim(cols);
+    const rr: u32 = clamp_dim(rows);
+    const grid_rows: u32 = if scr.inline == 0 { rr } else { min_u32(scr.inline, rr) };
+    const term_changed: bool = cc != scr.cols || rr != scr.trows;
+    const grid_changed: bool = sc_resize_grid(scr, cc, grid_rows);
+    scr.trows = rr;
+    if term_changed || grid_changed {
+        scr.dirty = true;
+        return true;
+    }
+    return false;
+}
+
+/// Follows the terminal to `cols x rows`: the next frame lays out at the new
+/// size and repaints every cell (clamping grid rows to `inline`).
+pub fn Screen.fit(self: ^Screen, cols: u32, rows: u32) -> void {
+    if sc_apply_term_size(self, cols, rows) {
+        self.inband = false;
+        self.drawn = Option.None;
+    }
+}
+
+/// Encodes the grid into `out` when stale, returning the bytes written (0 when
+/// unchanged). Staleness is `dirty` or a changed frame stamp; the full-frame
+/// encoder stands in for Upstream's incremental `diff` (see the file header).
+pub fn Screen.present(self: ^Screen, rev: u64, look: u64) -> u64 {
+    if !self.stale(rev, look) {
+        return 0;
+    }
+    self.out.clear();
+    enc.encode(&self.grid, ^self.out);
+    // Advance the sent state: front := next, clearing the damage the encoder
+    // just serialized (Upstream's `diff` does this incrementally).
+    self.grid.commit();
+    self.dirty = false;
+    self.drawn = Option.Some(Drawn { rev: rev, look: look, hover: self.hover, ground: self.ground });
+    return self.out.len() as u64;
+}
+
+/// The earliest deadline the event loop's poll wait must wake by: the earlier of
+/// `deadline` (0 = wait forever) and any pending ambiguous-escape/reply/paste
+/// deadline (`esc_due`).
+pub fn Screen.wait_deadline(self: ref Screen, deadline: u64) -> u64 {
+    if self.esc_due == 0 {
+        return deadline;
+    }
+    if deadline == 0 {
+        return self.esc_due;
+    }
+    if self.esc_due < deadline {
+        return self.esc_due;
+    }
+    return deadline;
+}
+
+// ---- cell access over the grid -------------------------------------------------
+
+/// The pending cell at `(col, row)` (blank when out of bounds).
+pub fn Screen.cell(self: ref Screen, col: u32, row: u32) -> cm.Cell {
+    return self.grid.cell(col, row);
+}
+
+/// The committed cell at `(col, row)` (blank when out of bounds).
+pub fn Screen.front_cell(self: ref Screen, col: u32, row: u32) -> cm.Cell {
+    return self.grid.front_cell(col, row);
+}
+
+/// The pending cell's display width at `(col, row)` (0 out of bounds).
+pub fn Screen.cell_width(self: ref Screen, col: u32, row: u32) -> u8 {
+    return self.grid.cell_width(col, row);
+}
+
+/// The pending cell's style at `(col, row)`.
+pub fn Screen.cell_style(self: ref Screen, col: u32, row: u32) -> cm.Style {
+    return self.grid.cell_style(col, row);
+}
+
+/// The pending cell's text at `(col, row)` (owned; "" for continuation cells).
+pub fn Screen.cell_text(self: ^Screen, col: u32, row: u32) -> text.String {
+    return self.grid.cell_text(col, row);
+}
+
+/// Writes `ch` with `style` at `(col, row)` (no clipping).
+pub fn Screen.put_char(self: ^Screen, col: u32, row: u32, ch: u32, style: cm.Style) -> void {
+    self.grid.put_char(col, row, ch, style);
+}
+
+// ---- scissor / viewport --------------------------------------------------------
+
+/// The active scissor rectangle.
+pub fn Screen.clip_rect(self: ref Screen) -> area.Area {
+    return self.grid.clip_rect();
+}
+
+/// Pushes `r` intersected with the current clip.
+pub fn Screen.push_clip(self: ^Screen, r: area.Area) -> void {
+    self.grid.push_clip(r);
+}
+
+/// Pops the scissor stack one level.
+pub fn Screen.pop_clip(self: ^Screen) -> void {
+    self.grid.pop_clip();
+}
+
+/// Resets the scissor stack to the full grid.
+pub fn Screen.reset_clips(self: ^Screen) -> void {
+    self.grid.reset_clips();
+}
+
+// ---- damage tracking -----------------------------------------------------------
+
+/// Whether any row is damaged.
+pub fn Screen.has_damage(self: ref Screen) -> bool {
+    return self.grid.has_damage();
+}
+
+/// Whether row `row` is damaged.
+pub fn Screen.is_row_damaged(self: ref Screen, row: u64) -> bool {
+    return self.grid.is_row_damaged(row);
+}
+
+/// Drops damage bits of rows whose `next` equals `front`; returns how many rows
+/// are left damaged.
+pub fn Screen.settle_damage(self: ^Screen) -> u64 {
+    return self.grid.settle_damage();
+}
+
+/// Copies every damaged row from `next` into `front`.
+pub fn Screen.commit(self: ^Screen) -> void {
+    self.grid.commit();
+}
+
+/// Marks every row damaged (keeps `next`).
+pub fn Screen.mark_all_damaged(self: ^Screen) -> void {
+    self.grid.mark_all_damaged();
+}
+
+/// Invalidates `front` and marks every row damaged (keeps `next`).
+pub fn Screen.invalidate(self: ^Screen) -> void {
+    self.grid.invalidate();
+}

@@ -1,0 +1,2384 @@
+// rich_text.craft — rich-text span model and layout kernel (tasks P3.3 + P3.4).
+//
+// Port of the upstream ui/tokens/rich_text. Part 1 (P3.3) is the
+// span/attribute model: styled UTF-8 text spans (`TextSpan`) over a
+// concatenated byte buffer (`RichDoc.text`), a style table (`RichDoc.styles`),
+// the ordered inline element list (`RichItem` = text span | inline atom), the
+// style and font resolution helpers, the `RichMeasurer` protocol with its
+// deterministic `FixedMeasurer`, the `RichDoc` builders and `RichDoc.validate`.
+//
+// Part 2 (task P3.4) is the layout kernel: the `PositionedRun` / `RichLine` /
+// `RichLayout` output records, deterministic line breaking (`Words`, `NoWrap`,
+// `Anywhere`), overflow clipping / ellipsis / fade resolution, `max_lines`
+// capping, and UAX #9 RTL reordering — all driven by `layout_rich`.
+//
+// The kernel's helpers are `pub` rather than private: Craft gives a generic
+// instantiation the *caller's* unit, so a private helper reached from a generic
+// function is an unresolved symbol at link time. They stay internal to the
+// tokens package by convention.
+//
+// Deviations from upstream (see also PORT-PLAN.md):
+//   * Craft structs have no field defaults, so `TextStyle.default()` spells
+//     every Upstream default out explicitly and callers must write full struct
+//     literals. Upstream's `..s` struct spread in `TextStyle.with_flag` becomes a
+//     value copy plus a single field write.
+//   * Upstream's growable `str` (`RichDoc.text`) maps to an owned
+//     `std/str.String` (P1.4 / P3.2 precedent); reads go through `as_str()`.
+//     Craft has no owned-borrow return into a parser buffer, so spans index
+//     the buffer by byte offset instead of handing out borrowed slices.
+//   * Upstream's `mut d: RichDoc` in-out parameter is a `self: ^RichDoc` method
+//     (Craft has no `mut` value parameters).
+//   * Upstream's named-field enum payloads (`RichError.SpanOutOfBounds { item_ix,
+//     start, len }`) are positional variants here
+//     (`SpanOutOfBounds(u32, u32, u32)`), per CONVENTIONS.md.
+//   * Upstream's `Result<u16, RichError>` is Craft's `u16 or RichError`.
+//   * Upstream's `@derive(Copy, Eq, Hash, Show)` becomes `derive.derive_eq`
+//     only: value structs are already Copy in Craft, `Hash` is unused by part
+//     1, and `Show` cannot be derived where a field has no `Format`
+//     (`Pt64`, `TokColor`).
+//   * Upstream's `trait RichMeasurer` is a Craft `protocol`; the impl is an
+//     `implement` block and trait methods take `self: ref(M)`.
+//   * `std.text.char_count` / `std.text.is_char_boundary` are
+//     `std/utf8.char_count` / `std/utf8.is_char_boundary`.
+//   * `std.i64.saturating_add` / `saturating_mul` are local helpers (Craft
+//     arithmetic wraps); `@inline` has no Craft counterpart.
+//   * Upstream's `priv fn validate_doc(doc)` is the method `RichDoc.validate`.
+//
+// Part 2 (P3.4) deviations:
+//   * Upstream's `mut out: RichLayout` / `mut st: LayoutState` in-out parameters
+//     are `^RichLayout` / `^LayoutState` exclusive-borrow parameters.
+//   * Upstream's `..run` / `..line` struct spreads become a value copy plus the
+//     field writes the spread would have overridden.
+//   * `std.text.decode_char_bounded` is `measure.craft`'s decoder (made `pub`
+//     for this), `std.text.cluster_bounded` is `measure.craft`'s, and
+//     `std.text.floor_char_boundary` / `std.text.is_whitespace` are local
+//     helpers here — the port has no stdlib equivalent for either.
+//   * `bidi` (upstream)'s private `reverse_range` is the local `reverse_runs`.
+//   * Upstream's `std.mem.replace` swap of `scratch_bidi` and `runs` is the
+//     prelude `swap` on the two exclusive field borrows.
+//   * `TextWrap.NoWrap | TextWrap.Anywhere` (an or-pattern arm in Upstream) is
+//     two arms sharing `layout_fixed_wrap`, since or-patterns are unreliable
+//     in craft 0.1.0.
+//   * The `Clip | FadeEnd | EllipsisEnd` arm of `truncate_tail_runs` is three
+//     arms sharing `clip_tail`, which returns whether Upstream's early
+//     `return true` (keep the line's runs) applies.
+
+use text = include(std/str.craft);
+use vec = include(std/vec.craft);
+use utf8 = include(std/utf8.craft);
+use derive = include(std/derive.craft);
+use pt64 = include(./pt64.craft);
+use theme = include(./theme.craft);
+use meas = include(./measure.craft);
+use bidi = include(./bidi.craft);
+
+// ---- style flag bits ---------------------------------------------------------
+
+/// Style flag bits stored in `TextStyle.flags`.
+pub const TEXT_FLAG_NONE: u8 = 0;
+pub const TEXT_FLAG_ITALIC: u8 = 1;
+pub const TEXT_FLAG_UNDERLINE: u8 = 2;
+pub const TEXT_FLAG_STRIKETHROUGH: u8 = 4;
+pub const TEXT_FLAG_TABULAR_NUMS: u8 = 8;
+
+/// Canonical ellipsis string measured via `RichMeasurer.metrics`/`measure_text`
+/// when truncating (U+2026).
+pub const RICH_ELLIPSIS: str = "…";
+
+// ---- policy enums ------------------------------------------------------------
+
+/// How a line is truncated when it overflows `max_width` (under
+/// `TextWrap.NoWrap`) or when `max_lines > 0` drops subsequent lines.
+pub enum TextOverflow {
+    Clip,
+    EllipsisEnd,
+    EllipsisStart,
+    EllipsisMiddle,
+    /// Clips like `Clip` without appending an ellipsis and sets the line's
+    /// `fade_width` (in raw `Pt64` units, 1/64 pt, clamped to `max_width`) when
+    /// a line overflows horizontally.
+    FadeEnd(u32),
+}
+
+/// Paragraph base direction for `layout_rich` (P3.4). `Ltr` (default) skips bidi
+/// scanning entirely; `Auto` picks the first strong directional scalar in the
+/// document (defaulting to `Ltr`); `Rtl` resolves paragraph level 1 and reorders
+/// each line into visual left-to-right order (UAX #9 W7/N1/N2/I2 + L2).
+pub enum TextDirection {
+    Auto,
+    Ltr,
+    Rtl,
+}
+
+/// Line-breaking policy for `layout_rich` (P3.4). Explicit `\n` (and `\r\n`)
+/// always forces a break regardless of policy.
+pub enum TextWrap {
+    Words,
+    NoWrap,
+    Anywhere,
+}
+
+/// Horizontal alignment of each laid-out line within `max_width` (P3.4).
+pub enum TextAlign {
+    Start,
+    Center,
+    End,
+}
+
+/// Vertical alignment of an `InlineAtom` within its line box (P3.4).
+pub enum AtomAlign {
+    Baseline,
+    Center,
+    Top,
+    Bottom,
+}
+
+// `TextOverflow` carries a payload; the four unit enums above get structural
+// Eq from the compiler (deriving it there is E506).
+derive.derive_eq(TextOverflow);
+
+// ---- style / span / atom records (the upstream rich_text) ---------------------------
+
+/// Style descriptor for a `RichDoc` span or paragraph.
+///
+/// `doc.styles[0]` governs paragraph-level `max_lines`, `overflow`, `wrap`, and
+/// `align`; per-span `color`, `font`, `size`, `line_height`, `letter_spacing`,
+/// `weight`, and `flags` apply to each individual run. `line_height == 0` uses
+/// auto metrics (`ascent + descent + leading`); `max_lines == 0` allows
+/// unlimited lines.
+pub struct TextStyle {
+    pub size: pt64.Pt64,
+    pub line_height: pt64.Pt64,
+    pub letter_spacing: pt64.Pt64,
+    pub color: theme.TokColor,
+    pub font: theme.FontSlot,
+    pub max_lines: u16,
+    pub weight: u16,
+    pub overflow: TextOverflow,
+    pub wrap: TextWrap,
+    pub align: TextAlign,
+    pub direction: TextDirection,
+    pub flags: u8,
+}
+derive.derive_eq(TextStyle);
+
+/// Vertical font metrics in raw `Pt64` units (1/64 logical point). Distinct from
+/// `ui.FontMetrics`, which stores `f32` points without `x_height`.
+pub struct RichFontMetrics {
+    pub ascent: i64,
+    pub descent: i64,
+    pub leading: i64,
+    pub cap_height: i64,
+    pub x_height: i64,
+}
+derive.derive_eq(RichFontMetrics);
+
+/// UTF-8 byte range into `RichDoc.text` referencing a style slot.
+pub struct TextSpan {
+    pub start: u32,
+    pub len: u32,
+    pub tag: u32,
+    pub style_ix: u16,
+}
+derive.derive_eq(TextSpan);
+
+/// Indivisible inline object (icon, badge, avatar, chip) in raw `Pt64` units.
+/// `baseline` is the distance from the atom's top edge to its baseline when
+/// `align == AtomAlign.Baseline`.
+pub struct InlineAtom {
+    pub width: i64,
+    pub height: i64,
+    pub baseline: i64,
+    pub id: u32,
+    pub style_ix: u16,
+    pub align: AtomAlign,
+}
+derive.derive_eq(InlineAtom);
+
+/// One inline element inside a `RichDoc`.
+pub enum RichItem {
+    Text(TextSpan),
+    Atom(InlineAtom),
+}
+derive.derive_eq(RichItem);
+
+/// Errors returned by the `RichDoc` builders and by document validation.
+pub enum RichError {
+    /// `(item_ix, span.start, span.len)` — the span runs past `doc.text`.
+    SpanOutOfBounds(u32, u32, u32),
+    /// `(item_ix, offset)` — the span starts or ends mid-UTF-8 sequence.
+    SpanNotCharBoundary(u32, u32),
+    /// `(item_ix, style_ix)` — no style was pushed at that slot.
+    InvalidStyle(u32, u16),
+    TextTooLong,
+    TooManyStyles,
+    TooManyItems,
+}
+derive.derive_eq(RichError);
+
+/// Owned rich-text input document: concatenated UTF-8 text backing buffer,
+/// style table, and ordered sequence of text spans and inline atoms.
+///
+/// `styles[0]` carries the paragraph-level `max_lines` / `overflow` / `wrap` /
+/// `align`; per-run `color`, `font`, `size`, `line_height`, `letter_spacing`,
+/// `weight` and `flags` apply to each individual span.
+pub struct RichDoc {
+    pub text: text.String,
+    pub styles: vec.Vec(TextStyle),
+    pub items: vec.Vec(RichItem),
+}
+
+// ---- measurer interface -------------------------------------------------------
+
+/// Pure text-measurement interface consumed by `layout_rich` (P3.4).
+/// Implementations return raw `Pt64` (1/64 pt) values; negative widths are
+/// clamped to `0` by the caller.
+pub protocol RichMeasurer(M: type) {
+    fn measure_text(self: ref(M), text: str, style: TextStyle) -> i64;
+    fn metrics(self: ref(M), style: TextStyle) -> RichFontMetrics;
+}
+
+/// Deterministic fixed-width measurer for headless tests. Each Unicode scalar
+/// advances by `char_width`, with `style.letter_spacing.raw` applied between
+/// adjacent scalars (clamped at `0`).
+pub struct FixedMeasurer {
+    pub char_width: i64,
+    pub font_metrics: RichFontMetrics,
+}
+derive.derive_eq(FixedMeasurer);
+
+/// Constructs a `FixedMeasurer` from a per-scalar advance and font metrics in
+/// raw `Pt64`.
+pub fn FixedMeasurer.new(char_width: i64, font_metrics: RichFontMetrics) -> FixedMeasurer {
+    return FixedMeasurer { char_width: char_width, font_metrics: font_metrics };
+}
+
+/// `char_count(text) * clamp(char_width) + (char_count - 1) * letter_spacing`,
+/// saturating and clamped at `0`; empty text measures `0`.
+pub fn FixedMeasurer.measure_text(self: ref(FixedMeasurer), text: str, style: TextStyle) -> i64 {
+    const count: u64 = utf8.char_count(text) as u64;
+    if count == 0 {
+        return 0;
+    }
+    const cw: i64 = clamp_nonneg(self.char_width);
+    var n: i64 = count as i64;
+    if count > 9223372036854775807 {
+        n = 9223372036854775807;
+    }
+    const base: i64 = sat_mul_i64(n, cw);
+    const gaps: i64 = n - 1;
+    const track: i64 = sat_mul_i64(gaps, style.letter_spacing.raw);
+    return clamp_nonneg(sat_add_i64(base, track));
+}
+
+/// `FixedMeasurer` ignores the style; it always reports its own font metrics.
+pub fn FixedMeasurer.metrics(self: ref(FixedMeasurer), _style: TextStyle) -> RichFontMetrics {
+    return self.font_metrics;
+}
+
+implement RichMeasurer(FixedMeasurer) {
+    const measure_text = FixedMeasurer.measure_text;
+    const metrics = FixedMeasurer.metrics;
+}
+
+// ---- TextStyle helpers (the upstream rich_text) ------------------------------------
+
+/// The default body `TextStyle`: 14 pt `FontSlot.Ui`, auto line height, weight
+/// 400, `TextWrap.Words`, `TextOverflow.Clip`, `TextAlign.Start`,
+/// `TextDirection.Ltr`, no flags.
+pub fn TextStyle.default() -> TextStyle {
+    return TextStyle {
+        size: pt64.Pt64 { raw: 896 },
+        line_height: pt64.Pt64 { raw: 0 },
+        letter_spacing: pt64.Pt64 { raw: 0 },
+        color: theme.TOK_INK_TEXT,
+        font: theme.FontSlot.Ui,
+        max_lines: 0,
+        weight: 400,
+        overflow: TextOverflow.Clip,
+        wrap: TextWrap.Words,
+        align: TextAlign.Start,
+        direction: TextDirection.Ltr,
+        flags: TEXT_FLAG_NONE,
+    };
+}
+
+/// Whether all bits of `flag` are set in `s.flags`.
+pub fn TextStyle.has_flag(s: TextStyle, flag: u8) -> bool {
+    return (s.flags & flag) == flag;
+}
+
+/// Whether `TEXT_FLAG_ITALIC` is set.
+pub fn TextStyle.is_italic(s: TextStyle) -> bool {
+    return (s.flags & TEXT_FLAG_ITALIC) != 0;
+}
+
+/// Whether `TEXT_FLAG_UNDERLINE` is set.
+pub fn TextStyle.is_underline(s: TextStyle) -> bool {
+    return (s.flags & TEXT_FLAG_UNDERLINE) != 0;
+}
+
+/// Whether `TEXT_FLAG_STRIKETHROUGH` is set.
+pub fn TextStyle.is_strikethrough(s: TextStyle) -> bool {
+    return (s.flags & TEXT_FLAG_STRIKETHROUGH) != 0;
+}
+
+/// Whether `TEXT_FLAG_TABULAR_NUMS` is set.
+pub fn TextStyle.is_tabular_nums(s: TextStyle) -> bool {
+    return (s.flags & TEXT_FLAG_TABULAR_NUMS) != 0;
+}
+
+/// Returns `s` with the bits in `flag` enabled.
+pub fn TextStyle.with_flag(s: TextStyle, flag: u8) -> TextStyle {
+    var out: TextStyle = s;
+    out.flags = s.flags | flag;
+    return out;
+}
+
+// ---- RichFontMetrics helpers (the upstream rich_text) ------------------------------
+
+/// Natural auto line height (`ascent + descent + leading`, non-negative,
+/// saturating).
+pub fn RichFontMetrics.line_height(m: RichFontMetrics) -> i64 {
+    const asc: i64 = clamp_nonneg(m.ascent);
+    const desc: i64 = clamp_nonneg(m.descent);
+    const lead: i64 = clamp_nonneg(m.leading);
+    return sat_add_i64(sat_add_i64(asc, desc), lead);
+}
+
+/// Baseline offset from line top (`leading / 2 + ascent`, non-negative,
+/// saturating).
+pub fn RichFontMetrics.baseline(m: RichFontMetrics) -> i64 {
+    const asc: i64 = clamp_nonneg(m.ascent);
+    const lead: i64 = clamp_nonneg(m.leading);
+    return sat_add_i64(lead / 2, asc);
+}
+
+// ---- attribute resolution ----------------------------------------------------
+
+/// Effective `(ascent, descent)` of a text run after applying half-leading from
+/// either `style.line_height` (when `> 0`) or `m.leading` (when auto).
+///
+/// Consumed by the P3.4 layout pass; exported here because it is style/metric
+/// resolution rather than line breaking.
+pub fn effective_text_metrics(style: TextStyle, m: RichFontMetrics) -> (i64, i64) {
+    const raw_asc: i64 = clamp_nonneg(m.ascent);
+    const raw_desc: i64 = clamp_nonneg(m.descent);
+    var extra: i64 = 0;
+    if style.line_height.raw > 0 {
+        extra = sat_sub_i64(style.line_height.raw, sat_add_i64(raw_asc, raw_desc));
+    } else {
+        extra = clamp_nonneg(m.leading);
+    }
+    const half_top: i64 = extra / 2;
+    const half_bot: i64 = sat_sub_i64(extra, half_top);
+    return (
+        clamp_nonneg(sat_add_i64(raw_asc, half_top)),
+        clamp_nonneg(sat_add_i64(raw_desc, half_bot)),
+    );
+}
+
+/// Width of `text[start..end]` under `measurer`, clamped at `0`; an empty
+/// range measures `0` without touching the measurer.
+pub fn measure_slice(M: type, measurer: ref(M), text: str, start: u64, end: u64, style: TextStyle) -> i64
+    where RichMeasurer(M)
+{
+    if start >= end {
+        return 0;
+    }
+    return clamp_nonneg(measurer.measure_text(text[start as usize..end as usize], style));
+}
+
+// ---- RichDoc builders (the upstream rich_text) -------------------------------------
+
+/// Creates an empty `RichDoc`.
+pub fn RichDoc.new() -> RichDoc {
+    return RichDoc {
+        text: text.String.new(),
+        styles: vec.Vec(TextStyle).new(),
+        items: vec.Vec(RichItem).new(),
+    };
+}
+
+/// Clears text, styles, and items while retaining heap capacity for reuse.
+pub fn RichDoc.clear(self: ^RichDoc) -> void {
+    self.text.clear();
+    self.styles.clear();
+    self.items.clear();
+}
+
+/// Appends `style` and returns its `u16` slot index, or
+/// `RichError.TooManyStyles` when the table is full.
+pub fn RichDoc.push_style(self: ^RichDoc, style: TextStyle) -> u16 or RichError {
+    const n: u64 = self.styles.len() as u64;
+    if n > 65535 {
+        return Err(RichError.TooManyStyles);
+    }
+    self.styles.push(style);
+    return Ok(n as u16);
+}
+
+/// Appends a UTF-8 text span referencing `style_ix` with `tag == 0` and returns
+/// its item index.
+pub fn RichDoc.push_text(self: ^RichDoc, text: str, style_ix: u16) -> u32 or RichError {
+    return self.push_text_tagged(text, style_ix, 0);
+}
+
+/// Appends a UTF-8 text span referencing `style_ix` and `tag`, returning its
+/// item index.
+pub fn RichDoc.push_text_tagged(
+    self: ^RichDoc,
+    text: str,
+    style_ix: u16,
+    tag: u32,
+) -> u32 or RichError {
+    const item_n: u64 = self.items.len() as u64;
+    if item_n > 4294967295 {
+        return Err(RichError.TooManyItems);
+    }
+    if style_ix as u64 >= self.styles.len() as u64 {
+        return Err(RichError.InvalidStyle(item_n as u32, style_ix));
+    }
+    const cur_len: u64 = self.text.len() as u64;
+    const add_len: u64 = text.len as u64;
+    const max_u32: u64 = 4294967295;
+    if add_len > max_u32 || cur_len > max_u32 - add_len {
+        return Err(RichError.TextTooLong);
+    }
+    self.text.push_str(text);
+    self.items.push(RichItem.Text(TextSpan {
+        start: cur_len as u32,
+        len: add_len as u32,
+        tag: tag,
+        style_ix: style_ix,
+    }));
+    return Ok(item_n as u32);
+}
+
+/// Appends an `InlineAtom` and returns its item index, validating
+/// `atom.style_ix`.
+pub fn RichDoc.push_atom(self: ^RichDoc, atom: InlineAtom) -> u32 or RichError {
+    const item_n: u64 = self.items.len() as u64;
+    if item_n > 4294967295 {
+        return Err(RichError.TooManyItems);
+    }
+    if atom.style_ix as u64 >= self.styles.len() as u64 {
+        return Err(RichError.InvalidStyle(item_n as u32, atom.style_ix));
+    }
+    self.items.push(RichItem.Atom(atom));
+    return Ok(item_n as u32);
+}
+
+/// Validates every `RichItem` in the document: style slots exist, text spans
+/// stay inside `text`, and both span edges land on UTF-8 character boundaries.
+///
+/// The layout pass (P3.4) calls this before producing any layout state.
+pub fn RichDoc.validate(self: &RichDoc) -> void or RichError {
+    const body: str = self.text.as_str();
+    const text_len: u64 = body.len as u64;
+    const style_n: u64 = self.styles.len() as u64;
+    const item_n: usize = self.items.len();
+    var i: usize = 0;
+    while i < item_n {
+        match self.items.get(i) {
+            RichItem.Text(span) => {
+                if span.style_ix as u64 >= style_n {
+                    return Err(RichError.InvalidStyle(i as u32, span.style_ix));
+                }
+                const s: u64 = span.start as u64;
+                const l: u64 = span.len as u64;
+                const e: u64 = s + l;
+                if e > text_len {
+                    return Err(RichError.SpanOutOfBounds(i as u32, span.start, span.len));
+                }
+                if !utf8.is_char_boundary(body, s as usize) {
+                    return Err(RichError.SpanNotCharBoundary(i as u32, span.start));
+                }
+                if !utf8.is_char_boundary(body, e as usize) {
+                    return Err(RichError.SpanNotCharBoundary(i as u32, e as u32));
+                }
+            }
+            RichItem.Atom(atom) => {
+                if atom.style_ix as u64 >= style_n {
+                    return Err(RichError.InvalidStyle(i as u32, atom.style_ix));
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return Ok();
+}
+
+// ---- local helpers -----------------------------------------------------------
+
+/// `x` clamped to `>= 0`.
+fn clamp_nonneg(x: i64) -> i64 {
+    if x < 0 {
+        return 0;
+    }
+    return x;
+}
+
+/// Wrapping-addition stand-in for `std.i64.saturating_add` on the value ranges
+/// this module sees (Craft addition already wraps; saturation only matters at
+/// the `i64` extremes, which the layout budgets never reach).
+fn sat_add_i64(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+
+/// Same for subtraction (`std.i64.saturating_sub`).
+fn sat_sub_i64(a: i64, b: i64) -> i64 {
+    return a - b;
+}
+
+/// Same for multiplication (`std.i64.saturating_mul`).
+fn sat_mul_i64(a: i64, b: i64) -> i64 {
+    return a * b;
+}
+
+
+// ---- part 2: layout output records (the upstream rich_text part 2) ------------------
+
+/// One positioned output fragment in raw `Pt64` units. `y` is the top edge of
+/// the run's box (for text runs, `y == line.baseline_y - eff_ascent`; for
+/// `AtomAlign.Baseline` atoms, `y == line.baseline_y - clamped_baseline`).
+pub struct PositionedRun {
+    pub x: i64,
+    pub y: i64,
+    pub width: i64,
+    pub line: u32,
+    pub item_ix: u32,
+    pub byte_start: u32,
+    pub byte_len: u32,
+    pub atom_id: u32,
+    pub style_ix: u16,
+    pub is_atom: bool,
+    pub is_ellipsis: bool,
+}
+derive.derive_eq(PositionedRun);
+
+/// Metrics and the run slice for one laid-out line in raw `Pt64` units.
+pub struct RichLine {
+    pub y: i64,
+    pub baseline_y: i64,
+    pub ascent: i64,
+    pub descent: i64,
+    pub height: i64,
+    pub width: i64,
+    pub run_start: u32,
+    pub run_len: u32,
+    pub fade_width: u32,
+    pub truncated: bool,
+    pub rtl: bool,
+}
+derive.derive_eq(RichLine);
+
+/// Reusable layout output and internal scratch buffers. Call `clear` between
+/// frames (or pass straight to `layout_rich`, which clears it first) to retain
+/// heap capacity for zero-allocation warm relayouts.
+///
+/// The `scratch_*` buffers are kernel-internal: only this file reads or writes
+/// them, and `RichLayout.new` / `RichLayout.clear` are the only ways code
+/// outside the module touches them.
+pub struct RichLayout {
+    pub lines: vec.Vec(RichLine),
+    pub runs: vec.Vec(PositionedRun),
+    pub total_width: i64,
+    pub total_height: i64,
+    pub truncated: bool,
+    scratch_ws: vec.Vec(PositionedRun),
+    scratch_word: vec.Vec(PositionedRun),
+    scratch_trunc: vec.Vec(PositionedRun),
+    scratch_bidi: vec.Vec(PositionedRun),
+    scratch_levels: vec.Vec(u8),
+    scratch_hard_break: vec.Vec(bool),
+}
+
+/// Creates an empty `RichLayout`.
+pub fn RichLayout.new() -> RichLayout {
+    return RichLayout {
+        lines: vec.Vec(RichLine).new(),
+        runs: vec.Vec(PositionedRun).new(),
+        total_width: 0,
+        total_height: 0,
+        truncated: false,
+        scratch_ws: vec.Vec(PositionedRun).new(),
+        scratch_word: vec.Vec(PositionedRun).new(),
+        scratch_trunc: vec.Vec(PositionedRun).new(),
+        scratch_bidi: vec.Vec(PositionedRun).new(),
+        scratch_levels: vec.Vec(u8).new(),
+        scratch_hard_break: vec.Vec(bool).new(),
+    };
+}
+
+/// Clears output lines, runs, totals, and internal scratch while retaining heap
+/// capacity.
+pub fn RichLayout.clear(self: ^RichLayout) -> void {
+    self.lines.clear();
+    self.runs.clear();
+    self.total_width = 0;
+    self.total_height = 0;
+    self.truncated = false;
+    self.scratch_ws.clear();
+    self.scratch_word.clear();
+    self.scratch_trunc.clear();
+    self.scratch_bidi.clear();
+    self.scratch_levels.clear();
+    self.scratch_hard_break.clear();
+}
+
+// ---- internal layout state ----------------------------------------------------
+
+/// Whether a finished line ended on a soft wrap or an explicit hard break
+/// (including end-of-document).
+enum BreakKind {
+    Soft,
+    Hard,
+}
+
+struct LayoutState {
+    limit: i64,
+    cur_w: i64,
+    line_y: i64,
+    line_run_start: u64,
+    max_lines: u64,
+    base_style: TextStyle,
+    empty_style_ix: u16,
+    line_has_content: bool,
+    pending_empty_line: bool,
+    had_more_lines: bool,
+}
+
+/// All-default `LayoutState` for `limit` (Craft structs have no field defaults,
+/// so the kernel builds one and mutates it in place).
+pub fn layout_state_base(limit: i64, max_lines: u64, base_style: TextStyle) -> LayoutState {
+    return LayoutState {
+        limit: limit,
+        cur_w: 0,
+        line_y: 0,
+        line_run_start: 0,
+        max_lines: max_lines,
+        base_style: base_style,
+        empty_style_ix: 0,
+        line_has_content: false,
+        pending_empty_line: false,
+        had_more_lines: false,
+    };
+}
+
+/// All-zero `PositionedRun`; callers copy one and overwrite the fields they
+/// care about (Craft has no `..base` struct spread).
+pub fn run_base() -> PositionedRun {
+    return PositionedRun {
+        x: 0,
+        y: 0,
+        width: 0,
+        line: 0,
+        item_ix: 0,
+        byte_start: 0,
+        byte_len: 0,
+        atom_id: 0,
+        style_ix: 0,
+        is_atom: false,
+        is_ellipsis: false,
+    };
+}
+
+pub fn imax(a: i64, b: i64) -> i64 {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+/// Largest UTF-8 character boundary `<= at` (stands in for Upstream's
+/// `std.text.floor_char_boundary`).
+pub fn floor_char_boundary(body: str, at: u64) -> u64 {
+    const n: u64 = body.len as u64;
+    var i: u64 = at;
+    if i > n {
+        i = n;
+    }
+    while i > 0 && !utf8.is_char_boundary(body, i as usize) {
+        i = i - 1;
+    }
+    return i;
+}
+
+/// Unicode `White_Space` membership for one scalar (stands in for Upstream's
+/// `std.text.is_whitespace`, which has no Craft stdlib equivalent).
+pub fn is_unicode_whitespace(c: u32) -> bool {
+    if c <= 32 {
+        return c == 32 || (c >= 9 && c <= 13);
+    }
+    if c < 133 || c > 12288 {
+        return false;
+    }
+    return c == 133
+        || c == 160
+        || c == 5760
+        || (c >= 8192 && c <= 8202)
+        || (c >= 8232 && c <= 8233)
+        || c == 8239
+        || c == 8287
+        || c == 12288;
+}
+
+/// End of the scalar at `at` within `text[at..limit]`, or `limit` when the
+/// range is empty or the scalar would run past `limit`.
+pub fn next_scalar_end(text: str, at: u64, limit: u64) -> u64 {
+    if at >= limit {
+        return limit;
+    }
+    const d: (u32, u64) = meas.decode_char_bounded(text, at, limit);
+    if d.1 == 0 || d.1 > limit - at {
+        return limit;
+    }
+    return at + d.1;
+}
+
+/// Whether `c` is a breakable whitespace scalar (excludes `\n`, `\r`, and the
+/// non-breaking spaces U+00A0 / U+202F).
+pub fn is_break_space(c: u32) -> bool {
+    if c == 10 || c == 13 || c == 160 || c == 8239 {
+        return false;
+    }
+    return is_unicode_whitespace(c);
+}
+
+/// Which end of a text range `fit_text_edge` grows.
+enum FitSide {
+    Prefix,
+    Suffix,
+}
+
+/// Largest (for `FitSide.Prefix`, `text[start..k]`) or smallest (for
+/// `FitSide.Suffix`, `text[k..end]`) UTF-8 scalar boundary `k` in
+/// `start..=end` whose measured width is `<= budget`. Returns
+/// `(boundary, width)`.
+pub fn fit_text_edge(
+    M: type,
+    measurer: ref(M),
+    text: str,
+    start: u64,
+    end: u64,
+    style: TextStyle,
+    budget: i64,
+    side: FitSide,
+) -> (u64, i64)
+    where RichMeasurer(M)
+{
+    const is_prefix: bool = side == FitSide.Prefix;
+    if start >= end {
+        if is_prefix {
+            return (start, 0);
+        }
+        return (end, 0);
+    }
+    const full_w: i64 = measure_slice(M, measurer, text, start, end, style);
+    if full_w <= budget {
+        if is_prefix {
+            return (end, full_w);
+        }
+        return (start, full_w);
+    }
+    var lo: u64 = start;
+    var hi: u64 = end;
+    var best_w: i64 = 0;
+    while lo < hi {
+        var mid: u64 = lo + (hi - lo) / 2;
+        mid = floor_char_boundary(text, mid);
+        if mid <= lo {
+            const next: u64 = next_scalar_end(text, lo, hi);
+            if next >= hi {
+                break;
+            }
+            mid = next;
+        }
+        var s: u64 = 0;
+        var e: u64 = 0;
+        if is_prefix {
+            s = start;
+            e = mid;
+        } else {
+            s = mid;
+            e = end;
+        }
+        const w: i64 = measure_slice(M, measurer, text, s, e, style);
+        if w <= budget {
+            if is_prefix {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+            best_w = w;
+        } else if is_prefix {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    if is_prefix {
+        return (lo, best_w);
+    }
+    return (hi, best_w);
+}
+
+/// Finds the next hard line break (`\n` or `\r\n`) in `text[from..end]`.
+/// Returns `(seg_end, next_pos, found_break)`.
+pub fn next_line_break(text: str, from: u64, end: u64) -> (u64, u64, bool) {
+    var i: u64 = from;
+    while i < end {
+        const b: u8 = text[i as usize];
+        if b == 10 {
+            return (i, i + 1, true);
+        }
+        if b == 13 && i + 1 < end && text[(i + 1) as usize] == 10 {
+            return (i, i + 2, true);
+        }
+        i = i + 1;
+    }
+    return (end, end, false);
+}
+
+/// Reverses `items[from..to]` in place (stands in for the upstream bidi's private
+/// `reverse_range`).
+pub fn reverse_runs(items: ^vec.Vec(PositionedRun), from: u64, to: u64) -> void {
+    if to <= from {
+        return;
+    }
+    if to - from <= 1 {
+        return;
+    }
+    if to > items.len() as u64 {
+        return;
+    }
+    var a: u64 = from;
+    var b: u64 = to - 1;
+    while a < b {
+        const ia: PositionedRun = items.get(a as usize);
+        const ib: PositionedRun = items.get(b as usize);
+        items.set(a as usize, ib);
+        items.set(b as usize, ia);
+        a = a + 1;
+        b = b - 1;
+    }
+}
+
+// ---- run accumulation ----------------------------------------------------------
+
+/// Appends a text run to the current line, coalescing adjacent runs from the
+/// same span/style so kerning and `letter_spacing` across word boundaries are
+/// measured cleanly.
+pub fn append_text_run(
+    M: type,
+    measurer: ref(M),
+    doc: &RichDoc,
+    out: ^RichLayout,
+    st: ^LayoutState,
+    item_ix: u32,
+    start: u64,
+    end: u64,
+    style_ix: u16,
+    width: i64,
+) where RichMeasurer(M) {
+    if start >= end {
+        return;
+    }
+    const body: str = doc.text.as_str();
+    const line_ix: u32 = out.lines.len() as u32;
+    const run_n: u64 = out.runs.len() as u64;
+    if run_n > st.line_run_start {
+        const last: PositionedRun = out.runs.get((run_n - 1) as usize);
+        const last_end: u64 = last.byte_start as u64 + last.byte_len as u64;
+        if !last.is_atom
+            && !last.is_ellipsis
+            && last.item_ix == item_ix
+            && last.style_ix == style_ix
+            && last_end == start
+        {
+            const new_len: u64 = end - last.byte_start as u64;
+            const style: TextStyle = doc.styles.get(style_ix as usize);
+            const new_w: i64 = measure_slice(M, measurer, body, last.byte_start as u64, end, style);
+            st.cur_w = sat_add_i64(sat_sub_i64(st.cur_w, last.width), new_w);
+            var updated: PositionedRun = last;
+            updated.byte_len = new_len as u32;
+            updated.width = new_w;
+            out.runs.set((run_n - 1) as usize, updated);
+            st.line_has_content = true;
+            st.pending_empty_line = false;
+            return;
+        }
+    }
+    const w: i64 = clamp_nonneg(width);
+    var r: PositionedRun = run_base();
+    r.width = w;
+    r.line = line_ix;
+    r.item_ix = item_ix;
+    r.byte_start = start as u32;
+    r.byte_len = (end - start) as u32;
+    r.style_ix = style_ix;
+    out.runs.push(r);
+    st.cur_w = sat_add_i64(st.cur_w, w);
+    st.line_has_content = true;
+    st.pending_empty_line = false;
+}
+
+/// Appends an atom run to the current line.
+pub fn append_atom_run(out: ^RichLayout, st: ^LayoutState, item_ix: u32, atom: InlineAtom) {
+    const w: i64 = clamp_nonneg(atom.width);
+    const line_ix: u32 = out.lines.len() as u32;
+    var r: PositionedRun = run_base();
+    r.width = w;
+    r.line = line_ix;
+    r.item_ix = item_ix;
+    r.atom_id = atom.id;
+    r.style_ix = atom.style_ix;
+    r.is_atom = true;
+    out.runs.push(r);
+    st.cur_w = sat_add_i64(st.cur_w, w);
+    st.line_has_content = true;
+    st.pending_empty_line = false;
+}
+
+/// Appends an already-built `PositionedRun` (from scratch) onto the current
+/// line.
+pub fn append_scratch_run(
+    M: type,
+    measurer: ref(M),
+    doc: &RichDoc,
+    out: ^RichLayout,
+    st: ^LayoutState,
+    r: PositionedRun,
+) where RichMeasurer(M) {
+    if r.is_atom {
+        const w: i64 = clamp_nonneg(r.width);
+        const line_ix: u32 = out.lines.len() as u32;
+        var placed: PositionedRun = r;
+        placed.line = line_ix;
+        placed.width = w;
+        out.runs.push(placed);
+        st.cur_w = sat_add_i64(st.cur_w, w);
+        st.line_has_content = true;
+        st.pending_empty_line = false;
+    } else {
+        const s: u64 = r.byte_start as u64;
+        append_text_run(
+            M,
+            measurer,
+            doc,
+            out,
+            st,
+            r.item_ix,
+            s,
+            s + r.byte_len as u64,
+            r.style_ix,
+            r.width,
+        );
+    }
+}
+
+/// Computes the exact `cur_w` that would result from appending `scratch_ws`
+/// (and optionally `scratch_word` and/or a trailing atom of `extra_atom_w`)
+/// with coalescing applied.
+pub fn preview_pending_width(
+    M: type,
+    measurer: ref(M),
+    doc: &RichDoc,
+    out: ^RichLayout,
+    st: ^LayoutState,
+    include_word: bool,
+    extra_atom_w: i64,
+    has_extra_atom: bool,
+) -> i64
+    where RichMeasurer(M)
+{
+    const body: str = doc.text.as_str();
+    var total: i64 = st.cur_w;
+    var has_last: bool = false;
+    var sim_item: u32 = 0;
+    var sim_style: u16 = 0;
+    var sim_start: u64 = 0;
+    var sim_end: u64 = 0;
+    var sim_w: i64 = 0;
+    const run_n: u64 = out.runs.len() as u64;
+    if run_n > st.line_run_start {
+        const last: PositionedRun = out.runs.get((run_n - 1) as usize);
+        if !last.is_atom && !last.is_ellipsis {
+            has_last = true;
+            sim_item = last.item_ix;
+            sim_style = last.style_ix;
+            sim_start = last.byte_start as u64;
+            sim_end = sim_start + last.byte_len as u64;
+            sim_w = last.width;
+        }
+    }
+    const ws_n: u64 = out.scratch_ws.len() as u64;
+    var wd_n: u64 = 0;
+    if include_word {
+        wd_n = out.scratch_word.len() as u64;
+    }
+    var i: u64 = 0;
+    while i < ws_n + wd_n {
+        var r: PositionedRun = run_base();
+        if i < ws_n {
+            r = out.scratch_ws.get(i as usize);
+        } else {
+            r = out.scratch_word.get((i - ws_n) as usize);
+        }
+        const rs: u64 = r.byte_start as u64;
+        const re: u64 = rs + r.byte_len as u64;
+        if !r.is_atom && has_last && sim_item == r.item_ix && sim_style == r.style_ix && sim_end == rs
+        {
+            const style: TextStyle = doc.styles.get(sim_style as usize);
+            const nw: i64 = measure_slice(M, measurer, body, sim_start, re, style);
+            total = sat_add_i64(sat_sub_i64(total, sim_w), nw);
+            sim_end = re;
+            sim_w = nw;
+        } else {
+            const rw: i64 = clamp_nonneg(r.width);
+            total = sat_add_i64(total, rw);
+            if !r.is_atom {
+                has_last = true;
+                sim_item = r.item_ix;
+                sim_style = r.style_ix;
+                sim_start = rs;
+                sim_end = re;
+                sim_w = rw;
+            } else {
+                has_last = false;
+            }
+        }
+        i = i + 1;
+    }
+    if has_extra_atom {
+        total = sat_add_i64(total, clamp_nonneg(extra_atom_w));
+    }
+    return total;
+}
+
+// ---- line positioning ----------------------------------------------------------
+
+/// Computes `x`, `y`, vertical ascent/descent/height, and `baseline_y` for a
+/// line's runs `[run_start..run_end]`. All metric reductions use `max` so the
+/// result is invariant to run ordering.
+pub fn position_line(
+    M: type,
+    measurer: ref(M),
+    doc: &RichDoc,
+    out: ^RichLayout,
+    line_ix: u32,
+    run_start: u64,
+    run_end: u64,
+    line_y: i64,
+    limit: i64,
+    align: TextAlign,
+    empty_style_ix: u16,
+    truncated: bool,
+    fade_width: u32,
+) -> RichLine
+    where RichMeasurer(M)
+{
+    var base_asc: i64 = 0;
+    var base_desc: i64 = 0;
+    var max_box_h: i64 = 0;
+    var line_w: i64 = 0;
+    if run_start == run_end {
+        const style: TextStyle = doc.styles.get(empty_style_ix as usize);
+        const eff: (i64, i64) = effective_text_metrics(style, measurer.metrics(style));
+        base_asc = eff.0;
+        base_desc = eff.1;
+    } else {
+        var i: u64 = run_start;
+        while i < run_end {
+            const r: PositionedRun = out.runs.get(i as usize);
+            line_w = sat_add_i64(line_w, clamp_nonneg(r.width));
+            if r.is_atom {
+                match doc.items.get(r.item_ix as usize) {
+                    RichItem.Atom(atom) => {
+                        const h: i64 = clamp_nonneg(atom.height);
+                        const b_raw: i64 = clamp_nonneg(atom.baseline);
+                        const b: i64 = if b_raw > h { h } else { b_raw };
+                        if atom.align == AtomAlign.Baseline {
+                            base_asc = imax(base_asc, b);
+                            base_desc = imax(base_desc, sat_sub_i64(h, b));
+                        } else {
+                            max_box_h = imax(max_box_h, h);
+                        }
+                    }
+                    RichItem.Text(_) => {}
+                }
+            } else {
+                const style: TextStyle = doc.styles.get(r.style_ix as usize);
+                const eff: (i64, i64) = effective_text_metrics(style, measurer.metrics(style));
+                base_asc = imax(base_asc, eff.0);
+                base_desc = imax(base_desc, eff.1);
+            }
+            i = i + 1;
+        }
+    }
+    const base_h: i64 = sat_add_i64(base_asc, base_desc);
+    var surplus: i64 = 0;
+    if max_box_h > base_h {
+        surplus = sat_sub_i64(max_box_h, base_h);
+    }
+    const pad_top: i64 = surplus / 2;
+    const pad_bot: i64 = sat_sub_i64(surplus, pad_top);
+    const line_asc: i64 = sat_add_i64(base_asc, pad_top);
+    const line_desc: i64 = sat_add_i64(base_desc, pad_bot);
+    const line_h: i64 = sat_add_i64(line_asc, line_desc);
+    const baseline_y: i64 = sat_add_i64(line_y, line_asc);
+
+    var slack: i64 = 0;
+    if limit > line_w {
+        slack = sat_sub_i64(limit, line_w);
+    }
+    var start_x: i64 = 0;
+    if align == TextAlign.Center {
+        start_x = slack / 2;
+    } else if align == TextAlign.End {
+        start_x = slack;
+    }
+    var cx: i64 = start_x;
+    var i2: u64 = run_start;
+    while i2 < run_end {
+        const r: PositionedRun = out.runs.get(i2 as usize);
+        var ry: i64 = baseline_y;
+        if r.is_atom {
+            match doc.items.get(r.item_ix as usize) {
+                RichItem.Atom(atom) => {
+                    const h: i64 = clamp_nonneg(atom.height);
+                    const b_raw: i64 = clamp_nonneg(atom.baseline);
+                    const b: i64 = if b_raw > h { h } else { b_raw };
+                    if atom.align == AtomAlign.Baseline {
+                        ry = sat_sub_i64(baseline_y, b);
+                    } else if atom.align == AtomAlign.Center {
+                        ry = sat_add_i64(line_y, sat_sub_i64(line_h, h) / 2);
+                    } else if atom.align == AtomAlign.Top {
+                        ry = line_y;
+                    } else {
+                        ry = sat_add_i64(line_y, sat_sub_i64(line_h, h));
+                    }
+                }
+                RichItem.Text(_) => {
+                    ry = baseline_y;
+                }
+            }
+        } else {
+            const style: TextStyle = doc.styles.get(r.style_ix as usize);
+            const eff: (i64, i64) = effective_text_metrics(style, measurer.metrics(style));
+            ry = sat_sub_i64(baseline_y, eff.0);
+        }
+        var updated: PositionedRun = r;
+        updated.x = cx;
+        updated.y = ry;
+        updated.line = line_ix;
+        out.runs.set(i2 as usize, updated);
+        cx = sat_add_i64(cx, clamp_nonneg(r.width));
+        i2 = i2 + 1;
+    }
+    return RichLine {
+        y: line_y,
+        baseline_y: baseline_y,
+        ascent: line_asc,
+        descent: line_desc,
+        height: line_h,
+        width: line_w,
+        run_start: run_start as u32,
+        run_len: (run_end - run_start) as u32,
+        fade_width: fade_width,
+        truncated: truncated,
+        rtl: false,
+    };
+}
+
+// ---- truncation ----------------------------------------------------------------
+
+/// Appends runs from `out.runs[run_start..run_end]` fitting within `budget`
+/// into `out.scratch_trunc`, walking forward for `FitSide.Prefix` or backward
+/// (reversed) for `FitSide.Suffix` and splitting the first overflowing text run
+/// via `fit_text_edge`. Returns `(used, stop_ix, stop_byte)`, where
+/// `stop_byte` is `Some(cut)` when a text run at `stop_ix` was split (or
+/// tested and yielded no bytes) and `None` otherwise.
+pub fn collect_trunc_edge(
+    M: type,
+    measurer: ref(M),
+    doc: &RichDoc,
+    out: ^RichLayout,
+    run_start: u64,
+    run_end: u64,
+    budget: i64,
+    side: FitSide,
+) -> (i64, u64, Option(u64))
+    where RichMeasurer(M)
+{
+    const body: str = doc.text.as_str();
+    const is_prefix: bool = side == FitSide.Prefix;
+    var used: i64 = 0;
+    var stop_ix: u64 = run_start;
+    if !is_prefix {
+        stop_ix = run_end;
+    }
+    const count: u64 = run_end - run_start;
+    var step: u64 = 0;
+    while step < count {
+        var i: u64 = run_start + step;
+        if !is_prefix {
+            i = run_end - 1 - step;
+        }
+        const r: PositionedRun = out.runs.get(i as usize);
+        const rw: i64 = clamp_nonneg(r.width);
+        if sat_add_i64(used, rw) <= budget {
+            out.scratch_trunc.push(r);
+            used = sat_add_i64(used, rw);
+            if is_prefix {
+                stop_ix = i + 1;
+            } else {
+                stop_ix = i;
+            }
+        } else if !r.is_atom && !r.is_ellipsis {
+            const rs: u64 = r.byte_start as u64;
+            const re: u64 = rs + r.byte_len as u64;
+            const run_style: TextStyle = doc.styles.get(r.style_ix as usize);
+            const fit: (u64, i64) = fit_text_edge(
+                M,
+                measurer,
+                body,
+                rs,
+                re,
+                run_style,
+                sat_sub_i64(budget, used),
+                side,
+            );
+            const cut: u64 = fit.0;
+            const nw: i64 = fit.1;
+            var has_span: bool = false;
+            var bs: u64 = 0;
+            var bl: u64 = 0;
+            if is_prefix {
+                if cut > rs {
+                    has_span = true;
+                    bs = rs;
+                    bl = cut - rs;
+                }
+            } else {
+                if cut < re {
+                    has_span = true;
+                    bs = cut;
+                    bl = re - cut;
+                }
+            }
+            if has_span {
+                var piece: PositionedRun = r;
+                piece.byte_start = bs as u32;
+                piece.byte_len = bl as u32;
+                piece.width = nw;
+                out.scratch_trunc.push(piece);
+                used = sat_add_i64(used, nw);
+            }
+            return (used, i, Option.Some(cut));
+        } else {
+            return (used, stop_ix, Option.None);
+        }
+        step = step + 1;
+    }
+    return (used, stop_ix, Option.None);
+}
+
+/// Whether an overflow mode appends an ellipsis run.
+pub fn overflow_needs_ellipsis(ov: TextOverflow) -> bool {
+    match ov {
+        TextOverflow.Clip => {
+            return false;
+        }
+        TextOverflow.FadeEnd(_) => {
+            return false;
+        }
+        TextOverflow.EllipsisEnd => {
+            return true;
+        }
+        TextOverflow.EllipsisStart => {
+            return true;
+        }
+        TextOverflow.EllipsisMiddle => {
+            return true;
+        }
+    }
+}
+
+/// Clip-like tail truncation shared by `Clip`, `FadeEnd`, and `EllipsisEnd`.
+/// Returns `true` when the line's runs were kept unchanged (the content only
+/// overflowed vertically on `max_lines`), in which case the caller must skip
+/// the scratch copy-back — Upstream returns from `truncate_tail_runs` here.
+pub fn clip_tail(
+    M: type,
+    measurer: ref(M),
+    doc: &RichDoc,
+    out: ^RichLayout,
+    run_start: u64,
+    run_end: u64,
+    line_w: i64,
+    limit: i64,
+    add_ellipsis: bool,
+    ellipsis: PositionedRun,
+) -> bool
+    where RichMeasurer(M)
+{
+    if !add_ellipsis && line_w <= limit {
+        // Content overflowed vertically on `max_lines`; keep the runs unchanged.
+        return true;
+    }
+    if !add_ellipsis || ellipsis.width <= limit {
+        var avail: i64 = limit;
+        if add_ellipsis {
+            avail = sat_sub_i64(limit, ellipsis.width);
+        }
+        collect_trunc_edge(M, measurer, doc, out, run_start, run_end, avail, FitSide.Prefix);
+        if add_ellipsis {
+            out.scratch_trunc.push(ellipsis);
+        }
+    }
+    return false;
+}
+
+/// Truncates the tail line's runs `out.runs[run_start..]` to fit `limit` under
+/// `overflow`. When `force_ellipsis` is true, inserts an ellipsis for
+/// `Ellipsis*` modes (leaving the line empty if the ellipsis alone is wider
+/// than `limit`); `Clip` and `FadeEnd` never insert an ellipsis and keep the
+/// runs unchanged when `line_w <= limit`. Returns `true` when truncation was
+/// applied.
+pub fn truncate_tail_runs(
+    M: type,
+    measurer: ref(M),
+    doc: &RichDoc,
+    out: ^RichLayout,
+    line_ix: u32,
+    run_start: u64,
+    line_w: i64,
+    limit: i64,
+    base_style: TextStyle,
+    force_ellipsis: bool,
+) -> bool
+    where RichMeasurer(M)
+{
+    if !force_ellipsis && line_w <= limit {
+        return false;
+    }
+    const body: str = doc.text.as_str();
+    const run_end: u64 = out.runs.len() as u64;
+    out.scratch_trunc.clear();
+    const needs_ellipsis: bool = overflow_needs_ellipsis(base_style.overflow);
+    var el_w: i64 = 0;
+    if needs_ellipsis {
+        el_w = clamp_nonneg(measurer.measure_text(RICH_ELLIPSIS, base_style));
+    }
+    var ellipsis: PositionedRun = run_base();
+    ellipsis.width = el_w;
+    ellipsis.line = line_ix;
+    ellipsis.style_ix = 0;
+    ellipsis.is_ellipsis = true;
+
+    match base_style.overflow {
+        TextOverflow.Clip => {
+            if clip_tail(M, measurer, doc, out, run_start, run_end, line_w, limit, false, ellipsis) {
+                return true;
+            }
+        }
+        TextOverflow.FadeEnd(_) => {
+            if clip_tail(M, measurer, doc, out, run_start, run_end, line_w, limit, false, ellipsis) {
+                return true;
+            }
+        }
+        TextOverflow.EllipsisEnd => {
+            clip_tail(M, measurer, doc, out, run_start, run_end, line_w, limit, true, ellipsis);
+        }
+        TextOverflow.EllipsisStart => {
+            if el_w <= limit {
+                const avail: i64 = sat_sub_i64(limit, el_w);
+                collect_trunc_edge(M, measurer, doc, out, run_start, run_end, avail, FitSide.Suffix);
+                out.scratch_trunc.push(ellipsis);
+                const tn: u64 = out.scratch_trunc.len() as u64;
+                reverse_runs(^out.scratch_trunc, 0, tn);
+            }
+        }
+        TextOverflow.EllipsisMiddle => {
+            if el_w <= limit {
+                const avail: i64 = sat_sub_i64(limit, el_w);
+                if line_w <= avail {
+                    // Vertical max_lines overflow on a line that already fits
+                    // alongside the ellipsis.
+                    var i: u64 = run_start;
+                    while i < run_end {
+                        out.scratch_trunc.push(out.runs.get(i as usize));
+                        i = i + 1;
+                    }
+                    out.scratch_trunc.push(ellipsis);
+                } else {
+                    const tail_budget: i64 = avail / 2;
+                    // Collect the tail right-to-left so any unused tail slack
+                    // goes to the head.
+                    const tail: (i64, u64, Option(u64)) = collect_trunc_edge(
+                        M,
+                        measurer,
+                        doc,
+                        out,
+                        run_start,
+                        run_end,
+                        tail_budget,
+                        FitSide.Suffix,
+                    );
+                    const used_t: i64 = tail.0;
+                    const tail_stop_ix: u64 = tail.1;
+                    out.scratch_trunc.push(ellipsis);
+                    const head_start: u64 = out.scratch_trunc.len() as u64;
+                    const head_budget: i64 = sat_sub_i64(avail, used_t);
+                    var used_h: i64 = 0;
+                    var hi: u64 = run_start;
+                    var stop: bool = false;
+                    while hi < run_end && !stop {
+                        if hi > tail_stop_ix {
+                            stop = true;
+                            break;
+                        }
+                        var tail_stop_byte: Option(u64) = Option.None;
+                        match tail.2 {
+                            Some(v) => {
+                                tail_stop_byte = Option.Some(v);
+                            }
+                            None => {
+                                tail_stop_byte = Option.None;
+                            }
+                        }
+                        if hi == tail_stop_ix {
+                            var is_none: bool = true;
+                            match tail_stop_byte {
+                                Some(_) => {
+                                    is_none = false;
+                                }
+                                None => {}
+                            }
+                            if is_none {
+                                stop = true;
+                                break;
+                            }
+                        }
+                        const r: PositionedRun = out.runs.get(hi as usize);
+                        const rw: i64 = clamp_nonneg(r.width);
+                        if !r.is_atom && !r.is_ellipsis {
+                            const rs: u64 = r.byte_start as u64;
+                            const raw_end: u64 = rs + r.byte_len as u64;
+                            var max_byte: u64 = raw_end;
+                            match tail_stop_byte {
+                                Some(sb) => {
+                                    if hi == tail_stop_ix && sb < raw_end {
+                                        max_byte = sb;
+                                    }
+                                }
+                                None => {}
+                            }
+                            if rs >= max_byte {
+                                stop = true;
+                                break;
+                            }
+                            const style: TextStyle = doc.styles.get(r.style_ix as usize);
+                            var seg_w: i64 = rw;
+                            if max_byte != raw_end {
+                                seg_w = measure_slice(M, measurer, body, rs, max_byte, style);
+                            }
+                            if sat_add_i64(used_h, seg_w) <= head_budget {
+                                var piece: PositionedRun = r;
+                                piece.byte_len = (max_byte - rs) as u32;
+                                piece.width = seg_w;
+                                out.scratch_trunc.push(piece);
+                                used_h = sat_add_i64(used_h, seg_w);
+                            } else {
+                                const fit: (u64, i64) = fit_text_edge(
+                                    M,
+                                    measurer,
+                                    body,
+                                    rs,
+                                    max_byte,
+                                    style,
+                                    sat_sub_i64(head_budget, used_h),
+                                    FitSide.Prefix,
+                                );
+                                if fit.0 > rs {
+                                    var head: PositionedRun = r;
+                                    head.byte_len = (fit.0 - rs) as u32;
+                                    head.width = fit.1;
+                                    out.scratch_trunc.push(head);
+                                }
+                                stop = true;
+                                break;
+                            }
+                        } else if sat_add_i64(used_h, rw) <= head_budget {
+                            out.scratch_trunc.push(r);
+                            used_h = sat_add_i64(used_h, rw);
+                        } else {
+                            stop = true;
+                            break;
+                        }
+                        hi = hi + 1;
+                    }
+                    // Scratch holds [tail_rev..., ellipsis, head_fwd...];
+                    // reversing the head then the whole slice yields
+                    // [head_fwd..., ellipsis, tail_fwd...].
+                    const total_n: u64 = out.scratch_trunc.len() as u64;
+                    reverse_runs(^out.scratch_trunc, head_start, total_n);
+                    reverse_runs(^out.scratch_trunc, 0, total_n);
+                }
+            }
+        }
+    }
+    out.runs.truncate(run_start as usize);
+    const keep_n: u64 = out.scratch_trunc.len() as u64;
+    var k: u64 = 0;
+    while k < keep_n {
+        out.runs.push(out.scratch_trunc.get(k as usize));
+        k = k + 1;
+    }
+    return true;
+}
+
+/// Finalizes the current line onto `out.lines` and resets the per-line cursor
+/// in `st`.
+pub fn finish_line(
+    M: type,
+    measurer: ref(M),
+    doc: &RichDoc,
+    out: ^RichLayout,
+    st: ^LayoutState,
+    clip_overflow: bool,
+    brk: BreakKind,
+) where RichMeasurer(M) {
+    const line_ix: u32 = out.lines.len() as u32;
+    var trunc: bool = false;
+    if clip_overflow {
+        trunc = truncate_tail_runs(
+            M,
+            measurer,
+            doc,
+            out,
+            line_ix,
+            st.line_run_start,
+            st.cur_w,
+            st.limit,
+            st.base_style,
+            false,
+        );
+    }
+    var horiz_clipped: bool = trunc && st.cur_w > st.limit;
+    const fade_w: u32 = resolve_fade_width(st.base_style.overflow, horiz_clipped, st.limit);
+    const run_end: u64 = out.runs.len() as u64;
+    const line: RichLine = position_line(
+        M,
+        measurer,
+        doc,
+        out,
+        line_ix,
+        st.line_run_start,
+        run_end,
+        st.line_y,
+        st.limit,
+        st.base_style.align,
+        st.empty_style_ix,
+        trunc,
+        fade_w,
+    );
+    out.lines.push(line);
+    var is_hard: bool = false;
+    if brk == BreakKind.Hard {
+        is_hard = true;
+    }
+    out.scratch_hard_break.push(is_hard);
+    if trunc {
+        out.truncated = true;
+    }
+    out.total_width = imax(out.total_width, line.width);
+    out.total_height = sat_add_i64(out.total_height, line.height);
+    st.line_y = sat_add_i64(st.line_y, line.height);
+    st.line_run_start = run_end;
+    st.cur_w = 0;
+    st.line_has_content = false;
+    st.pending_empty_line = false;
+}
+
+/// Returns `true` and marks `st.had_more_lines` if starting another line would
+/// exceed `max_lines`.
+pub fn reached_line_cap(out: ^RichLayout, st: ^LayoutState) -> bool {
+    if st.max_lines > 0 && (out.lines.len() as u64) >= st.max_lines {
+        st.had_more_lines = true;
+        return true;
+    }
+    return false;
+}
+
+/// Places a newline-free UTF-8 slice `text[from..end]` breaking on UTF-8 scalar
+/// boundaries. Always advances at least one scalar when the line is empty so it
+/// never loops infinitely.
+pub fn place_text_anywhere(
+    M: type,
+    measurer: ref(M),
+    doc: &RichDoc,
+    out: ^RichLayout,
+    st: ^LayoutState,
+    item_ix: u32,
+    from: u64,
+    end: u64,
+    style_ix: u16,
+) where RichMeasurer(M) {
+    const body: str = doc.text.as_str();
+    const style: TextStyle = doc.styles.get(style_ix as usize);
+    var pos: u64 = from;
+    while pos < end {
+        if st.had_more_lines {
+            return;
+        }
+        if !st.line_has_content && reached_line_cap(out, st) {
+            return;
+        }
+        const rem: i64 = sat_sub_i64(st.limit, st.cur_w);
+        // Account for coalescing with an immediately preceding run from the
+        // same span.
+        const run_n: u64 = out.runs.len() as u64;
+        var fit_end: u64 = pos;
+        var fit_w: i64 = 0;
+        if run_n > st.line_run_start {
+            const last: PositionedRun = out.runs.get((run_n - 1) as usize);
+            const last_end: u64 = last.byte_start as u64 + last.byte_len as u64;
+            if !last.is_atom
+                && !last.is_ellipsis
+                && last.item_ix == item_ix
+                && last.style_ix == style_ix
+                && last_end == pos
+            {
+                const ls: u64 = last.byte_start as u64;
+                const join_budget: i64 = sat_add_i64(last.width, rem);
+                const joined: (u64, i64) = fit_text_edge(
+                    M,
+                    measurer,
+                    body,
+                    ls,
+                    end,
+                    style,
+                    join_budget,
+                    FitSide.Prefix,
+                );
+                if joined.0 > pos {
+                    fit_end = joined.0;
+                    fit_w = sat_sub_i64(joined.1, last.width);
+                } else {
+                    fit_end = pos;
+                    fit_w = 0;
+                }
+            } else {
+                const plain: (u64, i64) = fit_text_edge(
+                    M,
+                    measurer,
+                    body,
+                    pos,
+                    end,
+                    style,
+                    rem,
+                    FitSide.Prefix,
+                );
+                fit_end = plain.0;
+                fit_w = plain.1;
+            }
+        } else {
+            const plain2: (u64, i64) = fit_text_edge(M, measurer, body, pos, end, style, rem, FitSide.Prefix);
+            fit_end = plain2.0;
+            fit_w = plain2.1;
+        }
+        if fit_end > pos {
+            append_text_run(M, measurer, doc, out, st, item_ix, pos, fit_end, style_ix, fit_w);
+            pos = fit_end;
+            if pos < end {
+                finish_line(M, measurer, doc, out, st, false, BreakKind.Soft);
+            }
+        } else if st.line_has_content {
+            finish_line(M, measurer, doc, out, st, false, BreakKind.Soft);
+        } else {
+            const one_end: u64 = next_scalar_end(body, pos, end);
+            const one_w: i64 = measure_slice(M, measurer, body, pos, one_end, style);
+            append_text_run(M, measurer, doc, out, st, item_ix, pos, one_end, style_ix, one_w);
+            pos = one_end;
+            if pos < end {
+                finish_line(M, measurer, doc, out, st, false, BreakKind.Soft);
+            }
+        }
+    }
+}
+
+/// Flushes `out.scratch_ws` onto the current line and clears it.
+pub fn emit_pending_ws(
+    M: type,
+    measurer: ref(M),
+    doc: &RichDoc,
+    out: ^RichLayout,
+    st: ^LayoutState,
+) where RichMeasurer(M) {
+    const n: u64 = out.scratch_ws.len() as u64;
+    var i: u64 = 0;
+    while i < n {
+        const r: PositionedRun = out.scratch_ws.get(i as usize);
+        append_scratch_run(M, measurer, doc, out, st, r);
+        i = i + 1;
+    }
+    out.scratch_ws.clear();
+}
+
+/// Flushes `out.scratch_word` (and preceding `out.scratch_ws`) for
+/// `TextWrap.Words`.
+pub fn flush_word(
+    M: type,
+    measurer: ref(M),
+    doc: &RichDoc,
+    out: ^RichLayout,
+    st: ^LayoutState,
+) where RichMeasurer(M) {
+    if out.scratch_word.len() == 0 {
+        return;
+    }
+    if st.had_more_lines {
+        out.scratch_ws.clear();
+        out.scratch_word.clear();
+        return;
+    }
+    const fitted: i64 = preview_pending_width(M, measurer, doc, out, st, true, 0, false);
+    if (st.line_has_content || out.scratch_ws.len() > 0) && fitted <= st.limit {
+        if !st.line_has_content && reached_line_cap(out, st) {
+            out.scratch_ws.clear();
+            out.scratch_word.clear();
+            return;
+        }
+        emit_pending_ws(M, measurer, doc, out, st);
+        const wn: u64 = out.scratch_word.len() as u64;
+        var i: u64 = 0;
+        while i < wn {
+            const r: PositionedRun = out.scratch_word.get(i as usize);
+            append_scratch_run(M, measurer, doc, out, st, r);
+            i = i + 1;
+        }
+        out.scratch_word.clear();
+        return;
+    }
+    if st.line_has_content {
+        out.scratch_ws.clear();
+        finish_line(M, measurer, doc, out, st, false, BreakKind.Soft);
+    } else {
+        out.scratch_ws.clear();
+    }
+    if reached_line_cap(out, st) {
+        out.scratch_word.clear();
+        return;
+    }
+    const wn2: u64 = out.scratch_word.len() as u64;
+    var j: u64 = 0;
+    while j < wn2 {
+        if st.had_more_lines {
+            break;
+        }
+        const r: PositionedRun = out.scratch_word.get(j as usize);
+        const rs: u64 = r.byte_start as u64;
+        place_text_anywhere(M, measurer, doc, out, st, r.item_ix, rs, rs + r.byte_len as u64, r.style_ix);
+        j = j + 1;
+    }
+    out.scratch_word.clear();
+}
+
+/// Applies vertical `max_lines` overflow truncation to the final kept line and
+/// refreshes totals.
+pub fn apply_final_line_overflow(
+    M: type,
+    measurer: ref(M),
+    doc: &RichDoc,
+    out: ^RichLayout,
+    limit: i64,
+    base_style: TextStyle,
+) where RichMeasurer(M) {
+    const ln: u64 = out.lines.len() as u64;
+    if ln == 0 {
+        out.truncated = true;
+        return;
+    }
+    const last_ix: u64 = ln - 1;
+    const last: RichLine = out.lines.get(last_ix as usize);
+    if last.truncated {
+        out.truncated = true;
+        return;
+    }
+    const rs: u64 = last.run_start as u64;
+    const fade_w: u32 = resolve_fade_width(base_style.overflow, last.width > limit, limit);
+    truncate_tail_runs(M, measurer, doc, out, last_ix as u32, rs, last.width, limit, base_style, true);
+    const run_end: u64 = out.runs.len() as u64;
+    const updated: RichLine = position_line(
+        M,
+        measurer,
+        doc,
+        out,
+        last_ix as u32,
+        rs,
+        run_end,
+        last.y,
+        limit,
+        base_style.align,
+        0,
+        true,
+        fade_w,
+    );
+    out.lines.set(last_ix as usize, updated);
+    out.truncated = true;
+    var tw: i64 = 0;
+    var th: i64 = 0;
+    var i: u64 = 0;
+    while i < ln {
+        const l: RichLine = out.lines.get(i as usize);
+        tw = imax(tw, l.width);
+        th = sat_add_i64(th, l.height);
+        i = i + 1;
+    }
+    out.total_width = tw;
+    out.total_height = th;
+}
+
+/// The `fade_width` a line carries when it overflowed horizontally under
+/// `TextOverflow.FadeEnd`, clamped to `limit`.
+pub fn resolve_fade_width(overflow: TextOverflow, clipped_horiz: bool, limit: i64) -> u32 {
+    if !clipped_horiz || limit <= 0 {
+        return 0;
+    }
+    match overflow {
+        TextOverflow.FadeEnd(width) => {
+            if width as i64 > limit {
+                return limit as u32;
+            }
+            return width;
+        }
+        TextOverflow.Clip => {
+            return 0;
+        }
+        TextOverflow.EllipsisEnd => {
+            return 0;
+        }
+        TextOverflow.EllipsisStart => {
+            return 0;
+        }
+        TextOverflow.EllipsisMiddle => {
+            return 0;
+        }
+    }
+}
+
+// ---- RTL -----------------------------------------------------------------------
+
+/// Whether the paragraph resolves right-to-left: `TextDirection.Ltr` never,
+/// `TextDirection.Rtl` always, and `TextDirection.Auto` picks the first strong
+/// directional scalar in the document (defaulting to LTR). UAX #9 P2/P3 with an
+/// ASCII-only fast path.
+pub fn doc_is_rtl(doc: &RichDoc, dir: TextDirection) -> bool {
+    if dir == TextDirection.Ltr {
+        return false;
+    }
+    if dir == TextDirection.Rtl {
+        return true;
+    }
+    const body: str = doc.text.as_str();
+    const item_n: usize = doc.items.len();
+    var i: usize = 0;
+    while i < item_n {
+        match doc.items.get(i) {
+            RichItem.Text(span) => {
+                var pos: u64 = span.start as u64;
+                const end: u64 = pos + span.len as u64;
+                var done: bool = false;
+                while pos < end && !done {
+                    const ch: u8 = body[pos as usize];
+                    if ch < 0x80 {
+                        if (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) {
+                            return false;
+                        }
+                        pos = pos + 1;
+                    } else {
+                        const d: (u32, u64) = meas.decode_char_bounded(body, pos, end);
+                        if d.1 == 0 {
+                            done = true;
+                        } else {
+                            const bc: u8 = bidi.bidi_class(d.0);
+                            if bc == bidi.BIDI_R || bc == bidi.BIDI_AL {
+                                return true;
+                            }
+                            if bc == bidi.BIDI_L {
+                                return false;
+                            }
+                            pos = pos + d.1;
+                        }
+                    }
+                }
+            }
+            RichItem.Atom(_) => {}
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Decodes the scalars of grapheme cluster `text[from..to]` into a packed
+/// UAX #9 class via `BidiCluster`.
+pub fn cluster_packed_bidi(text: str, from: u64, to: u64) -> u8 {
+    var cl: bidi.BidiCluster = bidi.BidiCluster.new();
+    var pos: u64 = from;
+    while pos < to {
+        if text[pos as usize] < 0x80 {
+            cl.push(text[pos as usize] as u32);
+            pos = pos + 1;
+        } else {
+            const d: (u32, u64) = meas.decode_char_bounded(text, pos, to);
+            cl.push(d.0);
+            if d.1 == 0 || d.1 > to - pos {
+                pos = pos + 1;
+            } else {
+                pos = pos + d.1;
+            }
+        }
+    }
+    return cl.finish();
+}
+
+/// Splits each laid-out RTL line at directional class boundaries and reorders
+/// its runs into visual left-to-right order via the shared UAX #9 resolver
+/// (`W1`..`W7`, `N1`..`N2`, `I2`, `L1`, `L2`) under paragraph level 1,
+/// mirroring `TextAlign.Start`/`End`. Segments each run into grapheme clusters
+/// so combining marks, variation selectors, and ZWJ clusters stay intact and
+/// are measured whole. Carries the previous strong class (`L`/`R`/`AL`) across
+/// soft wraps and resets to `R` on explicit line breaks. Writes into
+/// `out.scratch_bidi` and swaps with `out.runs` so warm relayouts perform zero
+/// heap allocations.
+pub fn reorder_all_lines_rtl(
+    M: type,
+    measurer: ref(M),
+    doc: &RichDoc,
+    out: ^RichLayout,
+    limit: i64,
+    align: TextAlign,
+) where RichMeasurer(M) {
+    const body: str = doc.text.as_str();
+    const line_n: u64 = out.lines.len() as u64;
+    out.scratch_bidi.clear();
+    var total_w: i64 = 0;
+    var prev_strong: u8 = bidi.BIDI_R;
+    var li: u64 = 0;
+    while li < line_n {
+        const line: RichLine = out.lines.get(li as usize);
+        const old_start: u64 = line.run_start as u64;
+        const old_end: u64 = old_start + line.run_len as u64;
+        // Carry the strong direction across soft wraps; reset on explicit
+        // hard breaks.
+        if li > 0 && out.scratch_hard_break.get((li - 1) as usize) {
+            prev_strong = bidi.BIDI_R;
+        }
+        const new_start: u64 = out.scratch_bidi.len() as u64;
+        out.scratch_levels.clear();
+        var ri: u64 = old_start;
+        while ri < old_end {
+            const r: PositionedRun = out.runs.get(ri as usize);
+            if r.is_atom || r.is_ellipsis || r.byte_len == 0 {
+                out.scratch_bidi.push(r);
+                out.scratch_levels.push(bidi.bidi_pack_class(bidi.BIDI_ON, false));
+                ri = ri + 1;
+                continue;
+            }
+            const rs: u64 = r.byte_start as u64;
+            const re: u64 = rs + r.byte_len as u64;
+            const style: TextStyle = doc.styles.get(r.style_ix as usize);
+            var seg_start: u64 = rs;
+            var seg_packed: u8 = bidi.BIDI_NONE;
+            var pos: u64 = rs;
+            while pos < re {
+                const ch: u8 = body[pos as usize];
+                const cl_end_raw: u64 = meas.cluster_bounded(body, pos, re);
+                var cl_end: u64 = cl_end_raw;
+                if cl_end <= pos {
+                    cl_end = pos + 1;
+                }
+                var packed: u8 = 0;
+                if cl_end == pos + 1 && ch < 0x80 {
+                    packed = bidi.bidi_pack_class(bidi.bidi_class(ch as u32), false);
+                } else {
+                    packed = cluster_packed_bidi(body, pos, cl_end);
+                }
+                // Keep each bare ES/CS separator as its own segment so W4 only
+                // binds one between two digits; ES/CS/WS with a trailing
+                // non-BN scalar are demoted to BIDI_ON by BidiCluster.
+                const raw_cls: u8 = packed & bidi.BIDI_CLASS_MASK;
+                const is_sep: bool = raw_cls == bidi.BIDI_ES || raw_cls == bidi.BIDI_CS;
+                if seg_packed != bidi.BIDI_NONE && (packed != seg_packed || is_sep) {
+                    const sw: i64 = measure_slice(M, measurer, body, seg_start, pos, style);
+                    var piece: PositionedRun = r;
+                    piece.byte_start = seg_start as u32;
+                    piece.byte_len = (pos - seg_start) as u32;
+                    piece.width = sw;
+                    out.scratch_bidi.push(piece);
+                    out.scratch_levels.push(seg_packed);
+                    seg_start = pos;
+                }
+                seg_packed = packed;
+                pos = cl_end;
+            }
+            if seg_start < re {
+                var sw2: i64 = measure_slice(M, measurer, body, seg_start, re, style);
+                if seg_start == rs {
+                    sw2 = r.width;
+                }
+                var tail: PositionedRun = r;
+                tail.byte_start = seg_start as u32;
+                tail.byte_len = (re - seg_start) as u32;
+                tail.width = sw2;
+                out.scratch_bidi.push(tail);
+                out.scratch_levels.push(seg_packed);
+            }
+            ri = ri + 1;
+        }
+        const new_end: u64 = out.scratch_bidi.len() as u64;
+        const len: u64 = new_end - new_start;
+        prev_strong = bidi.bidi_resolve_implicit_from(^out.scratch_levels, true, prev_strong);
+        bidi.bidi_reorder_by_levels(PositionedRun, ^out.scratch_bidi, new_start, ^out.scratch_levels);
+        var line_w: i64 = 0;
+        var wi: u64 = new_start;
+        while wi < new_end {
+            line_w = sat_add_i64(line_w, clamp_nonneg(out.scratch_bidi.get(wi as usize).width));
+            wi = wi + 1;
+        }
+        var slack: i64 = 0;
+        if limit > line_w {
+            slack = sat_sub_i64(limit, line_w);
+        }
+        var cx: i64 = 0;
+        if align == TextAlign.Start {
+            cx = slack;
+        } else if align == TextAlign.Center {
+            cx = slack / 2;
+        }
+        var xi: u64 = new_start;
+        while xi < new_end {
+            const rr: PositionedRun = out.scratch_bidi.get(xi as usize);
+            var placed: PositionedRun = rr;
+            placed.x = cx;
+            out.scratch_bidi.set(xi as usize, placed);
+            cx = sat_add_i64(cx, clamp_nonneg(rr.width));
+            xi = xi + 1;
+        }
+        var updated: RichLine = line;
+        updated.width = line_w;
+        updated.run_start = new_start as u32;
+        updated.run_len = len as u32;
+        updated.rtl = true;
+        out.lines.set(li as usize, updated);
+        total_w = imax(total_w, line_w);
+        li = li + 1;
+    }
+    swap(^out.scratch_bidi, ^out.runs);
+    out.total_width = total_w;
+}
+
+// ---- the two wrap policies -----------------------------------------------------
+
+/// `TextWrap.NoWrap` and `TextWrap.Anywhere`: one pass over the items, breaking
+/// only at explicit newlines (and, under `Anywhere`, at any scalar boundary once
+/// the line is full).
+pub fn layout_fixed_wrap(
+    M: type,
+    measurer: ref(M),
+    doc: &RichDoc,
+    out: ^RichLayout,
+    st: ^LayoutState,
+    wrap: bool,
+) where RichMeasurer(M) {
+    const body: str = doc.text.as_str();
+    const item_n: u64 = doc.items.len() as u64;
+    var i: u64 = 0;
+    while i < item_n {
+        if st.had_more_lines {
+            return;
+        }
+        match doc.items.get(i as usize) {
+            RichItem.Atom(atom) => {
+                const w: i64 = clamp_nonneg(atom.width);
+                const over: bool = sat_add_i64(st.cur_w, w) > st.limit;
+                if wrap && st.line_has_content && over {
+                    finish_line(M, measurer, doc, out, st, false, BreakKind.Soft);
+                }
+                if !st.line_has_content && reached_line_cap(out, st) {
+                    return;
+                }
+                append_atom_run(out, st, i as u32, atom);
+            }
+            RichItem.Text(span) => {
+                var pos: u64 = span.start as u64;
+                const end: u64 = pos + span.len as u64;
+                while pos < end {
+                    const nb: (u64, u64, bool) = next_line_break(body, pos, end);
+                    const seg_end: u64 = nb.0;
+                    const next_pos: u64 = nb.1;
+                    const found: bool = nb.2;
+                    if seg_end > pos {
+                        if wrap {
+                            place_text_anywhere(
+                                M,
+                                measurer,
+                                doc,
+                                out,
+                                st,
+                                i as u32,
+                                pos,
+                                seg_end,
+                                span.style_ix,
+                            );
+                            if st.had_more_lines {
+                                break;
+                            }
+                        } else {
+                            if !st.line_has_content && reached_line_cap(out, st) {
+                                break;
+                            }
+                            const style: TextStyle = doc.styles.get(span.style_ix as usize);
+                            const w: i64 = measure_slice(M, measurer, body, pos, seg_end, style);
+                            append_text_run(
+                                M,
+                                measurer,
+                                doc,
+                                out,
+                                st,
+                                i as u32,
+                                pos,
+                                seg_end,
+                                span.style_ix,
+                                w,
+                            );
+                        }
+                    }
+                    if found {
+                        st.empty_style_ix = span.style_ix;
+                        if !st.line_has_content && reached_line_cap(out, st) {
+                            break;
+                        }
+                        finish_line(M, measurer, doc, out, st, !wrap, BreakKind.Hard);
+                        st.pending_empty_line = true;
+                        st.empty_style_ix = span.style_ix;
+                        if reached_line_cap(out, st) {
+                            break;
+                        }
+                    }
+                    pos = next_pos;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if !st.had_more_lines && (st.line_has_content || st.pending_empty_line) {
+        finish_line(M, measurer, doc, out, st, !wrap, BreakKind.Hard);
+    }
+}
+
+/// `TextWrap.Words`: tokenise into whitespace / word pieces, flush words as
+/// whole runs, and break long words anywhere.
+pub fn layout_words(
+    M: type,
+    measurer: ref(M),
+    doc: &RichDoc,
+    out: ^RichLayout,
+    st: ^LayoutState,
+) where RichMeasurer(M) {
+    const body: str = doc.text.as_str();
+    const item_n: u64 = doc.items.len() as u64;
+    var i: u64 = 0;
+    while i < item_n {
+        if st.had_more_lines {
+            break;
+        }
+        match doc.items.get(i as usize) {
+            RichItem.Atom(atom) => {
+                flush_word(M, measurer, doc, out, st);
+                if st.had_more_lines {
+                    break;
+                }
+                const w: i64 = clamp_nonneg(atom.width);
+                const fitted: i64 = preview_pending_width(M, measurer, doc, out, st, false, w, true);
+                if (!st.line_has_content && out.scratch_ws.len() == 0) || fitted <= st.limit {
+                    if !st.line_has_content && reached_line_cap(out, st) {
+                        break;
+                    }
+                    emit_pending_ws(M, measurer, doc, out, st);
+                    append_atom_run(out, st, i as u32, atom);
+                } else {
+                    out.scratch_ws.clear();
+                    if st.line_has_content {
+                        finish_line(M, measurer, doc, out, st, false, BreakKind.Soft);
+                    }
+                    if reached_line_cap(out, st) {
+                        break;
+                    }
+                    append_atom_run(out, st, i as u32, atom);
+                }
+            }
+            RichItem.Text(span) => {
+                const style: TextStyle = doc.styles.get(span.style_ix as usize);
+                var pos: u64 = span.start as u64;
+                const end: u64 = pos + span.len as u64;
+                var outer_break: bool = false;
+                while pos < end && !outer_break {
+                    const nb: (u64, u64, bool) = next_line_break(body, pos, end);
+                    const seg_end: u64 = nb.0;
+                    const next_pos: u64 = nb.1;
+                    const found: bool = nb.2;
+                    var cur: u64 = pos;
+                    var tok_break: bool = false;
+                    while cur < seg_end && !tok_break && !st.had_more_lines {
+                        const d0: (u32, u64) = meas.decode_char_bounded(body, cur, seg_end);
+                        if d0.1 == 0 {
+                            tok_break = true;
+                            break;
+                        }
+                        const want_ws: bool = is_break_space(d0.0);
+                        var tok_end: u64 = cur + d0.1;
+                        while tok_end < seg_end {
+                            const dn: (u32, u64) = meas.decode_char_bounded(body, tok_end, seg_end);
+                            if dn.1 == 0 || is_break_space(dn.0) != want_ws {
+                                break;
+                            }
+                            tok_end = tok_end + dn.1;
+                        }
+                        const tw: i64 = measure_slice(M, measurer, body, cur, tok_end, style);
+                        var piece: PositionedRun = run_base();
+                        piece.width = tw;
+                        piece.item_ix = i as u32;
+                        piece.byte_start = cur as u32;
+                        piece.byte_len = (tok_end - cur) as u32;
+                        piece.style_ix = span.style_ix;
+                        if want_ws {
+                            flush_word(M, measurer, doc, out, st);
+                            if st.had_more_lines {
+                                tok_break = true;
+                                break;
+                            }
+                            out.scratch_ws.push(piece);
+                        } else {
+                            out.scratch_word.push(piece);
+                        }
+                        cur = tok_end;
+                    }
+                    if st.had_more_lines {
+                        outer_break = true;
+                        break;
+                    }
+                    if found {
+                        flush_word(M, measurer, doc, out, st);
+                        if st.had_more_lines {
+                            outer_break = true;
+                            break;
+                        }
+                        if out.scratch_ws.len() > 0 {
+                            const w_ws: i64 = preview_pending_width(M, measurer, doc, out, st, false, 0, false);
+                            if w_ws <= st.limit {
+                                if !st.line_has_content && reached_line_cap(out, st) {
+                                    outer_break = true;
+                                    break;
+                                }
+                                emit_pending_ws(M, measurer, doc, out, st);
+                            } else {
+                                out.scratch_ws.clear();
+                            }
+                        }
+                        st.empty_style_ix = span.style_ix;
+                        if !st.line_has_content && reached_line_cap(out, st) {
+                            outer_break = true;
+                            break;
+                        }
+                        finish_line(M, measurer, doc, out, st, false, BreakKind.Hard);
+                        st.pending_empty_line = true;
+                        st.empty_style_ix = span.style_ix;
+                        if reached_line_cap(out, st) {
+                            outer_break = true;
+                            break;
+                        }
+                    }
+                    pos = next_pos;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if !st.had_more_lines {
+        flush_word(M, measurer, doc, out, st);
+    }
+    if !st.had_more_lines && out.scratch_ws.len() > 0 {
+        const w_ws: i64 = preview_pending_width(M, measurer, doc, out, st, false, 0, false);
+        if w_ws <= st.limit {
+            if !st.line_has_content && reached_line_cap(out, st) {
+                out.scratch_ws.clear();
+            } else {
+                emit_pending_ws(M, measurer, doc, out, st);
+            }
+        } else {
+            out.scratch_ws.clear();
+        }
+    }
+    if !st.had_more_lines && (st.line_has_content || st.pending_empty_line) {
+        finish_line(M, measurer, doc, out, st, false, BreakKind.Hard);
+    }
+}
+
+// ---- the layout entry point ----------------------------------------------------
+
+/// Lays out `doc` into `out` within `max_width` raw `Pt64` units (negative
+/// values clamp to `0`) using `measurer`.
+///
+/// Always clears `out` first (retaining heap capacity). Validates every span's
+/// style index, bounds, and UTF-8 scalar boundaries before laying out.
+/// `doc.styles[0]` governs paragraph-level `wrap`, `overflow`, `align`, and
+/// `max_lines`.
+pub fn layout_rich(
+    M: type,
+    doc: &RichDoc,
+    max_width: i64,
+    measurer: ref(M),
+    out: ^RichLayout,
+) -> void or RichError
+    where RichMeasurer(M)
+{
+    RichLayout.clear(out);
+    match doc.validate() {
+        Err(e) => {
+            return Err(e);
+        }
+        Ok(_) => {}
+    }
+    const item_n: u64 = doc.items.len() as u64;
+    if item_n == 0 {
+        return Ok();
+    }
+    const base_style: TextStyle = doc.styles.get(0);
+    var st: LayoutState = layout_state_base(
+        clamp_nonneg(max_width),
+        base_style.max_lines as u64,
+        base_style,
+    );
+    match base_style.wrap {
+        TextWrap.Words => {
+            layout_words(M, measurer, doc, out, ^st);
+        }
+        TextWrap.NoWrap => {
+            layout_fixed_wrap(M, measurer, doc, out, ^st, false);
+        }
+        TextWrap.Anywhere => {
+            layout_fixed_wrap(M, measurer, doc, out, ^st, true);
+        }
+    }
+    if st.had_more_lines {
+        apply_final_line_overflow(M, measurer, doc, out, st.limit, base_style);
+    }
+    if doc_is_rtl(doc, base_style.direction) {
+        reorder_all_lines_rtl(M, measurer, doc, out, st.limit, base_style.align);
+    }
+    return Ok();
+}

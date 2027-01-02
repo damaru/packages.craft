@@ -1,0 +1,886 @@
+// scratch.craft — Phase-2 rasterizer scratch buffer, saturating
+// geometry/clip helpers, and rich-span flattening for the tui engine.
+//
+// Port of the upstream tui/engine/scratch (661 lines).
+//
+// `PaintScratch` is the reusable workspace for the O(M log M) sweep-line
+// flattening of overlapping or unsorted `Input`/`RichText` spans. Its buffers
+// grow lazily on first use and keep their capacity across calls, so warm frames
+// perform zero heap allocations when the same scratch is reused (cleared in
+// place, exactly like the P1.4 `Decl`/`Laid` slabs).
+//
+// This module also carries the saturating signed/unsigned geometry helpers
+// (`sat_add`, `sat_add_u64`, `neg_mag`), the visibility/clip rectangle helpers
+// (`has_visible_area`, `shifted_clip`, `clipped_area`), and the span-style
+// resolver (`span_at`) the rasterizer reads once spans are flattened.
+//
+// Port notes (Upstream -> Craft):
+//   * Upstream's `@inline(always)` / `@inline` have no Craft counterpart; the
+//     helpers are plain `fn`s.
+//   * Upstream's by-value `mut sc: PaintScratch` / `mut out: Vec(..)` in-out
+//     params are `^PaintScratch` / `^vec.Vec(..)` exclusive borrows (Craft has
+//     no `mut` value params); read-only `Decl`/`Vec` params are `&..`.
+//   * Upstream's `std.i64.MAX`/`std.i64.MIN` become the `I64_MAX`/`I64_MIN`
+//     constants; `std.num.min/max<i64>` become local `imin`/`imax`. Craft
+//     integer arithmetic wraps (no signed-overflow UB), matching Upstream's
+//     machine-i64 behaviour, so the saturating helpers are written identically.
+//   * `PaintScratch`'s sweep buffers are `pub` fields (Craft visibility is
+//     per-module with no package-internal tier; P3.4/P3.6 precedent). They are
+//     engine-internal by convention: only the flatten/span_at helpers and the
+//     P5.2/P5.4 rasterizer should read or write them.
+//
+// GRID DRAWING ENTRY (landed with P5.2): `put_range` and its `paint_skip_cols`
+// helper are ported at the bottom of this file (Upstream keeps them here, and
+// `engine/text.craft`'s line rasterizer is their first consumer). They need
+// `terminal.Grid` + `terminal.put_str_range`/`put_char`, which exist as
+// `packages/terminal`'s grid/draw modules; the per-grid `width_method` Upstream
+// reads does not, so `grid_width_method()` fixes cluster segmentation to Upstream's
+// `Unicode` behaviour (P2.2/P2.3 precedent) until the terminal work threads a
+// real method through.
+//
+// GRID SCROLL ENTRY (landed with P5.3): `put_scrolled`, `put_scrolled_spans`,
+// `next_draw_piece`, and the `ScrolledSpanSpec` record live at the bottom of
+// this file (Upstream keeps them here; `engine/widgets.craft`'s input and
+// scrollbar rasterizers are their consumers). `sat_add_u64` became `pub` for
+// the same reason (widgets' scrollbar track maths).
+//
+// The self-contained scratch model, geometry, flattening, and span resolver
+// below are the P5.1 deliverable and are exercised by demos/p5_scratch.craft.
+
+use vec = include(std/vec.craft);
+use slab = include(./slab.craft);
+use area = include(../../tokens/src/area.craft);
+use cell = include(../../terminal/src/cell.craft);
+use grid = include(../../terminal/src/grid.craft);
+use draw = include(../../terminal/src/draw.craft);
+use meas = include(../../tokens/src/measure.craft);
+
+// ---- saturating / signed geometry helpers ------------------------------------
+
+const I64_MAX: i64 = 0x7fff_ffff_ffff_ffff;
+const I64_MIN: i64 = -I64_MAX - 1;
+
+fn imax(a: i64, b: i64) -> i64 {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+fn imin(a: i64, b: i64) -> i64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+/// Whether `a + b` does not overflow `i64` (Upstream: `add_ok`).
+pub fn add_ok(a: i64, b: i64) -> bool {
+    if b >= 0 {
+        return a <= I64_MAX - b;
+    }
+    return a >= I64_MIN - b;
+}
+
+/// Saturating `a + b` for `i64` (Upstream: `sat_add`).
+pub fn sat_add(a: i64, b: i64) -> i64 {
+    if b >= 0 {
+        if a > I64_MAX - b {
+            return I64_MAX;
+        }
+        return a + b;
+    }
+    if a < I64_MIN - b {
+        return I64_MIN;
+    }
+    return a + b;
+}
+
+/// Magnitude `|a|` for a negative `i64`, avoiding overflow on `i64::MIN`
+/// (Upstream: `neg_mag`).
+fn neg_mag(a: i64) -> u64 {
+    if a == I64_MIN {
+        return 0x8000_0000_0000_0000;
+    }
+    return (0 - a) as u64;
+}
+
+/// Saturating `a + b` for a signed origin and unsigned extent without
+/// overflowing `i64` (Upstream: `sat_add_u64`).
+pub fn sat_add_u64(a: i64, b: u64) -> i64 {
+    const max_iu: u64 = 0x7fff_ffff_ffff_ffff;
+    if a >= 0 {
+        const au: u64 = a as u64;
+        if b >= max_iu - au {
+            return I64_MAX;
+        }
+        return (au + b) as i64;
+    }
+    const neg: u64 = neg_mag(a);
+    if b >= neg {
+        const d: u64 = b - neg;
+        if d >= max_iu {
+            return I64_MAX;
+        }
+        return d as i64;
+    }
+    if b == 0 {
+        return a;
+    }
+    return 0 - ((neg - b) as i64);
+}
+
+/// Whether `[ix, ix + w) x [iy, iy + h)` intersects `clip` and
+/// `[0, min(cols, 65535)) x [0, min(rows, 65535))`. For `w, h <= 65535`,
+/// returning `true` implies both `ix` and `iy` lie in `[-65534, 65534]`
+/// (Upstream: `has_visible_area`).
+pub fn has_visible_area(ix: i64, iy: i64, w: u64, h: u64, clip: area.Area, cols: u64, rows: u64) -> bool {
+    if w == 0 || h == 0 || area.Area.is_empty(clip) {
+        return false;
+    }
+    const ci: i64 = if cols > 65535 { 65535 } else { cols as i64 };
+    const ri: i64 = if rows > 65535 { 65535 } else { rows as i64 };
+    const x0: i64 = imax(ix, clip.x as i64);
+    const y0: i64 = imax(iy, clip.y as i64);
+    const x1_max: i64 = imin(area.Area.right(clip) as i64, ci);
+    const y1_max: i64 = imin(area.Area.bottom(clip) as i64, ri);
+    const x1: i64 = imin(sat_add_u64(ix, w), x1_max);
+    const y1: i64 = imin(sat_add_u64(iy, h), y1_max);
+    return x1 > x0 && y1 > y0;
+}
+
+/// The intersection of `[ix, ix + iw) x [iy, iy + ih)` with `vis`, or
+/// `Area.zero()` when empty (Upstream: `shifted_clip`).
+pub fn shifted_clip(ix: i64, iy: i64, iw: u64, ih: u64, vis: area.Area) -> area.Area {
+    const iw_i: i64 = iw as i64;
+    const ih_i: i64 = ih as i64;
+    const x0: i64 = imax(ix, vis.x as i64);
+    const y0: i64 = imax(iy, vis.y as i64);
+    const x1: i64 = imin(sat_add(ix, iw_i), area.Area.right(vis) as i64);
+    const y1: i64 = imin(sat_add(iy, ih_i), area.Area.bottom(vis) as i64);
+    if x1 <= x0 || y1 <= y0 {
+        return area.Area.zero();
+    }
+    return area.Area.new(x0 as u16, y0 as u16, (x1 - x0) as u16, (y1 - y0) as u16);
+}
+
+/// The `[ix, ix + w) x [iy, iy + h)` rect clipped to the `[0, cols) x [0, rows)`
+/// viewport, or `Area.zero()` when empty (Upstream: `clipped_area`).
+pub fn clipped_area(ix: i64, iy: i64, w: u64, h: u64, cols: u64, rows: u64) -> area.Area {
+    const ci: i64 = if cols > 65535 { 65535 } else { cols as i64 };
+    const ri: i64 = if rows > 65535 { 65535 } else { rows as i64 };
+    const x0: i64 = imax(ix, 0);
+    const y0: i64 = imax(iy, 0);
+    const x1: i64 = imin(sat_add(ix, w as i64), ci);
+    const y1: i64 = imin(sat_add(iy, h as i64), ri);
+    if x1 <= x0 || y1 <= y0 {
+        return area.Area.zero();
+    }
+    return area.Area.new(x0 as u16, y0 as u16, (x1 - x0) as u16, (y1 - y0) as u16);
+}
+
+// ---- span flattening helpers --------------------------------------------------
+
+/// Whether `d.spans[span_off..limit]` are already sorted and non-overlapping
+/// (each span starts at or after the previous span's end), so the rasterizer
+/// can walk them directly instead of running the sweep line (Upstream:
+/// `spans_sorted_disjoint`).
+pub fn spans_sorted_disjoint(d: &slab.Decl, span_off: u64, limit: u64) -> bool {
+    const total: u64 = d.spans.len() as u64;
+    const lim: u64 = if limit < total { limit } else { total };
+    var prev_end: u64 = 0;
+    var k: u64 = span_off;
+    var first: bool = true;
+    while k < lim {
+        const sp: slab.RichSpan = d.spans.get(k as usize);
+        const a: u64 = sp.off as u64;
+        const b: u64 = a + (sp.len as u64);
+        if !first && a < prev_end {
+            return false;
+        }
+        prev_end = b;
+        first = false;
+        k = k + 1;
+    }
+    return true;
+}
+
+// ---- PaintScratch -------------------------------------------------------------
+
+/// Reusable scratch workspace for the O(M log M) sweep-line flattening of
+/// overlapping or unsorted `Input` rich spans. Buffers allocate lazily on first
+/// use and keep their capacity across calls, so warm frames perform zero heap
+/// allocations when the same scratch is reused (cleared in place).
+pub struct PaintScratch {
+    pub run_start: vec.Vec(u64),
+    pub run_end: vec.Vec(u64),
+    pub run_fg: vec.Vec(u32),
+    pub run_bg: vec.Vec(u32),
+    pub run_attr: vec.Vec(u16),
+    pub sp_fg: vec.Vec(u32),
+    pub sp_bg: vec.Vec(u32),
+    pub sp_attr: vec.Vec(u16),
+    pub active: vec.Vec(u8),
+    pub ev_pos: vec.Vec(u64),
+    pub ev_tag: vec.Vec(u64),
+    pub fg_heap: vec.Vec(u64),
+    pub bg_heap: vec.Vec(u64),
+}
+
+/// Creates an empty reusable `PaintScratch` (zero heap allocations until the
+/// first overlapping sweep).
+pub fn PaintScratch.new() -> PaintScratch {
+    return PaintScratch {
+        run_start: vec.Vec(u64).new(),
+        run_end: vec.Vec(u64).new(),
+        run_fg: vec.Vec(u32).new(),
+        run_bg: vec.Vec(u32).new(),
+        run_attr: vec.Vec(u16).new(),
+        sp_fg: vec.Vec(u32).new(),
+        sp_bg: vec.Vec(u32).new(),
+        sp_attr: vec.Vec(u16).new(),
+        active: vec.Vec(u8).new(),
+        ev_pos: vec.Vec(u64).new(),
+        ev_tag: vec.Vec(u64).new(),
+        fg_heap: vec.Vec(u64).new(),
+        bg_heap: vec.Vec(u64).new(),
+    };
+}
+
+/// Clears all buffered runs and sweep-line scratch without dropping allocated
+/// capacity (zero heap allocations on the warm path).
+pub fn PaintScratch.clear(self: ^PaintScratch) {
+    self.run_start.clear();
+    self.run_end.clear();
+    self.run_fg.clear();
+    self.run_bg.clear();
+    self.run_attr.clear();
+    self.sp_fg.clear();
+    self.sp_bg.clear();
+    self.sp_attr.clear();
+    self.active.clear();
+    self.ev_pos.clear();
+    self.ev_tag.clear();
+    self.fg_heap.clear();
+    self.bg_heap.clear();
+}
+
+// ---- sweep-line internals (private) ------------------------------------------
+
+/// Event ordering: higher position wins; ties broken by higher tag, so a
+/// span-start `(id << 1) | 1` is processed before the matching span-end
+/// `id << 1` at the same position.
+fn ev_gt(ap: u64, at: u64, bp: u64, bt: u64) -> bool {
+    return ap > bp || (ap == bp && at > bt);
+}
+
+/// Max-heap sift-down over parallel `(pos, tag)` event arrays.
+fn ev_sift_down(pos: ^vec.Vec(u64), tag: ^vec.Vec(u64), start: u64, end: u64) {
+    var root: u64 = start;
+    const rp: u64 = pos.get(root as usize);
+    const rt: u64 = tag.get(root as usize);
+    while true {
+        const child: u64 = root * 2 + 1;
+        if child >= end {
+            break;
+        }
+        var best: u64 = child;
+        var bp: u64 = pos.get(best as usize);
+        var bt: u64 = tag.get(best as usize);
+        const right: u64 = child + 1;
+        if right < end {
+            const np: u64 = pos.get(right as usize);
+            const nt: u64 = tag.get(right as usize);
+            if ev_gt(np, nt, bp, bt) {
+                best = right;
+                bp = np;
+                bt = nt;
+            }
+        }
+        if !ev_gt(bp, bt, rp, rt) {
+            break;
+        }
+        pos.set(root as usize, bp);
+        tag.set(root as usize, bt);
+        root = best;
+    }
+    pos.set(root as usize, rp);
+    tag.set(root as usize, rt);
+}
+
+/// Strictly in-place, zero-allocation heapsort on parallel `(pos, tag)`
+/// sweep-line events. Deterministic because every event carries a unique
+/// `tag = (id << 1) | is_start`.
+fn sort_span_events(pos: ^vec.Vec(u64), tag: ^vec.Vec(u64)) {
+    const n: u64 = pos.len() as u64;
+    if n <= 1 {
+        return;
+    }
+    var start: u64 = n / 2;
+    while start > 0 {
+        start = start - 1;
+        ev_sift_down(pos, tag, start, n);
+    }
+    var end: u64 = n;
+    while end > 1 {
+        end = end - 1;
+        const tp: u64 = pos.get(0);
+        pos.set(0, pos.get(end as usize));
+        pos.set(end as usize, tp);
+        const tt: u64 = tag.get(0);
+        tag.set(0, tag.get(end as usize));
+        tag.set(end as usize, tt);
+        ev_sift_down(pos, tag, 0, end);
+    }
+}
+
+/// Push `val` onto the logical max-heap of length `len` inside `h` (growing the
+/// backing vector as needed) and return the new length.
+fn heap_push(h: ^vec.Vec(u64), len: u64, val: u64) -> u64 {
+    if len < h.len() as u64 {
+        h.set(len as usize, val);
+    } else {
+        h.push(val);
+    }
+    var i: u64 = len;
+    while i > 0 {
+        const p: u64 = (i - 1) / 2;
+        if h.get(p as usize) >= h.get(i as usize) {
+            break;
+        }
+        const t: u64 = h.get(p as usize);
+        h.set(p as usize, h.get(i as usize));
+        h.set(i as usize, t);
+        i = p;
+    }
+    return len + 1;
+}
+
+/// Pop the max of the logical max-heap of length `len` inside `h` and return
+/// the new length (0 when already empty).
+fn heap_pop(h: ^vec.Vec(u64), len: u64) -> u64 {
+    const new_len: u64 = len - 1;
+    if new_len == 0 {
+        return 0;
+    }
+    h.set(0, h.get(new_len as usize));
+    var i: u64 = 0;
+    while true {
+        const l: u64 = i * 2 + 1;
+        if l >= new_len {
+            break;
+        }
+        const r: u64 = l + 1;
+        const best: u64 = if r < new_len && h.get(r as usize) > h.get(l as usize) { r } else { l };
+        if h.get(i as usize) >= h.get(best as usize) {
+            break;
+        }
+        const t: u64 = h.get(i as usize);
+        h.set(i as usize, h.get(best as usize));
+        h.set(best as usize, t);
+        i = best;
+    }
+    return new_len;
+}
+
+/// Flattens overlapping/unsorted `spans[span_off..limit]` (with parallel
+/// `attrs`) over `[lo, hi)` into sorted disjoint style runs inside `sc` in
+/// O(M log M) time, preserving declaration-order precedence (later non-zero
+/// `fg`/`bg` wins; `attrs` bits are OR'd across active spans). Clears `sc`
+/// first and reuses all retained buffer capacities (zero heap allocations once
+/// warm). Upstream: `flatten_spans_into_scratch`.
+pub fn flatten_spans_into_scratch(
+    spans: &vec.Vec(slab.RichSpan),
+    attrs: &vec.Vec(u16),
+    span_off: u64,
+    limit_s: u64,
+    lo: u64,
+    hi: u64,
+    base_fg: u32,
+    base_bg: u32,
+    base_attr: u16,
+    sc: ^PaintScratch,
+) {
+    sc.clear();
+    const total: u64 = spans.len() as u64;
+    const limit: u64 = if limit_s <= total { limit_s } else { total };
+    if lo >= hi || span_off >= limit {
+        return;
+    }
+    const attr_len: u64 = attrs.len() as u64;
+    var k: u64 = span_off;
+    while k < limit {
+        const sp: slab.RichSpan = spans.get(k as usize);
+        const a_raw: u64 = sp.off as u64;
+        const b_raw: u64 = a_raw + (sp.len as u64);
+        if b_raw <= a_raw || b_raw <= lo || a_raw >= hi {
+            k = k + 1;
+            continue;
+        }
+        const a: u64 = if a_raw < lo { lo } else { a_raw };
+        const b: u64 = if b_raw > hi { hi } else { b_raw };
+        const id: u64 = sc.sp_fg.len() as u64;
+        sc.sp_fg.push(sp.fg);
+        sc.sp_bg.push(sp.bg);
+        sc.sp_attr.push(if k < attr_len { attrs.get(k as usize) } else { 0 });
+        sc.active.push(0);
+        sc.ev_pos.push(a);
+        sc.ev_tag.push((id << 1) | 1);
+        sc.ev_pos.push(b);
+        sc.ev_tag.push(id << 1);
+        k = k + 1;
+    }
+    const ev_n: u64 = sc.ev_pos.len() as u64;
+    if ev_n == 0 {
+        return;
+    }
+    sort_span_events(^sc.ev_pos, ^sc.ev_tag);
+    var fg_len: u64 = 0;
+    var bg_len: u64 = 0;
+    var attr_counts: [16]u32;
+    var active_attr: u16 = 0;
+    var ev_i: u64 = 0;
+    while ev_i < ev_n {
+        const cur_pos: u64 = sc.ev_pos.get(ev_i as usize);
+        while ev_i < ev_n && sc.ev_pos.get(ev_i as usize) == cur_pos {
+            const tag: u64 = sc.ev_tag.get(ev_i as usize);
+            const id: u64 = tag >> 1;
+            const is_start: bool = (tag & 1) != 0;
+            const sa: u16 = sc.sp_attr.get(id as usize);
+            if is_start {
+                sc.active.set(id as usize, 1);
+                if sc.sp_fg.get(id as usize) != 0 {
+                    fg_len = heap_push(^sc.fg_heap, fg_len, id);
+                }
+                if sc.sp_bg.get(id as usize) != 0 {
+                    bg_len = heap_push(^sc.bg_heap, bg_len, id);
+                }
+            } else {
+                sc.active.set(id as usize, 0);
+            }
+            if sa != 0 {
+                var rem_a: u16 = sa;
+                var b_idx: u64 = 0;
+                var bit: u16 = 1;
+                while rem_a != 0 {
+                    if (rem_a & 1) != 0 {
+                        if is_start {
+                            if attr_counts[b_idx as usize] == 0 {
+                                active_attr = active_attr | bit;
+                            }
+                            attr_counts[b_idx as usize] = attr_counts[b_idx as usize] + 1;
+                        } else {
+                            attr_counts[b_idx as usize] = attr_counts[b_idx as usize] - 1;
+                            if attr_counts[b_idx as usize] == 0 {
+                                active_attr = active_attr ^ bit;
+                            }
+                        }
+                    }
+                    rem_a = rem_a >> 1;
+                    if b_idx < 15 {
+                        bit = bit << 1;
+                    }
+                    b_idx = b_idx + 1;
+                }
+            }
+            ev_i = ev_i + 1;
+        }
+        if ev_i < ev_n {
+            while fg_len > 0 && sc.active.get(sc.fg_heap.get(0) as usize) == 0 {
+                fg_len = heap_pop(^sc.fg_heap, fg_len);
+            }
+            while bg_len > 0 && sc.active.get(sc.bg_heap.get(0) as usize) == 0 {
+                bg_len = heap_pop(^sc.bg_heap, bg_len);
+            }
+            const fg: u32 = if fg_len > 0 { sc.sp_fg.get(sc.fg_heap.get(0) as usize) } else { base_fg };
+            const bg: u32 = if bg_len > 0 { sc.sp_bg.get(sc.bg_heap.get(0) as usize) } else { base_bg };
+            const attr: u16 = base_attr | active_attr;
+            if fg != base_fg || bg != base_bg || attr != base_attr {
+                const next_pos: u64 = sc.ev_pos.get(ev_i as usize);
+                const rn: u64 = sc.run_start.len() as u64;
+                if rn > 0
+                    && sc.run_end.get((rn - 1) as usize) == cur_pos
+                    && sc.run_fg.get((rn - 1) as usize) == fg
+                    && sc.run_bg.get((rn - 1) as usize) == bg
+                    && sc.run_attr.get((rn - 1) as usize) == attr
+                {
+                    sc.run_end.set((rn - 1) as usize, next_pos);
+                } else {
+                    sc.run_start.push(cur_pos);
+                    sc.run_end.push(next_pos);
+                    sc.run_fg.push(fg);
+                    sc.run_bg.push(bg);
+                    sc.run_attr.push(attr);
+                }
+            }
+        }
+    }
+}
+
+/// Flattens overlapping or unsorted staged `Input` spans over `[lo, hi)` (with
+/// `hi <= u32::MAX`) using `sc` and appends the resulting sorted, disjoint
+/// non-empty style runs (`fg != 0 || bg != 0 || attr != 0`) into `out_spans`
+/// and `out_attrs`. Returns the count appended (0 when empty or if appending
+/// would overflow `u32`). Zero heap allocations once `sc` and the outputs reach
+/// capacity. Upstream: `flatten_spans_append`.
+pub fn flatten_spans_append(
+    spans: &vec.Vec(slab.RichSpan),
+    attrs: &vec.Vec(u16),
+    lo: u64,
+    hi: u64,
+    sc: ^PaintScratch,
+    out_spans: ^vec.Vec(slab.RichSpan),
+    out_attrs: ^vec.Vec(u16),
+) -> u64 {
+    flatten_spans_into_scratch(spans, attrs, 0, spans.len() as u64, lo, hi, 0, 0, 0, sc);
+    const rn: u64 = sc.run_start.len() as u64;
+    const sp_len: u64 = out_spans.len() as u64;
+    if rn == 0 || sp_len >= 4294967295 || rn > 4294967295 - sp_len {
+        return 0;
+    }
+    var k: u64 = 0;
+    while k < rn {
+        const a: u64 = sc.run_start.get(k as usize);
+        const b: u64 = sc.run_end.get(k as usize);
+        out_spans.push(slab.RichSpan {
+            off: a as u32,
+            len: (b - a) as u32,
+            fg: sc.run_fg.get(k as usize),
+            bg: sc.run_bg.get(k as usize),
+        });
+        out_attrs.push(sc.run_attr.get(k as usize));
+        k = k + 1;
+    }
+    return rn;
+}
+
+/// Resolves `(fg, bg, attr, next_rel, next_cursor)` for relative byte offset
+/// `rel` within either `d.spans[..limit]` (when `sorted_disjoint`) or `sc`'s
+/// flattened sweep-line runs (Upstream: `span_at`).
+pub fn span_at(
+    d: &slab.Decl,
+    sc: &PaintScratch,
+    sorted_disjoint: bool,
+    limit: u64,
+    rel: u64,
+    rel_end: u64,
+    base_fg: u32,
+    base_bg: u32,
+    base_attr: u16,
+    cursor_in: u64,
+) -> (u32, u32, u16, u64, u64) {
+    var cursor_s: u64 = cursor_in;
+    if sorted_disjoint {
+        const total: u64 = d.spans.len() as u64;
+        const limit_s: u64 = if limit < total { limit } else { total };
+        while cursor_s < limit_s && (d.spans.get(cursor_s as usize).off as u64) + (d.spans.get(cursor_s as usize).len as u64) <= rel {
+            cursor_s = cursor_s + 1;
+        }
+        if cursor_s >= limit_s {
+            return (base_fg, base_bg, base_attr, rel_end, cursor_s);
+        }
+        const sp: slab.RichSpan = d.spans.get(cursor_s as usize);
+        const a: u64 = sp.off as u64;
+        const b: u64 = a + (sp.len as u64);
+        if rel < a {
+            const nxt: u64 = if a < rel_end { a } else { rel_end };
+            return (base_fg, base_bg, base_attr, nxt, cursor_s);
+        }
+        const fg: u32 = if sp.fg != 0 { sp.fg } else { base_fg };
+        const bg: u32 = if sp.bg != 0 { sp.bg } else { base_bg };
+        const attr_len: u64 = d.span_attr.len() as u64;
+        const attr: u16 = if cursor_s < attr_len { base_attr | d.span_attr.get(cursor_s as usize) } else { base_attr };
+        const nxt: u64 = if b < rel_end { b } else { rel_end };
+        return (fg, bg, attr, nxt, cursor_s);
+    }
+    const run_n: u64 = sc.run_start.len() as u64;
+    while cursor_s < run_n && sc.run_end.get(cursor_s as usize) <= rel {
+        cursor_s = cursor_s + 1;
+    }
+    if cursor_s >= run_n {
+        return (base_fg, base_bg, base_attr, rel_end, cursor_s);
+    }
+    const r_start: u64 = sc.run_start.get(cursor_s as usize);
+    const r_end: u64 = sc.run_end.get(cursor_s as usize);
+    if rel < r_start {
+        const nxt: u64 = if r_start < rel_end { r_start } else { rel_end };
+        return (base_fg, base_bg, base_attr, nxt, cursor_s);
+    }
+    return (
+        sc.run_fg.get(cursor_s as usize),
+        sc.run_bg.get(cursor_s as usize),
+        sc.run_attr.get(cursor_s as usize),
+        if r_end < rel_end { r_end } else { rel_end },
+        cursor_s,
+    );
+}
+
+// ---- grid drawing entry ---------------------------------------------------------
+
+/// The width method the ported grid draws with. Upstream reads `g.width_method`
+/// here; the two-lane grid in `packages/terminal` fixes cluster segmentation to
+/// Upstream's `Unicode` behaviour (see grid.craft / draw.craft), so this is a
+/// module-wide value until the terminal work threads a real per-grid method.
+///
+/// A function rather than a `pub const`: craft 0.1.0 cannot resolve an
+/// enum-typed imported constant across units (E399), and `WidthMethod` is an
+/// enum from `packages/tokens`.
+pub fn grid_width_method() -> meas.WidthMethod {
+    return meas.WidthMethod.Unicode;
+}
+
+/// Caps a cell count for the `u32` draw API (Upstream passes `u64` straight
+/// through; the ported `draw.put_str_range` takes `u32` columns).
+fn cap_u32(v: u64) -> u32 {
+    if v > 0xffff_ffff {
+        return 0xffff_ffff;
+    }
+    return v as u32;
+}
+
+/// Advances `from` inside `s[from..to]` until at least `skip_cols` columns are
+/// consumed, stepping whole grapheme clusters. Returns
+/// `(next_byte, skipped_cols, last_nonzero_cluster_start)`.
+///
+/// Deviation: Upstream also splits clusters into `Wcwidth`/`NoZwj` pieces through
+/// `terminal.next_cluster_piece`; that primitive is not ported (grid.craft), so
+/// the piece-wise branch falls back to whole-cluster stepping for those two
+/// methods. The grid draws with `grid_width_method()` (`Unicode`) anyway.
+fn paint_skip_cols(s: str, from: u64, to: u64, skip_cols: u64, _method: meas.WidthMethod) -> (u64, u64, u64) {
+    var i: u64 = from;
+    var prev_i: u64 = from;
+    var skipped: u64 = 0;
+    while i < to && skipped < skip_cols {
+        const cl_end: u64 = meas.cluster_bounded(s, i, to);
+        if cl_end <= i {
+            break;
+        }
+        const cw: u64 = meas.cluster_width_with(s, i, cl_end, _method);
+        if cw > 0 {
+            prev_i = i;
+        }
+        skipped = skipped + cw;
+        i = cl_end;
+    }
+    return (i, skipped, prev_i);
+}
+
+/// Draws `s[from..to]` at signed `(sx, sy)` in at most `max_cols` cells and
+/// returns the signed end column. A negative `sx` skips clusters until column
+/// zero, filling the leading cells with spaces (Upstream: `put_range`,
+/// the upstream scratch).
+pub fn put_range(
+    g: ^grid.Grid,
+    sx: i64,
+    sy: i64,
+    max_cols: u64,
+    s: str,
+    from: u64,
+    to: u64,
+    ts: cell.Style,
+) -> i64 {
+    if to <= from || max_cols == 0 || sy < 0 {
+        return sx;
+    }
+    const row: u32 = sy as u32;
+    if sx >= 0 {
+        const e: u32 = draw.put_str_range(g, sx as u32, row, cap_u32(max_cols), s, from, to, ts);
+        return e as i64;
+    }
+    const need: u64 = neg_mag(sx);
+    const sk: (u64, u64, u64) = paint_skip_cols(s, from, to, need, grid_width_method());
+    const i: u64 = sk.0;
+    const consumed_u: u64 = sk.1;
+    if consumed_u > need && max_cols > need {
+        const lim: u64 = if consumed_u < max_cols { consumed_u } else { max_cols };
+        var p: u64 = 0;
+        while p < lim - need {
+            draw.put_char(g, p as u32, row, 32, ts);
+            p = p + 1;
+        }
+    }
+    if consumed_u >= max_cols {
+        return sat_add_u64(sx, max_cols);
+    }
+    if i >= to {
+        return sat_add_u64(sx, consumed_u);
+    }
+    const rem: u64 = max_cols - consumed_u;
+    const col: u64 = if consumed_u > need { consumed_u - need } else { 0 };
+    const e2: u32 = draw.put_str_range(g, col as u32, row, cap_u32(rem), s, i, to, ts);
+    return e2 as i64;
+}
+// ---- grid scroll entry (P5.3) ---------------------------------------------------
+
+/// One horizontally scrolled `Input` line to draw (Upstream: `ScrolledSpanSpec`,
+/// the upstream scratch). Fields are `pub` per the per-module visibility convention
+/// (P3.4/P3.6/P5.1 precedent) — engine-internal by convention.
+pub struct ScrolledSpanSpec {
+    pub x: i64,
+    pub y: i64,
+    pub max_cols: u64,
+    pub base_off: u64,
+    pub from: u64,
+    pub to: u64,
+    pub skip_cols: u64,
+    pub base_fg: u32,
+    pub base_bg: u32,
+    pub base_attr: u16,
+    pub limit_s: u64,
+    pub sorted_disjoint: bool,
+    pub cursor_in: u64,
+}
+
+/// Packed-lane pair + SGR mask onto the grid's cell style — the same bridge
+/// as `engine/text.craft`'s `cell_style`; duplicated here because text.craft
+/// includes this module (importing it back would be an include cycle).
+fn cell_style_of(fg: u32, bg: u32, attr: u16) -> cell.Style {
+    return cell.Style {
+        fg: cell.unpack_color(fg),
+        bg: cell.unpack_color(bg),
+        attr: cell.Attr { bits: attr },
+    };
+}
+
+/// Draws `s[from..to]` at `(x, y)` after skipping `skip_cols` cells
+/// horizontally (Upstream: `put_scrolled`, the upstream scratch). A cluster wider than
+/// the remaining skip pads leading blanks so wide glyphs never straddle the
+/// scroll edge.
+pub fn put_scrolled(
+    g: ^grid.Grid,
+    x: i64,
+    y: i64,
+    max_cols: u64,
+    s: str,
+    from: u64,
+    to: u64,
+    skip_cols: u64,
+    ts: cell.Style,
+) -> void {
+    if y < 0 || max_cols == 0 {
+        return;
+    }
+    const sk: (u64, u64, u64) = paint_skip_cols(s, from, to, skip_cols, grid_width_method());
+    const i: u64 = sk.0;
+    const skipped: u64 = sk.1;
+    const lead: u64 = if skipped > skip_cols { skipped - skip_cols } else { 0 };
+    const pad: u64 = if lead > max_cols { max_cols } else { lead };
+    var p: u64 = 0;
+    while p < pad {
+        const px: i64 = x + p as i64;
+        if px >= 0 {
+            draw.put_char(g, px as u32, y as u32, 32, ts);
+        }
+        p = p + 1;
+    }
+    if pad < max_cols {
+        const _end_col: i64 = put_range(g, x + pad as i64, y, max_cols - pad, s, i, to, ts);
+    }
+}
+
+/// Yields the next non-empty drawable piece `(p_start, p_end, p_width,
+/// next_p, cl_end)` in `s[from..to]` (Upstream: `next_draw_piece`,
+/// the upstream scratch).
+///
+/// Deviation: Upstream steps pieces through `terminal.next_cluster_piece`, which
+/// splits clusters under `Wcwidth`/`NoZwj`; that primitive is not ported and
+/// the ported grid fixes cluster segmentation to `Unicode` (P2.2/P2.3
+/// precedent, same fallback as `paint_skip_cols` above), so one piece is
+/// exactly one whole grapheme cluster.
+fn next_draw_piece(s: str, from: u64, to: u64, cl_end_in: u64, wm: meas.WidthMethod) -> (u64, u64, u64, u64, u64) {
+    var p: u64 = from;
+    var cl_end: u64 = cl_end_in;
+    while p < to {
+        if p >= cl_end {
+            cl_end = meas.cluster_bounded(s, p, to);
+            if cl_end <= p {
+                return (to, to, 0, to, to);
+            }
+        }
+        const pw: u64 = meas.cluster_width_with(s, p, cl_end, wm);
+        return (p, cl_end, pw, cl_end, cl_end);
+    }
+    return (to, to, 0, to, to);
+}
+
+/// Draws `d.text[from..to]` with horizontal scrolling and inline `RichSpan`
+/// overlays, returning the advanced cursor over `d.spans` (when
+/// `sorted_disjoint` holds, zero-alloc) or `sc`'s flattened sweep-line runs
+/// (when spans overlap or are unsorted). Upstream: `put_scrolled_spans`,
+/// the upstream scratch.
+pub fn put_scrolled_spans(
+    g: ^grid.Grid,
+    d: &slab.Decl,
+    sc: &PaintScratch,
+    spec: ScrolledSpanSpec,
+) -> u64 {
+    if spec.y < 0 || spec.max_cols == 0 || spec.to <= spec.from {
+        return spec.cursor_in;
+    }
+    const body: str = d.text.as_str();
+    const sk: (u64, u64, u64) = paint_skip_cols(body, spec.from, spec.to, spec.skip_cols, grid_width_method());
+    const skipped: u64 = sk.1;
+    const prev_i: u64 = sk.2;
+    const lead: u64 = if skipped > spec.skip_cols { skipped - spec.skip_cols } else { 0 };
+    const pad: u64 = if lead > spec.max_cols { spec.max_cols } else { lead };
+    const rel_end: u64 = spec.to - spec.base_off;
+    var cursor_s: u64 = spec.cursor_in;
+    if pad > 0 {
+        const pad_at: (u32, u32, u16, u64, u64) = span_at(d, sc, spec.sorted_disjoint, spec.limit_s, prev_i - spec.base_off, rel_end, spec.base_fg, spec.base_bg, spec.base_attr, cursor_s);
+        cursor_s = pad_at.4;
+        const pad_ts: cell.Style = cell_style_of(pad_at.0, pad_at.1, pad_at.2);
+        var p: u64 = 0;
+        while p < pad {
+            const px: i64 = spec.x + p as i64;
+            if px >= 0 {
+                draw.put_char(g, px as u32, spec.y as u32, 32, pad_ts);
+            }
+            p = p + 1;
+        }
+    }
+    const wm: meas.WidthMethod = grid_width_method();
+    var cur_x: i64 = spec.x + pad as i64;
+    var rem_cols: u64 = spec.max_cols - pad;
+    var cl_end: u64 = 0;
+    var i: u64 = sk.0;
+    while i < spec.to && rem_cols > 0 {
+        const piece: (u64, u64, u64, u64, u64) = next_draw_piece(body, i, spec.to, cl_end, wm);
+        const p_start: u64 = piece.0;
+        const p_w: u64 = piece.2;
+        cl_end = piece.4;
+        if piece.1 <= piece.0 {
+            break;
+        }
+        const st: (u32, u32, u16, u64, u64) = span_at(d, sc, spec.sorted_disjoint, spec.limit_s, p_start - spec.base_off, rel_end, spec.base_fg, spec.base_bg, spec.base_attr, cursor_s);
+        cursor_s = st.4;
+        const want_end: u64 = if st.3 < rel_end { spec.base_off + st.3 } else { spec.to };
+        var run_end: u64 = piece.1;
+        var run_w: u64 = piece.2;
+        var scan: u64 = piece.3;
+        while scan < spec.to && run_end < want_end {
+            const nxt: (u64, u64, u64, u64, u64) = next_draw_piece(body, scan, spec.to, cl_end, wm);
+            cl_end = nxt.4;
+            if nxt.1 <= nxt.0 {
+                scan = spec.to;
+                break;
+            }
+            if nxt.0 >= want_end {
+                scan = nxt.0;
+                break;
+            }
+            run_end = nxt.1;
+            run_w = run_w + nxt.2;
+            scan = nxt.3;
+        }
+        const ts: cell.Style = cell_style_of(st.0, st.1, st.2);
+        const end_x: i64 = put_range(g, cur_x, spec.y, rem_cols, body, p_start, run_end, ts);
+        const used: u64 = if end_x > cur_x { (end_x - cur_x) as u64 } else { 0 };
+        if used < run_w || used >= rem_cols {
+            break;
+        }
+        rem_cols = rem_cols - used;
+        cur_x = end_x;
+        i = scan;
+    }
+    return cursor_s;
+}

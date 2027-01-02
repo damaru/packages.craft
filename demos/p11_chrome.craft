@@ -1,0 +1,319 @@
+// p11_chrome.craft — P11.1 demo: kit chrome widgets.
+//
+// Renders each chrome piece from examples/tui/src/kit/chrome.craft (the port of
+// the upstream tui/kit/chrome) into a View, dumps the resulting node
+// tree, and asserts the structure / text / packed styles against hand-computed
+// expectations. Prints PASS and exits 0, or FAIL lines and a non-zero status.
+
+use io = include(std/io.craft);
+use vec = include(std/vec.craft);
+use view = include(../src/view.craft);
+use leaves = include(../src/leaves.craft);
+use chrome = include(../src/kit/chrome.craft);
+use slab = include(../src/engine/slab.craft);
+use packed = include(../src/engine/packed.craft);
+use sty = include(../src/style.craft);
+use theme = include(../src/theme.craft);
+use nid = include(../src/id.craft);
+use color = include(../tokens/src/cell_bits.craft);
+
+pub enum Msg {
+    Quit,
+    Tick,
+}
+
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn kind_name(k: slab.NodeKind) -> str(static) {
+    match k {
+        slab.NodeKind.Box => {
+            return "Box";
+        },
+        slab.NodeKind.Row => {
+            return "Row";
+        },
+        slab.NodeKind.Col => {
+            return "Col";
+        },
+        slab.NodeKind.Text => {
+            return "Text";
+        },
+        slab.NodeKind.RichText => {
+            return "RichText";
+        },
+        slab.NodeKind.Spacer => {
+            return "Spacer";
+        },
+        slab.NodeKind.Divider => {
+            return "Divider";
+        },
+        slab.NodeKind.DividerV => {
+            return "DividerV";
+        },
+        slab.NodeKind.Button => {
+            return "Button";
+        },
+        slab.NodeKind.Badge => {
+            return "Badge";
+        },
+        slab.NodeKind.Progress => {
+            return "Progress";
+        },
+        slab.NodeKind.Canvas => {
+            return "Canvas";
+        },
+        slab.NodeKind.Input => {
+            return "Input";
+        },
+        slab.NodeKind.Scroll => {
+            return "Scroll";
+        },
+        slab.NodeKind.Overlay => {
+            return "Overlay";
+        },
+        _ => {
+            return "Node";
+        },
+    }
+}
+
+fn dump(v: ^view.View(Msg), node: u32, depth: u32) {
+    var i: u32 = 0;
+    while i < depth {
+        io.print("  ");
+        i = i + 1;
+    }
+    io.print(kind_name(v.decl.kind.get(node as usize)));
+    io.print(" #");
+    io.println(node);
+    var c: u32 = v.decl.first_child.get(node as usize);
+    while c != slab.NO_NODE {
+        dump(v, c, depth + 1);
+        c = v.decl.next_sibling.get(c as usize);
+    }
+}
+
+fn fresh() -> view.View(Msg) {
+    return view.View(Msg).new(64, 80, 24, theme.Theme.dark(theme.ColorDepth.Truecolor));
+}
+
+// Panel body: emits a single text leaf.
+fn panel_body(v: ^view.View(Msg)) {
+    leaves.text(Msg, v, "panel-body", leaves.text_options());
+}
+
+// Card body: emits a single text leaf.
+fn card_body(v: ^view.View(Msg)) {
+    leaves.text(Msg, v, "card-body", leaves.text_options());
+}
+
+// ---- panel --------------------------------------------------------------------------------
+
+fn case_panel() -> u32 {
+    var v: view.View(Msg) = fresh();
+    var fails: u32 = 0;
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+
+    const err: view.ViewErr = chrome.panel(Msg, ^v, "pnl", "Files", sty.Box.hug(), panel_body);
+    fails = fails + check(err == view.ViewErr.Done, "panel: closes cleanly");
+    // Col { Text("Files"), Divider, Text("panel-body") }
+    fails = fails + check(v.decl.kind.len() == 4, "panel: four nodes");
+    fails = fails + check(v.decl.kind.get(0) == slab.NodeKind.Col, "panel: root is Col");
+    fails = fails + check(v.decl.kind.get(1) == slab.NodeKind.Text, "panel: title is Text");
+    fails = fails + check(v.decl.kind.get(2) == slab.NodeKind.Divider, "panel: divider");
+    fails = fails + check(v.decl.kind.get(3) == slab.NodeKind.Text, "panel: body is Text");
+    // Keyed id under root.
+    fails = fails + check(v.decl.id.get(0) == nid.Id.child(nid.Id.root(), "pnl"), "panel: keyed id");
+    // resolve_panel_box defaults: base bg, border colour, x(1) padding.
+    const st: packed.TuiStyle = v.decl.style.get(0);
+    fails = fails + check(st.bg == th.base.raw, "panel: background is base");
+    fails = fails + check(v.decl.aux_color.get(0) == th.border.raw, "panel: border colour");
+    fails = fails + check(v.decl.pad_sides.get(0) == packed.pack_insets(sty.Insets.x(1)), "panel: x(1) padding");
+    // Title text uses the title pen, bold.
+    const t_st: packed.TuiStyle = v.decl.style.get(1);
+    fails = fails + check(t_st.fg == th.title.foreground.raw, "panel: title fg");
+    fails = fails + check((t_st.attr & color.ATTR_BOLD) != 0, "panel: title bold");
+    // Concatenated leaf text: "Files" + "panel-body".
+    fails = fails + check(v.decl.text.as_str() == "Filespanel-body", "panel: leaf text");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "panel: finish_build");
+
+    io.println("-- panel:");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+// ---- card ---------------------------------------------------------------------------------
+
+fn case_card() -> u32 {
+    var v: view.View(Msg) = fresh();
+    var fails: u32 = 0;
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+
+    const err: view.ViewErr = chrome.card(Msg, ^v, "cd", sty.Box.hug(), card_body);
+    fails = fails + check(err == view.ViewErr.Done, "card: closes cleanly");
+    // Col { Text("card-body") }
+    fails = fails + check(v.decl.kind.len() == 2, "card: two nodes");
+    fails = fails + check(v.decl.kind.get(0) == slab.NodeKind.Col, "card: root is Col");
+    fails = fails + check(v.decl.kind.get(1) == slab.NodeKind.Text, "card: body is Text");
+    fails = fails + check(v.decl.id.get(0) == nid.Id.child(nid.Id.root(), "cd"), "card: keyed id");
+    // resolve_card_box defaults: raised bg, rounded border, border colour, x(1).
+    const st: packed.TuiStyle = v.decl.style.get(0);
+    fails = fails + check(st.bg == th.raised.raw, "card: background is raised");
+    fails = fails + check(st.border == packed.BORDER_ROUNDED, "card: rounded border");
+    fails = fails + check(v.decl.aux_color.get(0) == th.border.raw, "card: border colour");
+    fails = fails + check(v.decl.pad_sides.get(0) == packed.pack_insets(sty.Insets.x(1)), "card: x(1) padding");
+    fails = fails + check(v.decl.text.as_str() == "card-body", "card: leaf text");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "card: finish_build");
+
+    io.println("-- card:");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+// ---- status_bar -----------------------------------------------------------------------------
+
+fn case_status_bar() -> u32 {
+    var v: view.View(Msg) = fresh();
+    var fails: u32 = 0;
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+
+    const err: view.ViewErr = chrome.status_bar(Msg, ^v, "sb", "READY", "UTF-8");
+    fails = fails + check(err == view.ViewErr.Done, "status_bar: closes cleanly");
+    // Row { Text("READY"), Spacer, Text("UTF-8") }
+    fails = fails + check(v.decl.kind.len() == 4, "status_bar: four nodes");
+    fails = fails + check(v.decl.kind.get(0) == slab.NodeKind.Row, "status_bar: root is Row");
+    fails = fails + check(v.decl.kind.get(1) == slab.NodeKind.Text, "status_bar: left text");
+    fails = fails + check(v.decl.kind.get(2) == slab.NodeKind.Spacer, "status_bar: spacer");
+    fails = fails + check(v.decl.kind.get(3) == slab.NodeKind.Text, "status_bar: right text");
+    fails = fails + check(v.decl.id.get(0) == nid.Id.child(nid.Id.root(), "sb"), "status_bar: keyed id");
+    // Row box: fill width, raised bg, gap 1, x(1) padding.
+    const st: packed.TuiStyle = v.decl.style.get(0);
+    fails = fails + check(st.bg == th.raised.raw, "status_bar: raised bg");
+    fails = fails + check(st.gap == 1, "status_bar: gap 1");
+    fails = fails + check(v.decl.w.get(0) == sty.Sizing.Fill, "status_bar: fill width");
+    fails = fails + check(v.decl.h.get(0) == sty.Sizing.Fixed(1), "status_bar: fixed height 1");
+    fails = fails + check(v.decl.pad_sides.get(0) == packed.pack_insets(sty.Insets.x(1)), "status_bar: x(1) padding");
+    // Left text: theme text pen, bold. Right text: quiet pen.
+    const l_st: packed.TuiStyle = v.decl.style.get(1);
+    fails = fails + check(l_st.fg == th.text.foreground.raw, "status_bar: left fg");
+    fails = fails + check((l_st.attr & color.ATTR_BOLD) != 0, "status_bar: left bold");
+    const r_st: packed.TuiStyle = v.decl.style.get(3);
+    fails = fails + check(r_st.fg == th.quiet.foreground.raw, "status_bar: right fg");
+    // Spacer fills horizontally, one row.
+    fails = fails + check(v.decl.w.get(2) == sty.Sizing.Fill, "status_bar: spacer fill");
+    fails = fails + check(v.decl.h.get(2) == sty.Sizing.Fixed(1), "status_bar: spacer height 1");
+    fails = fails + check(v.decl.text.as_str() == "READYUTF-8", "status_bar: leaf text");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "status_bar: finish_build");
+
+    io.println("-- status_bar:");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+// ---- key_hints ----------------------------------------------------------------------------
+
+fn case_key_hints() -> u32 {
+    var v: view.View(Msg) = fresh();
+    var fails: u32 = 0;
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+
+    var hints: vec.Vec(chrome.KeyHint) = vec.Vec(chrome.KeyHint).new();
+    hints.push(chrome.KeyHint { key: "^S", label: "save" });
+    hints.push(chrome.KeyHint { key: "^Q", label: "quit" });
+
+    const err: view.ViewErr = chrome.key_hints(Msg, ^v, "kh", &hints);
+    fails = fails + check(err == view.ViewErr.Done, "key_hints: closes cleanly");
+    // Row { RichText, RichText }
+    fails = fails + check(v.decl.kind.len() == 3, "key_hints: three nodes");
+    fails = fails + check(v.decl.kind.get(0) == slab.NodeKind.Row, "key_hints: root is Row");
+    fails = fails + check(v.decl.kind.get(1) == slab.NodeKind.RichText, "key_hints: first hint");
+    fails = fails + check(v.decl.kind.get(2) == slab.NodeKind.RichText, "key_hints: second hint");
+    fails = fails + check(v.decl.id.get(0) == nid.Id.child(nid.Id.root(), "kh"), "key_hints: keyed id");
+    // Row box: fill width, gap 2, x(1) padding.
+    const st: packed.TuiStyle = v.decl.style.get(0);
+    fails = fails + check(st.gap == 2, "key_hints: gap 2");
+    fails = fails + check(v.decl.w.get(0) == sty.Sizing.Fill, "key_hints: fill width");
+    fails = fails + check(v.decl.pad_sides.get(0) == packed.pack_insets(sty.Insets.x(1)), "key_hints: x(1) padding");
+    // Each hint is a 3-span rich leaf: key (accent, bold), " " (quiet), label (quiet).
+    fails = fails + check(v.decl.span_len.get(1) == 3, "key_hints: first hint 3 spans");
+    fails = fails + check(v.decl.span_len.get(2) == 3, "key_hints: second hint 3 spans");
+    // Span table: [key0, sep0, label0, key1, sep1, label1].
+    fails = fails + check(v.decl.spans.len() == 6, "key_hints: six spans total");
+    fails = fails + check(v.decl.spans.get(0).fg == th.accent.foreground.raw, "key_hints: key accent fg");
+    fails = fails + check(v.decl.spans.get(1).fg == th.quiet.foreground.raw, "key_hints: sep quiet fg");
+    fails = fails + check(v.decl.spans.get(2).fg == th.quiet.foreground.raw, "key_hints: label quiet fg");
+    fails = fails + check(v.decl.text.as_str() == "^S save^Q quit", "key_hints: leaf text");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "key_hints: finish_build");
+
+    io.println("-- key_hints:");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+// ---- tabs ---------------------------------------------------------------------------------
+
+fn case_tabs() -> u32 {
+    var v: view.View(Msg) = fresh();
+    var fails: u32 = 0;
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+
+    var items: vec.Vec(chrome.TabItem) = vec.Vec(chrome.TabItem).new();
+    items.push(chrome.TabItem { label: "One" });
+    items.push(chrome.TabItem { label: "Two" });
+    items.push(chrome.TabItem { label: "Three" });
+
+    const err: view.ViewErr = chrome.tabs(Msg, ^v, "tabs", &items, 1);
+    fails = fails + check(err == view.ViewErr.Done, "tabs: closes cleanly");
+    // Row { Badge, Badge, Badge }
+    fails = fails + check(v.decl.kind.len() == 4, "tabs: four nodes");
+    fails = fails + check(v.decl.kind.get(0) == slab.NodeKind.Row, "tabs: root is Row");
+    fails = fails + check(v.decl.kind.get(1) == slab.NodeKind.Badge, "tabs: first badge");
+    fails = fails + check(v.decl.kind.get(2) == slab.NodeKind.Badge, "tabs: second badge");
+    fails = fails + check(v.decl.kind.get(3) == slab.NodeKind.Badge, "tabs: third badge");
+    fails = fails + check(v.decl.id.get(0) == nid.Id.child(nid.Id.root(), "tabs"), "tabs: keyed id");
+    // Row box: sunken bg, gap 1, x(1) padding.
+    const st: packed.TuiStyle = v.decl.style.get(0);
+    fails = fails + check(st.bg == th.sunken.raw, "tabs: sunken bg");
+    fails = fails + check(st.gap == 1, "tabs: gap 1");
+    fails = fails + check(v.decl.pad_sides.get(0) == packed.pack_insets(sty.Insets.x(1)), "tabs: x(1) padding");
+    // Idle badges (0 and 2): quiet fg, no background.
+    const b0: packed.TuiStyle = v.decl.style.get(1);
+    fails = fails + check(b0.fg == th.quiet.foreground.raw, "tabs: idle fg");
+    fails = fails + check(b0.bg == 0, "tabs: idle no bg");
+    const b2: packed.TuiStyle = v.decl.style.get(3);
+    fails = fails + check(b2.fg == th.quiet.foreground.raw, "tabs: idle2 fg");
+    // Active badge (1): accent fg on selected bg, bold + underline.
+    const b1: packed.TuiStyle = v.decl.style.get(2);
+    fails = fails + check(b1.fg == th.accent.foreground.raw, "tabs: active fg");
+    fails = fails + check(b1.bg == th.selected.raw, "tabs: active bg");
+    fails = fails + check((b1.attr & color.ATTR_BOLD) != 0, "tabs: active bold");
+    fails = fails + check((b1.attr & color.ATTR_UNDERLINE) != 0, "tabs: active underline");
+    fails = fails + check(v.decl.text.as_str() == "OneTwoThree", "tabs: leaf text");
+    fails = fails + check(v.finish_build() == view.ViewErr.Done, "tabs: finish_build");
+
+    io.println("-- tabs (active=1):");
+    dump(^v, 0, 0);
+    return fails;
+}
+
+pub fn main() -> i32 {
+    var fails: u32 = 0;
+    fails = fails + case_panel();
+    fails = fails + case_card();
+    fails = fails + case_status_bar();
+    fails = fails + case_key_hints();
+    fails = fails + case_tabs();
+
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

@@ -1,0 +1,474 @@
+// widgets.craft — built-in leaf control rasterizers for the tui engine:
+// divider, button, badge, progress, input, and scrollbar.
+//
+// Port of the upstream tui/engine/widgets (278 lines).
+//
+// This is the leaf-control layer of the rasterizer: each `paint_*` turns one
+// declared leaf node (`slab.Decl` + `packed.TuiStyle` + focus flags + the
+// focus flags) into glyphs on the two-lane terminal grid at the signed inner
+// origin carried by a `WidgetPaint`. Node/child rasterization (borders,
+// backgrounds, clipping, dispatch) is P5.4 (`engine/raster` (upstream)); this
+// module is its widget arm. The horizontally scrolled input paths ride on
+// P5.3's `scratch.put_scrolled` / `scratch.put_scrolled_spans`.
+//
+// Port notes (Upstream -> Craft):
+//   * `WidgetPaint` and `RawRect` are defined in Upstream's the upstream raster (P5.4);
+//     because P5.3's widget rasterizers consume them first they land here,
+//     and P5.4 should reuse (or relocate) rather than re-declare them.
+//   * Upstream's by-value `mut g: terminal.Grid` in-out param is a `^grid.Grid`
+//     exclusive borrow; read-only `Decl`/`Theme`/`Laid` params are `&..`
+//     (Craft has no `mut` value params).
+//   * Upstream's `terminal.Style` draw style is this port's
+//     `terminal.cell.Style`; the packed-lane bridge is `engine/text.craft`'s
+//     `cell_style` (the P5.2 precedent). `packed.raw_to_term_style` returns
+//     the *public* `style.Style`, which the grid cannot consume.
+//   * Upstream's `g.cols`/`g.rows` are the ported grid's `g.w`/`g.h`; Upstream's
+//     `g.glyphs` reads go through the new `Grid.glyph_mode()` accessor
+//     (P5.3 addition to packages/terminal/src/grid.craft).
+//   * `packed.border_kind` yields the minimal `terminal/border.craft`
+//     `Border` (P1.1) while the draw API takes the full `terminal/cell.craft`
+//     `Border` (P2.1); `border_of` bridges the two identical variant sets.
+//   * Upstream's `tui_scroll_has_bar` lives in the upstream hit (P7.1); it was pulled
+//     forward into `engine/hit.craft` for this task (P4.2 pull-forward
+//     precedent), so P7.1 extends that file instead of redefining it.
+//   * Upstream's `EIGHTHS` const array is the `eighth_glyph` function (Craft
+//     const array literals are not needed for a 7-entry lookup).
+//   * `@inline` / `@derive(Copy)` have no Craft counterpart; value structs
+//     are already Copy. Craft has no namespace-private, so the helpers Upstream
+//     kept `priv` are `pub` where the demo asserts on them and module-private
+//     otherwise (P3.6/P5.1 precedent) — engine-internal by convention.
+
+use slab = include(./slab.craft);
+use packed = include(./packed.craft);
+use metrics = include(./metrics.craft);
+use scratch = include(./scratch.craft);
+use hit = include(./hit.craft);
+use etext = include(./text.craft);
+use theme = include(../theme.craft);
+use meas = include(../../tokens/src/measure.craft);
+use cb = include(../../tokens/src/cell_bits.craft);
+use area = include(../../tokens/src/area.craft);
+use sub = include(../../terminal/src/subcell.craft);
+use cell = include(../../terminal/src/cell.craft);
+use grid = include(../../terminal/src/grid.craft);
+use draw = include(../../terminal/src/draw.craft);
+use tborder = include(../../terminal/src/border.craft);
+
+// ---- paint request records ---------------------------------------------------
+
+/// Signed logical rectangle (Upstream defines this in the upstream raster, task P5.4;
+/// P5.3's widget rasterizers consume it first, so it lands here).
+pub struct RawRect {
+    pub x: i64,
+    pub y: i64,
+    pub w: u64,
+    pub h: u64,
+}
+
+/// One leaf widget's paint request: which node, its packed style, its focus
+/// flags, the effective background lane, and its inner rect (Upstream:
+/// the upstream raster `WidgetPaint`).
+pub struct WidgetPaint {
+    pub idx: u64,
+    pub st: packed.TuiStyle,
+    pub ff: u8,
+    pub eff_bg: u32,
+    pub inner: RawRect,
+}
+
+// ---- small helpers -----------------------------------------------------------
+
+/// Saturating `a - b` for unsigned cell counts (Craft arithmetic wraps).
+fn sat_sub(a: u64, b: u64) -> u64 {
+    if a > b {
+        return a - b;
+    }
+    return 0;
+}
+
+fn imin(a: i64, b: i64) -> i64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+/// `packed.border_kind` returns the minimal `terminal/border.craft` `Border`
+/// (P1.1); the draw API takes the full `terminal/cell.craft` `Border` (P2.1).
+/// Same four variants, same order.
+pub fn border_of(b: tborder.Border) -> cell.Border {
+    match b {
+        tborder.Border.Single => {
+            return cell.Border.Single;
+        }
+        tborder.Border.Rounded => {
+            return cell.Border.Rounded;
+        }
+        tborder.Border.Double => {
+            return cell.Border.Double;
+        }
+        tborder.Border.Thick => {
+            return cell.Border.Thick;
+        }
+    }
+}
+
+/// The partial-block glyph for the left `rem` eighths of a progress cell
+/// (`rem` is 1..=7; Upstream: `EIGHTHS[rem - 1]`).
+fn eighth_glyph(rem: u64) -> u32 {
+    if rem <= 1 {
+        return 0x258f;
+    }
+    if rem == 2 {
+        return 0x258e;
+    }
+    if rem == 3 {
+        return 0x258d;
+    }
+    if rem == 4 {
+        return 0x258c;
+    }
+    if rem == 5 {
+        return 0x258b;
+    }
+    if rem == 6 {
+        return 0x258a;
+    }
+    return 0x2589;
+}
+
+// ---- dividers ------------------------------------------------------------------
+
+/// Paints declared `Divider`/`DividerV` node `spec.idx`: a one-cell rule across
+/// (or down) the inner rect in the border colour, ASCII `-`/`|` under the
+/// grid's ASCII glyph set, box-drawing rules otherwise.
+pub fn paint_divider(d: &slab.Decl, t: theme.Theme, g: ^grid.Grid, spec: WidgetPaint) -> void {
+    const r: RawRect = spec.inner;
+    if r.w == 0 || r.h == 0 {
+        return;
+    }
+    const a: area.Area = scratch.clipped_area(r.x, r.y, r.w, r.h, g.w as u64, g.h as u64);
+    if area.Area.is_empty(a) {
+        return;
+    }
+    const fg: u32 = if spec.st.fg != 0 { spec.st.fg } else { t.border.raw };
+    const ts: cell.Style = etext.cell_style(fg, spec.eff_bg, spec.st.attr);
+    const vertical: bool = d.kind.get(spec.idx as usize) == slab.NodeKind.DividerV;
+    if g.glyph_mode() == sub.Glyphs.Ascii {
+        const aw: u64 = if vertical { 1 } else { a.w as u64 };
+        const ah: u64 = if vertical { a.h as u64 } else { 1 };
+        const cp: u32 = if vertical { 124 } else { 45 };
+        draw.fill_rect(g, area.Area.new(a.x, a.y, aw as u16, ah as u16), cp, ts);
+    } else {
+        const bk: cell.Border = border_of(packed.border_kind(spec.st.border));
+        if vertical {
+            draw.vline(g, a.x as u32, a.y as u32, a.h as u32, bk, ts);
+        } else {
+            draw.hline(g, a.x as u32, a.y as u32, a.w as u32, bk, ts);
+        }
+    }
+}
+
+/// Contrasting ground colour for accent-filled primary buttons (falls back to
+/// `theme.sunken` when `theme.base` is default under `ground.follow == true`;
+/// stays `0` on C16/Mono). Upstream: `primary_contrast_fg`.
+pub fn primary_contrast_fg(t: theme.Theme) -> u32 {
+    if !t.base.is_default() {
+        return t.base.raw;
+    }
+    return t.sunken.raw;
+}
+
+/// Paints a `Button` node: its label centred in the inner rect, with the
+/// disabled/active/primary focus-state treatments Upstream applies (dim faint
+/// ground, bold/underline/reverse accents). Upstream: `paint_button`.
+pub fn paint_button(d: &slab.Decl, t: theme.Theme, g: ^grid.Grid, spec: WidgetPaint) -> void {
+    const oe: (u64, u64) = metrics.text_bounds(d, spec.idx);
+    const off: u64 = oe.0;
+    const end: u64 = oe.1;
+    if off >= end || spec.inner.w == 0 || spec.inner.h == 0 {
+        return;
+    }
+    const disabled: bool = (spec.ff & slab.FOCUS_DISABLED) != 0;
+    const active: bool = (spec.ff & slab.FOCUS_ACTIVE) != 0;
+    const primary: bool = (spec.ff & slab.FOCUS_PRIMARY) != 0;
+    const mono_like: bool = t.depth == theme.ColorDepth.Mono || t.depth == theme.ColorDepth.C16;
+    const primary_fg: u32 = primary_contrast_fg(t);
+    const fg: u32 = if disabled {
+        t.faint.foreground.raw
+    } else if spec.st.fg != 0 {
+        spec.st.fg
+    } else if primary && spec.eff_bg == t.accent.foreground.raw && primary_fg != 0 && primary_fg != spec.eff_bg {
+        primary_fg
+    } else {
+        t.text.foreground.raw
+    };
+    const attr_base: u16 = if disabled {
+        spec.st.attr | t.faint.attributes | cb.ATTR_DIM
+    } else {
+        var a0: u16 = spec.st.attr;
+        if primary {
+            a0 = a0 | cb.ATTR_BOLD;
+        }
+        if active {
+            a0 = a0 | cb.ATTR_BOLD | cb.ATTR_UNDERLINE;
+        }
+        if active && mono_like {
+            a0 = a0 | cb.ATTR_REVERSE;
+        }
+        a0
+    };
+    const ts: cell.Style = etext.cell_style(fg, spec.eff_bg, attr_base);
+    const body: str = d.text.as_str();
+    const lw: u64 = meas.str_width_range_with(body, off, end, scratch.grid_width_method(), 0);
+    const pad_x: u64 = if spec.inner.w > lw { (spec.inner.w - lw) / 2 } else { 0 };
+    const pad_y: u64 = if spec.inner.h > 1 { (spec.inner.h - 1) / 2 } else { 0 };
+    const bx: i64 = spec.inner.x + pad_x as i64;
+    const by: i64 = spec.inner.y + pad_y as i64;
+    const maxc: u64 = sat_sub(spec.inner.w, pad_x);
+    const _e: i64 = scratch.put_range(g, bx, by, maxc, body, off, end, ts);
+}
+
+/// Rasterizes a `Badge` node: its label at the inner origin in the node fg
+/// (or the theme text colour). Upstream: `paint_badge`.
+pub fn paint_badge(d: &slab.Decl, t: theme.Theme, g: ^grid.Grid, spec: WidgetPaint) -> void {
+    const oe: (u64, u64) = metrics.text_bounds(d, spec.idx);
+    const off: u64 = oe.0;
+    const end: u64 = oe.1;
+    const r: RawRect = spec.inner;
+    if off >= end || r.w == 0 {
+        return;
+    }
+    const fg: u32 = if spec.st.fg != 0 { spec.st.fg } else { t.text.foreground.raw };
+    const ts: cell.Style = etext.cell_style(fg, spec.eff_bg, spec.st.attr);
+    const _end_col: i64 = scratch.put_range(g, r.x, r.y, r.w, d.text.as_str(), off, end, ts);
+}
+
+/// Rasterizes a `Progress` node: `d.slot[idx]` permille of the inner width in
+/// eighths — full blocks for whole eighths, a left-`rem`-eighths partial block
+/// for the remainder, light shade for the track; `#`/`-` under `Glyphs.Ascii`
+/// (filled at `rem >= 4`). Upstream: `paint_progress`.
+pub fn paint_progress(d: &slab.Decl, t: theme.Theme, g: ^grid.Grid, spec: WidgetPaint) -> void {
+    const r: RawRect = spec.inner;
+    const idx: u64 = spec.idx;
+    if r.w == 0 || r.y < 0 || idx >= d.slot.len() as u64 || idx >= d.aux_color.len() as u64 {
+        return;
+    }
+    const pm: u64 = if d.slot.get(idx as usize) > 1000 { 1000 } else { d.slot.get(idx as usize) as u64 };
+    const fg: u32 = if spec.st.fg != 0 { spec.st.fg } else { t.accent.foreground.raw };
+    const aux: u32 = d.aux_color.get(idx as usize);
+    const tfg: u32 = if aux != 0 { aux } else { t.faint.foreground.raw };
+    const fstyle: cell.Style = etext.cell_style(fg, spec.eff_bg, spec.st.attr);
+    const tstyle: cell.Style = etext.cell_style(tfg, spec.eff_bg, spec.st.attr);
+    const ascii: bool = g.glyph_mode() == sub.Glyphs.Ascii;
+    const eighths: u64 = (r.w * 8 * pm) / 1000;
+    const full: u64 = eighths / 8;
+    const rem: u64 = eighths % 8;
+    const row: u32 = r.y as u32;
+    var k: u64 = 0;
+    while k < r.w {
+        const px: i64 = r.x + k as i64;
+        if px >= 0 {
+            const filled_n: bool = k < full;
+            const partial_n: bool = k == full && rem > 0;
+            const filled: bool = filled_n || (if ascii { k == full && rem >= 4 } else { partial_n });
+            const cp: u32 = if ascii {
+                if filled { 35 } else { 45 }
+            } else if filled_n {
+                0x2588
+            } else if partial_n {
+                eighth_glyph(rem)
+            } else {
+                0x2591
+            };
+            const sty: cell.Style = if filled { fstyle } else { tstyle };
+            draw.put_char(g, px as u32, row, cp, sty);
+        }
+        k = k + 1;
+    }
+}
+
+/// Rasterizes an `Input` node: its text line-by-line (hard breaks via
+/// `metrics.line_bounds`), honouring `scroll_y` line scrolling and
+/// `scroll_x` column scrolling through `scratch.put_scrolled` (plain) or
+/// `scratch.put_scrolled_spans` (rich-span overlays, flattening through `sc`
+/// when the spans overlap). Placeholder text and disabled state fade; an
+/// `FOCUS_ACTIVE` input places the hardware cursor inside the clip rect.
+/// Upstream: `paint_input`.
+pub fn paint_input(
+    d: &slab.Decl,
+    t: theme.Theme,
+    g: ^grid.Grid,
+    spec: WidgetPaint,
+    sc: ^scratch.PaintScratch,
+) -> void {
+    if spec.idx >= d.slot.len() as u64 {
+        return;
+    }
+    const sidx: u64 = d.slot.get(spec.idx as usize) as u64;
+    if sidx >= d.inputs.len() as u64 {
+        return;
+    }
+    const slot: slab.InputSlot = d.inputs.get(sidx as usize);
+    const off: u64 = d.text_off.get(spec.idx as usize) as u64;
+    const end0: u64 = off + (d.text_len.get(spec.idx as usize) as u64);
+    const buf_len: u64 = d.text.len() as u64;
+    const end: u64 = if end0 > buf_len { buf_len } else { end0 };
+    const disabled: bool = (spec.ff & slab.FOCUS_DISABLED) != 0;
+    const fg: u32 = if disabled {
+        t.faint.foreground.raw
+    } else if spec.st.fg != 0 {
+        spec.st.fg
+    } else if slot.is_placeholder {
+        t.faint.foreground.raw
+    } else {
+        t.text.foreground.raw
+    };
+    const attr: u16 = if disabled {
+        spec.st.attr | t.faint.attributes | cb.ATTR_DIM
+    } else if slot.is_placeholder {
+        spec.st.attr | t.faint.attributes
+    } else {
+        spec.st.attr
+    };
+    const ts: cell.Style = etext.cell_style(fg, spec.eff_bg, attr);
+    const body: str = d.text.as_str();
+    if spec.inner.w > 0 && spec.inner.h > 0 && off <= end {
+        const max_rows: u64 = if slot.multiline { spec.inner.h } else { 1 };
+        const sr: (u64, u64) = metrics.span_range(d, spec.idx);
+        const span_off: u64 = sr.0;
+        const limit_s: u64 = sr.1;
+        const clamped_len: u64 = sat_sub(limit_s, span_off);
+        const has_spans: bool = clamped_len > 0 && !slot.is_placeholder && !disabled;
+        const sorted_disjoint: bool = if has_spans { scratch.spans_sorted_disjoint(d, span_off, limit_s) } else { false };
+        var cursor_s: u64 = if sorted_disjoint { span_off } else { 0 };
+        var runs_built: bool = sorted_disjoint || !has_spans;
+        var pos: u64 = off;
+        var line_no: u64 = 0;
+        var row_i: u64 = 0;
+        while pos <= end && row_i < max_rows {
+            const lb: (u64, u64) = metrics.line_bounds(body, pos, end);
+            const le: u64 = lb.0;
+            const nl: u64 = lb.1;
+            if line_no >= slot.scroll_y as u64 {
+                const wy: i64 = spec.inner.y + row_i as i64;
+                if has_spans {
+                    if !runs_built && wy >= 0 && le > pos {
+                        scratch.flatten_spans_into_scratch(&d.spans, &d.span_attr, span_off, limit_s, pos - off, end - off, fg, spec.eff_bg, attr, sc);
+                        runs_built = true;
+                    }
+                    cursor_s = scratch.put_scrolled_spans(
+                        g,
+                        d,
+                        &*sc,
+                        scratch.ScrolledSpanSpec {
+                            x: spec.inner.x,
+                            y: wy,
+                            max_cols: spec.inner.w,
+                            base_off: off,
+                            from: pos,
+                            to: le,
+                            skip_cols: slot.scroll_x as u64,
+                            base_fg: fg,
+                            base_bg: spec.eff_bg,
+                            base_attr: attr,
+                            limit_s: limit_s,
+                            sorted_disjoint: sorted_disjoint,
+                            cursor_in: cursor_s,
+                        },
+                    );
+                } else {
+                    scratch.put_scrolled(g, spec.inner.x, wy, spec.inner.w, body, pos, le, slot.scroll_x as u64, ts);
+                }
+                row_i = row_i + 1;
+            }
+            line_no = line_no + 1;
+            if nl < end {
+                pos = nl + 1;
+            } else {
+                pos = end + 1;
+            }
+        }
+    }
+    // Hardware cursor for the focused input (Upstream: the `FOCUS_ACTIVE` tail).
+    const eff_clip: area.Area = g.clip_rect();
+    if (spec.ff & slab.FOCUS_ACTIVE) != 0 && !disabled && !area.Area.is_empty(eff_clip) && (slot.multiline || slot.cursor_row == slot.scroll_y) {
+        const want_x: i64 = spec.inner.x + slot.cursor_col as i64 - slot.scroll_x as i64;
+        const want_y: i64 = spec.inner.y + slot.cursor_row as i64 - slot.scroll_y as i64;
+        const cx0: i64 = eff_clip.x as i64;
+        const cy0: i64 = eff_clip.y as i64;
+        const cx1: i64 = area.Area.right(eff_clip) as i64 - 1;
+        const cy1: i64 = area.Area.bottom(eff_clip) as i64 - 1;
+        if want_x >= cx0 && want_x <= cx1 && want_y >= cy0 && want_y <= cy1 {
+            g.set_cursor(want_x as u32, want_y as u32, true);
+        }
+    }
+}
+
+/// Paints the vertical scrollbar of `Scroll` node `idx` into the rightmost
+/// inner column when `hit.tui_scroll_has_bar` says one is active: a light
+/// track (`│` / `|`) with an accent thumb (`█` / `#`) sized
+/// `inner_h^2 / content_h` and positioned by the recorded scroll offset.
+/// Upstream: `paint_scrollbar` (the one `pub` fn in the upstream widgets).
+pub fn paint_scrollbar(
+    d: &slab.Decl,
+    g: ^grid.Grid,
+    t: theme.Theme,
+    l: &slab.Laid,
+    idx: u64,
+    slot: slab.ScrollSlot,
+    eff_bg: u32,
+    sel_attr: u16,
+    ix: i64,
+    iy: i64,
+    inner_w: u64,
+    inner_h: u64,
+) -> void {
+    if !hit.tui_scroll_has_bar(d, l, idx, inner_w, inner_h) {
+        return;
+    }
+    const clip: area.Area = g.clip_rect();
+    if area.Area.is_empty(clip) {
+        return;
+    }
+    const cols_i: i64 = if g.w > 65535 { 65535 } else { g.w as i64 };
+    const rows_i: i64 = if g.h > 65535 { 65535 } else { g.h as i64 };
+    const clip_left: i64 = clip.x as i64;
+    const clip_top: i64 = clip.y as i64;
+    const clip_right: i64 = imin(area.Area.right(clip) as i64, cols_i);
+    const clip_bot: i64 = imin(area.Area.bottom(clip) as i64, rows_i);
+    if clip_left >= clip_right || clip_top >= clip_bot || iy >= clip_bot || scratch.sat_add_u64(iy, inner_h) <= clip_top {
+        return;
+    }
+    const total_h: u64 = l.content_h.get(idx as usize);
+    const track_x: i64 = scratch.sat_add_u64(ix, inner_w - 1);
+    if track_x >= clip_left && track_x < clip_right {
+        const max_scroll: u64 = total_h - inner_h;
+        const offs: u64 = slot.offset_y as u64;
+        const off_clamped: u64 = if offs > max_scroll { max_scroll } else { offs };
+        const raw_thumb: u64 = (inner_h * inner_h) / total_h;
+        const thumb_h: u64 = if raw_thumb < 1 { 1 } else if raw_thumb > inner_h { inner_h } else { raw_thumb };
+        const span: u64 = sat_sub(inner_h, thumb_h);
+        const thumb_top: u64 = if max_scroll == 0 || span == 0 { 0 } else { (off_clamped * span) / max_scroll };
+        const ascii: bool = g.glyph_mode() == sub.Glyphs.Ascii;
+        const track_cp: u32 = if ascii { 124 } else { 0x2502 };
+        const thumb_cp: u32 = if ascii { 35 } else { 0x2588 };
+        const tstyle: cell.Style = etext.cell_style(t.border.raw, eff_bg, sel_attr);
+        const hstyle: cell.Style = etext.cell_style(t.accent.foreground.raw, eff_bg, sel_attr);
+        const col_u: u32 = track_x as u32;
+        var k: u64 = 0;
+        while k < inner_h {
+            const py: i64 = scratch.sat_add_u64(iy, k);
+            if py >= clip_bot {
+                break;
+            }
+            if py >= clip_top {
+                const is_thumb: bool = k >= thumb_top && k < thumb_top + thumb_h;
+                const cp: u32 = if is_thumb { thumb_cp } else { track_cp };
+                const sty: cell.Style = if is_thumb { hstyle } else { tstyle };
+                draw.put_char(g, col_u, py as u32, cp, sty);
+            }
+            k = k + 1;
+        }
+    }
+}

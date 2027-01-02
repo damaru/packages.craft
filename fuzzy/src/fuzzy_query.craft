@@ -1,0 +1,248 @@
+// fuzzy_query.craft — port of the upstream fuzzy/fuzzy_query (query-string parsing).
+//
+// This module is self-contained: it only reads the query string and produces parsed
+// terms. It does NOT include fuzzy.craft, so the dependency runs one way
+// (fuzzy.craft -> fuzzy_query.craft) and there is no include cycle. The scoring,
+// anchored matching, and `Matcher.rank_lines` live in fuzzy.craft, which imports
+// this module's `parse_terms`.
+//
+// Porting notes:
+//   * Upstream `Term.text` is an owned `str` clone; here it is an owned `vec.Vec(u8)`
+//     because Craft cannot return a borrowed slice into a buffer this module builds.
+//   * Query bytes are read through `str` indexing (`q[i]` yields a `u8`).
+
+use vec = include(std/vec.craft);
+
+// A term's shape after the extended syntax is read off it.
+pub enum TermKind {
+    Fuzzy,
+    Exact,
+    Boundary,
+    Prefix,
+    Suffix,
+    Whole,
+}
+
+// How bare (unprefixed) words in a query are matched.
+pub enum QueryMode {
+    Fuzzy,
+    Exact,
+}
+
+// One whitespace-separated term: its shape, whether `!` negates it, and its owned text bytes.
+pub struct Term {
+    pub kind: TermKind,
+    pub negate: bool,
+    pub text: vec.Vec(u8),
+}
+
+// Raw byte span `[start, end)` of one ASCII-whitespace-separated token in `query`.
+pub struct QueryToken {
+    pub start: u64,
+    pub end: u64,
+    pub has_escape: bool,
+}
+
+// Internal classification result before stripping syntax markers.
+struct TermShape {
+    kind: TermKind,
+    negate: bool,
+    from: u64,
+    to: u64,
+}
+
+// ASCII whitespace separator set: space, tab, newline, vertical tab, form feed, carriage return.
+fn is_ascii_space(b: u8) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13;
+}
+
+// Whether byte index `i` starts a UTF-8 character (not a continuation byte).
+fn is_char_boundary(s: str, i: u64) -> bool {
+    const n: u64 = s.len() as u64;
+    if i > n {
+        return false;
+    }
+    if i == n {
+        return true;
+    }
+    const b: u8 = s[i as usize];
+    // A continuation byte has top bits `10`; anything else starts a character.
+    return (b & 0xc0) != 0x80;
+}
+
+// Copy a whole `str` into an owned byte vector (offsets then line up with the source).
+fn str_to_bytes(s: str) -> vec.Vec(u8) {
+    var out: vec.Vec(u8) = vec.Vec(u8).new();
+    var i: usize = 0;
+    const n: usize = s.len();
+    while i < n {
+        out.push(s[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Scan the next ASCII-whitespace-separated token in `query` at or after byte `at`,
+// keeping each `\ ` (backslash + ASCII space) inside the token.
+pub fn next_query_token(query: str, at: u64) -> Option(QueryToken) {
+    const n: u64 = query.len() as u64;
+    var start: u64 = at;
+    while start < n && is_ascii_space(query[start as usize]) {
+        start = start + 1;
+    }
+    if start >= n || !is_char_boundary(query, start) {
+        return None;
+    }
+    var i: u64 = start;
+    var has_escape: bool = false;
+    while i < n {
+        const b: u8 = query[i as usize];
+        if b == 92 && i + 1 < n && query[(i + 1) as usize] == 32 {
+            has_escape = true;
+            i = i + 2;
+        } else if is_ascii_space(b) {
+            break;
+        } else {
+            i = i + 1;
+        }
+    }
+    return Some(QueryToken { start: start, end: i, has_escape: has_escape });
+}
+
+// Classify one token's raw bytes, stripping `!`, leading `^`/`'`, trailing `$`, and paired quotes.
+fn classify_term(raw: []u8, start: u64, end: u64, exact: bool) -> Option(TermShape) {
+    if start >= end {
+        return None;
+    }
+    var lo: u64 = start;
+    var hi: u64 = end;
+    const bang: u8 = 33; // '!'
+    const dollar: u8 = 36; // '$'
+    const caret: u8 = 94; // '^'
+    const apos: u8 = 39; // '\''
+    var negate: bool = lo < hi && raw[lo as usize] == bang;
+    if negate {
+        lo = lo + 1;
+    }
+    const tail: bool = hi - lo > 1 && raw[(hi - 1) as usize] == dollar;
+    if tail {
+        hi = hi - 1;
+    }
+    const head: bool = lo < hi && raw[lo as usize] == caret;
+    const quoted: bool = lo < hi && raw[lo as usize] == apos;
+    const boundary: bool = quoted && hi - lo > 2 && raw[(hi - 1) as usize] == apos;
+    if head || quoted {
+        lo = lo + 1;
+    }
+    if boundary {
+        hi = hi - 1;
+    }
+    if hi <= lo {
+        return None;
+    }
+    var kind: TermKind = TermKind.Fuzzy;
+    if boundary {
+        kind = TermKind.Boundary;
+    } else if quoted {
+        if negate || exact {
+            kind = TermKind.Fuzzy;
+        } else {
+            kind = TermKind.Exact;
+        }
+    } else if head && tail {
+        kind = TermKind.Whole;
+    } else if head {
+        kind = TermKind.Prefix;
+    } else if tail {
+        kind = TermKind.Suffix;
+    } else if negate || exact {
+        kind = TermKind.Exact;
+    } else {
+        kind = TermKind.Fuzzy;
+    }
+    return Some(TermShape { kind: kind, negate: negate, from: lo, to: hi });
+}
+
+// Decode `\ ` -> ` ` over `data[from..to]` into a fresh byte vector.
+fn decode_escapes(data: []u8, from: u64, to: u64) -> vec.Vec(u8) {
+    var out: vec.Vec(u8) = vec.Vec(u8).new();
+    var i: u64 = from;
+    while i < to {
+        if data[i as usize] == 92 && i + 1 < to && data[(i + 1) as usize] == 32 {
+            out.push(32);
+            i = i + 2;
+        } else {
+            out.push(data[i as usize]);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// Parse one token using fzf 0.75.0 extended syntax. Returns `None` when empty, inverted,
+// out of bounds, or not on UTF-8 char boundaries.
+pub fn parse_query_token(query: str, tok: QueryToken, mode: QueryMode) -> Option(Term) {
+    var exact: bool = false;
+    match mode {
+        QueryMode.Exact => { exact = true; }
+        QueryMode.Fuzzy => { exact = false; }
+    }
+    if tok.start >= tok.end || !is_char_boundary(query, tok.start) || !is_char_boundary(query, tok.end) {
+        return None;
+    }
+    const qbytes: vec.Vec(u8) = str_to_bytes(query);
+    const qbs: []u8 = qbytes.as_slice();
+    if tok.has_escape {
+        const raw: vec.Vec(u8) = decode_escapes(qbs, tok.start, tok.end);
+        const rb: []u8 = raw.as_slice();
+        const shape_opt: Option(TermShape) = classify_term(rb, 0, raw.len() as u64, exact);
+        var shape: TermShape = match shape_opt {
+            Some(s) => { s }
+            None => { return None; }
+        };
+        var text: vec.Vec(u8) = vec.Vec(u8).new();
+        if shape.from == 0 && shape.to == raw.len() as u64 {
+            text = raw;
+        } else {
+            var i: u64 = shape.from;
+            while i < shape.to {
+                text.push(rb[i as usize]);
+                i = i + 1;
+            }
+        }
+        return Some(Term { kind: shape.kind, negate: shape.negate, text: text });
+    }
+    const shape_opt: Option(TermShape) = classify_term(qbs, tok.start, tok.end, exact);
+    var shape: TermShape = match shape_opt {
+        Some(s) => { s }
+        None => { return None; }
+    };
+    var text: vec.Vec(u8) = vec.Vec(u8).new();
+    var i: u64 = shape.from;
+    while i < shape.to {
+        text.push(qbs[i as usize]);
+        i = i + 1;
+    }
+    return Some(Term { kind: shape.kind, negate: shape.negate, text: text });
+}
+
+// Every term in `query` (see the upstream fuzzy for the full extended-syntax grammar).
+pub fn parse_terms(query: str, mode: QueryMode) -> vec.Vec(Term) {
+    var out: vec.Vec(Term) = vec.Vec(Term).new();
+    var at: u64 = 0;
+    const n: u64 = query.len() as u64;
+    while at < n {
+        const tok_opt: Option(QueryToken) = next_query_token(query, at);
+        var tok: QueryToken = match tok_opt {
+            Some(t) => { t }
+            None => { break; }
+        };
+        at = tok.end;
+        const term_opt: Option(Term) = parse_query_token(query, tok, mode);
+        match term_opt {
+            Some(term) => { out.push(term); }
+            None => {}
+        }
+    }
+    return out;
+}

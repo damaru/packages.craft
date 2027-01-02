@@ -1,0 +1,480 @@
+// p5_raster.craft — P5.4 demo: the engine's node/child rasterizer
+// (src/engine/raster.craft, port of the upstream tui/engine/raster).
+//
+// Rasterizes a small declared tree (a viewport root holding a rounded-border
+// 12x5 card with two text runs and a divider) through the full measure+place
+// driver, plus hand-laid-out trees for the precision cases: `SFLAG_CLIP`
+// child clipping (with and without the flag), scroll-offset child shifting,
+// overlay child-skipping + direct overlay painting, background inheritance,
+// and button leaf dispatch. Asserts the placed rects, the glyph/codepoint
+// contents, the fg/bg colour lanes, the clip-stack restore, and the
+// `contained` return values against hand-computed expectations, then dumps
+// the composed screen.
+//
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use strb = include(std/str.craft);
+use raster = include(../src/engine/raster.craft);
+use scratch = include(../src/engine/scratch.craft);
+use place = include(../src/engine/place.craft);
+use slab = include(../src/engine/slab.craft);
+use packed = include(../src/engine/packed.craft);
+use theme = include(../src/theme.craft);
+use sty = include(../src/style.craft);
+use nid = include(../src/id.craft);
+use cb = include(../tokens/src/cell_bits.craft);
+use grid = include(../terminal/src/grid.craft);
+use area = include(../tokens/src/area.craft);
+
+// Labelled check: prints FAIL with the description when `ok` is false.
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+// ---- Decl helpers ----------------------------------------------------------------
+
+// Pushes one node with every per-node `Decl` column filled. Returns its index.
+fn push_node(
+    d: ^slab.Decl,
+    kind: slab.NodeKind,
+    w: sty.Sizing,
+    h: sty.Sizing,
+) -> u32 {
+    d.id.push(nid.Id.none());
+    d.kind.push(kind);
+    d.parent.push(slab.NO_NODE);
+    d.first_child.push(slab.NO_NODE);
+    d.last_child.push(slab.NO_NODE);
+    d.next_sibling.push(slab.NO_NODE);
+    d.style.push(packed.TuiStyle.zero());
+    d.w.push(w);
+    d.h.push(h);
+    d.min_w.push(0);
+    d.max_w.push(65535);
+    d.min_h.push(0);
+    d.max_h.push(65535);
+    d.text_off.push(0);
+    d.text_len.push(0);
+    d.span_off.push(0);
+    d.span_len.push(0);
+    d.aux_color.push(0);
+    d.slot.push(0);
+    d.msg_idx.push(slab.NO_MSG);
+    d.hover_msg_idx.push(slab.NO_MSG);
+    d.pad_sides.push(0);
+    d.focus_flags.push(0);
+    return d.kind.len() as u32 - 1;
+}
+
+// Appends a child after `root`, wiring parent/first/last/next.
+fn add_child(
+    d: ^slab.Decl,
+    root: u32,
+    kind: slab.NodeKind,
+    w: sty.Sizing,
+    h: sty.Sizing,
+) -> u32 {
+    const idx: u32 = push_node(d, kind, w, h);
+    d.parent.set(idx as usize, root);
+    if d.first_child.get(root as usize) == slab.NO_NODE {
+        d.first_child.set(root as usize, idx);
+    } else {
+        d.next_sibling.set(d.last_child.get(root as usize) as usize, idx);
+    }
+    d.last_child.set(root as usize, idx);
+    return idx;
+}
+
+// Appends `s` to the shared text buffer and points node `i` at it.
+fn set_text(d: ^slab.Decl, i: u32, s: str) {
+    const off: u32 = d.text.len() as u32;
+    d.text.push_str(s);
+    d.text_off.set(i as usize, off);
+    d.text_len.set(i as usize, s.len as u32);
+}
+
+// ---- assertions ----------------------------------------------------------------------
+
+// Whether the first `w` cells of `row` show exactly `expect` (a shorter
+// `expect` means the remaining cells must be blank).
+fn row_ok(g: ^grid.Grid, row: u32, expect: str, w: u32) -> bool {
+    var i: u32 = 0;
+    while i < w {
+        const c: grid.Cell = g.get(i, row);
+        const want: u32 = if i < expect.len as u32 { expect[i as usize] as u32 } else { 32 };
+        if c.ch != want {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// The codepoint at `(x, row)` (32 for a blank cell).
+fn ch_at(g: ^grid.Grid, x: u32, row: u32) -> u32 {
+    return g.get(x, row).ch;
+}
+
+// The packed fg lane written at `(x, row)` (0 for an untouched cell).
+fn fg_at(g: ^grid.Grid, x: u32, row: u32) -> u32 {
+    return g.get(x, row).fg;
+}
+
+// The packed bg lane written at `(x, row)` (0 for an untouched cell).
+fn bg_at(g: ^grid.Grid, x: u32, row: u32) -> u32 {
+    return g.get(x, row).bg;
+}
+
+// Whether the `len` cells of row `row` starting at column `x0` all show `cp`.
+fn row_span_ch(g: ^grid.Grid, row: u32, x0: u32, len: u32, cp: u32) -> bool {
+    var i: u32 = 0;
+    while i < len {
+        if g.get(x0 + i, row).ch != cp {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Whether the `len` cells of column `col` starting at row `y0` all show `cp`.
+fn col_span_ch(g: ^grid.Grid, col: u32, y0: u32, len: u32, cp: u32) -> bool {
+    var i: u32 = 0;
+    while i < len {
+        if g.get(col, y0 + i).ch != cp {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Whether the `len` cells of row `row` starting at column `x0` are all blank.
+fn row_blank(g: ^grid.Grid, row: u32, x0: u32, len: u32) -> bool {
+    var i: u32 = 0;
+    while i < len {
+        if g.get(x0 + i, row).ch != 32 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Appends the UTF-8 encoding of code point `cp` to `out`.
+fn push_cp(out: ^strb.String, cp: u32) -> void {
+    if cp < 0x80 {
+        out.push_byte(cp as u8);
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)) as u8);
+        out.push_byte((0x80 | (cp & 0x3F)) as u8);
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)) as u8);
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push_byte((0x80 | (cp & 0x3F)) as u8);
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)) as u8);
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)) as u8);
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push_byte((0x80 | (cp & 0x3F)) as u8);
+    }
+}
+
+// Dumps `g` as UTF-8 lines (wide-glyph continuation cells print as the head).
+fn dump_grid(g: ^grid.Grid) -> void {
+    var row: u32 = 0;
+    while row < g.h {
+        var line: strb.String = strb.String.new();
+        var col: u32 = 0;
+        while col < g.w {
+            const cp: u32 = g.get(col, row).ch;
+            if cp == 0 {
+                line.push_byte(32);
+            } else {
+                push_cp(^line, cp);
+            }
+            col = col + 1;
+        }
+        io.println(line.as_str());
+        row = row + 1;
+    }
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+
+    // ---- clips_children -------------------------------------------------------------------
+    var st_clip: packed.TuiStyle = packed.TuiStyle.zero();
+    st_clip.flags = packed.SFLAG_CLIP;
+    fails = fails + check(raster.clips_children(st_clip, slab.NodeKind.Box), "clips: SFLAG_CLIP clips a plain Box");
+    fails = fails + check(raster.clips_children(packed.TuiStyle.zero(), slab.NodeKind.Scroll), "clips: Scroll clips");
+    fails = fails + check(raster.clips_children(packed.TuiStyle.zero(), slab.NodeKind.Input), "clips: Input clips");
+    fails = fails + check(raster.clips_children(packed.TuiStyle.zero(), slab.NodeKind.Overlay), "clips: Overlay clips");
+    fails = fails + check(!raster.clips_children(packed.TuiStyle.zero(), slab.NodeKind.Box), "clips: plain Box does not clip");
+    fails = fails + check(!raster.clips_children(packed.TuiStyle.zero(), slab.NodeKind.Text), "clips: Text does not clip");
+
+    // ---- a small tree through the real measure+place driver -------------------------
+    // Roots always get the whole viewport (the upstream place / place.craft), so the
+    // bordered 12x5 card lives inside a fill-sized root Col.
+    var d: slab.Decl = slab.Decl.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Col, sty.Sizing.Fill, sty.Sizing.Fill);
+    const card: u32 = add_child(^d, root, slab.NodeKind.Col, sty.Sizing.Fixed(12), sty.Sizing.Fixed(5));
+    var st_card: packed.TuiStyle = packed.TuiStyle.zero();
+    st_card.border = packed.BORDER_ROUNDED;
+    st_card.bg = cb.PackedColor.ansi(4).raw;
+    d.style.set(card as usize, st_card);
+    const n_hello: u32 = add_child(^d, card, slab.NodeKind.Text, sty.Sizing.Fixed(10), sty.Sizing.Fixed(1));
+    set_text(^d, n_hello, "hello");
+    const n_div: u32 = add_child(^d, card, slab.NodeKind.Divider, sty.Sizing.Fill, sty.Sizing.Fixed(1));
+    const n_ok: u32 = add_child(^d, card, slab.NodeKind.Text, sty.Sizing.Fixed(10), sty.Sizing.Fixed(1));
+    set_text(^d, n_ok, "ok");
+    var l: slab.Laid = slab.Laid.new(8);
+    place.layout(&d, 20, 7, ^l);
+    // Hand-computed placement: the root fills the 20x7 viewport; the fixed 12x5
+    // card sits at its origin with a rounded border -> 10x3 inner at (1,1); the
+    // three 1-row children stack at (1,1), (1,2), (1,3).
+    fails = fails + check(l.pos_x.get(0) == 0 && l.pos_y.get(0) == 0, "tree A: root at origin");
+    fails = fails + check(l.rect.get(0).x == 0 && l.rect.get(0).y == 0 && l.rect.get(0).w == 20 && l.rect.get(0).h == 7, "tree A: root rect fills viewport");
+    fails = fails + check(l.pos_x.get(card as usize) == 0 && l.pos_y.get(card as usize) == 0, "tree A: card at origin");
+    fails = fails + check(l.rect.get(card as usize).x == 0 && l.rect.get(card as usize).y == 0 && l.rect.get(card as usize).w == 12 && l.rect.get(card as usize).h == 5, "tree A: card rect 12x5");
+    fails = fails + check(l.inner.get(card as usize).x == 1 && l.inner.get(card as usize).y == 1 && l.inner.get(card as usize).w == 10 && l.inner.get(card as usize).h == 3, "tree A: card inner 10x3 at (1,1)");
+    fails = fails + check(l.pos_x.get(n_hello as usize) == 1 && l.pos_y.get(n_hello as usize) == 1 && l.rect.get(n_hello as usize).w == 10 && l.rect.get(n_hello as usize).h == 1, "tree A: hello at (1,1) 10x1");
+    fails = fails + check(l.pos_x.get(n_div as usize) == 1 && l.pos_y.get(n_div as usize) == 2 && l.rect.get(n_div as usize).w == 10, "tree A: divider at (1,2) 10x1");
+    fails = fails + check(l.pos_x.get(n_ok as usize) == 1 && l.pos_y.get(n_ok as usize) == 3, "tree A: ok at (1,3)");
+    var g: grid.Grid = grid.Grid.new(20, 7);
+    var sc: scratch.PaintScratch = scratch.PaintScratch.new();
+    const root_ok: bool = raster.paint_node(
+        &d,
+        &l,
+        th,
+        ^g,
+        raster.NodePaint { iu: root, ox: 0, oy: 0, parent_bg: 0, depth: 0, in_selected: false, bg_clean: true },
+        ^sc,
+    );
+    fails = fails + check(root_ok, "tree A: root contained");
+    // Rounded border corners + edges.
+    fails = fails + check(ch_at(^g, 0, 0) == 0x256d, "tree A: top-left corner");
+    fails = fails + check(ch_at(^g, 11, 0) == 0x256e, "tree A: top-right corner");
+    fails = fails + check(ch_at(^g, 0, 4) == 0x2570, "tree A: bottom-left corner");
+    fails = fails + check(ch_at(^g, 11, 4) == 0x256f, "tree A: bottom-right corner");
+    fails = fails + check(row_span_ch(^g, 0, 1, 10, 0x2500), "tree A: top edge");
+    fails = fails + check(row_span_ch(^g, 4, 1, 10, 0x2500), "tree A: bottom edge");
+    fails = fails + check(col_span_ch(^g, 0, 1, 3, 0x2502), "tree A: left edge");
+    fails = fails + check(col_span_ch(^g, 11, 1, 3, 0x2502), "tree A: right edge");
+    // Border + text colours: border fg is the theme border, text fg the theme text.
+    fails = fails + check(fg_at(^g, 0, 0) == th.border.raw, "tree A: border fg");
+    fails = fails + check(fg_at(^g, 1, 1) == th.text.foreground.raw, "tree A: text fg");
+    // The card's bg fills its whole surface (border cells included).
+    const bg4: u32 = cb.PackedColor.ansi(4).raw;
+    fails = fails + check(bg_at(^g, 0, 0) == bg4, "tree A: border cell bg");
+    fails = fails + check(bg_at(^g, 1, 1) == bg4, "tree A: interior bg");
+    // Children: "hello" at (1,1), the divider rule on row 2, "ok" at (1,3).
+    fails = fails + check(ch_at(^g, 1, 1) == 104 && ch_at(^g, 2, 1) == 101 && ch_at(^g, 3, 1) == 108 && ch_at(^g, 4, 1) == 108 && ch_at(^g, 5, 1) == 111, "tree A: hello glyphs");
+    fails = fails + check(ch_at(^g, 6, 1) == 32, "tree A: nothing past hello");
+    fails = fails + check(row_span_ch(^g, 2, 1, 10, 0x2500), "tree A: divider rule");
+    fails = fails + check(fg_at(^g, 1, 2) == th.border.raw, "tree A: divider fg");
+    fails = fails + check(bg_at(^g, 8, 2) == bg4, "tree A: divider bg inherited");
+    fails = fails + check(ch_at(^g, 1, 3) == 111 && ch_at(^g, 2, 3) == 107, "tree A: ok glyphs");
+    fails = fails + check(ch_at(^g, 3, 3) == 32, "tree A: nothing past ok");
+    // Everything outside the 12x5 card stays untouched.
+    fails = fails + check(ch_at(^g, 12, 0) == 32 && fg_at(^g, 12, 0) == 0, "tree A: outside right untouched");
+    fails = fails + check(ch_at(^g, 0, 5) == 32 && ch_at(^g, 19, 6) == 32, "tree A: below untouched");
+    // The clip stack is balanced after the paint.
+    fails = fails + check(g.clip_rect().x == 0 && g.clip_rect().y == 0 && g.clip_rect().w == 20 && g.clip_rect().h == 7, "tree A: clip stack restored");
+    io.println("-- tree A (rounded Col card 12x5 in a 20x7 viewport, bg ansi-4) --");
+    dump_grid(^g);
+
+    // ---- SFLAG_CLIP: the child clip cuts the child's run ----------------------------
+    var d_clip: slab.Decl = slab.Decl.new(4);
+    const c_box: u32 = push_node(^d_clip, slab.NodeKind.Box, sty.Sizing.Fixed(6), sty.Sizing.Fixed(2));
+    const c_txt: u32 = push_node(^d_clip, slab.NodeKind.Text, sty.Sizing.Fixed(10), sty.Sizing.Fixed(1));
+    d_clip.parent.set(c_txt as usize, c_box);
+    d_clip.first_child.set(c_box as usize, c_txt);
+    d_clip.last_child.set(c_box as usize, c_txt);
+    set_text(^d_clip, c_txt, "abcdefghij");
+    var st_clip2: packed.TuiStyle = packed.TuiStyle.zero();
+    st_clip2.flags = packed.SFLAG_CLIP;
+    d_clip.style.set(c_box as usize, st_clip2);
+    var l_clip: slab.Laid = slab.Laid.new(4);
+    l_clip.prepare(2, 12, 3);
+    l_clip.rect.set(c_box as usize, area.Area.new(0, 0, 6, 2));
+    l_clip.inner.set(c_box as usize, area.Area.new(0, 0, 6, 2));
+    l_clip.rect.set(c_txt as usize, area.Area.new(0, 0, 10, 1));
+    l_clip.inner.set(c_txt as usize, area.Area.new(0, 0, 10, 1));
+    var g_clip: grid.Grid = grid.Grid.new(12, 3);
+    var sc_clip: scratch.PaintScratch = scratch.PaintScratch.new();
+    const clip_ok: bool = raster.paint_node(
+        &d_clip,
+        &l_clip,
+        th,
+        ^g_clip,
+        raster.NodePaint { iu: c_box, ox: 0, oy: 0, parent_bg: 0, depth: 0, in_selected: false, bg_clean: true },
+        ^sc_clip,
+    );
+    fails = fails + check(clip_ok, "clip: contained");
+    fails = fails + check(row_ok(^g_clip, 0, "abcdef", 12), "clip: child truncated at the inner edge");
+    fails = fails + check(row_blank(^g_clip, 1, 0, 12), "clip: row 1 blank");
+    // Control: without SFLAG_CLIP the same tree draws the full child.
+    d_clip.style.set(c_box as usize, packed.TuiStyle.zero());
+    var g_clip2: grid.Grid = grid.Grid.new(12, 3);
+    const _clip_ok2: bool = raster.paint_node(
+        &d_clip,
+        &l_clip,
+        th,
+        ^g_clip2,
+        raster.NodePaint { iu: c_box, ox: 0, oy: 0, parent_bg: 0, depth: 0, in_selected: false, bg_clean: true },
+        ^sc_clip,
+    );
+    fails = fails + check(row_ok(^g_clip2, 0, "abcdefghij", 12), "no clip flag: full child drawn");
+
+    // ---- scroll offset shifts the children -------------------------------------------
+    var d_sc: slab.Decl = slab.Decl.new(4);
+    const s_scroll: u32 = push_node(^d_sc, slab.NodeKind.Scroll, sty.Sizing.Fixed(4), sty.Sizing.Fixed(3));
+    const s_txt: u32 = push_node(^d_sc, slab.NodeKind.Text, sty.Sizing.Fixed(2), sty.Sizing.Fixed(1));
+    d_sc.parent.set(s_txt as usize, s_scroll);
+    d_sc.first_child.set(s_scroll as usize, s_txt);
+    d_sc.last_child.set(s_scroll as usize, s_txt);
+    set_text(^d_sc, s_txt, "ab");
+    d_sc.scrolls.push(slab.ScrollSlot { id: nid.Id.none(), node: s_scroll, offset_y: 1, offset_x: 0, scrollbar: false });
+    d_sc.slot.set(s_scroll as usize, 0);
+    var l_sc: slab.Laid = slab.Laid.new(4);
+    l_sc.prepare(2, 8, 4);
+    l_sc.rect.set(s_scroll as usize, area.Area.new(0, 0, 4, 3));
+    l_sc.inner.set(s_scroll as usize, area.Area.new(0, 0, 4, 3));
+    l_sc.rect.set(s_txt as usize, area.Area.new(0, 1, 2, 1));
+    l_sc.inner.set(s_txt as usize, area.Area.new(0, 1, 2, 1));
+    l_sc.pos_y.set(s_txt as usize, 1);
+    l_sc.in_y.set(s_txt as usize, 1);
+    var g_sc: grid.Grid = grid.Grid.new(8, 4);
+    var sc_sc: scratch.PaintScratch = scratch.PaintScratch.new();
+    const sc_ok: bool = raster.paint_node(
+        &d_sc,
+        &l_sc,
+        th,
+        ^g_sc,
+        raster.NodePaint { iu: s_scroll, ox: 0, oy: 0, parent_bg: 0, depth: 0, in_selected: false, bg_clean: true },
+        ^sc_sc,
+    );
+    fails = fails + check(sc_ok, "scroll: contained");
+    // offset_y = 1 shifts the child (content row 1) up to screen row 0.
+    fails = fails + check(row_ok(^g_sc, 0, "ab", 8), "scroll: child shifted up by offset_y");
+    fails = fails + check(row_blank(^g_sc, 1, 0, 8), "scroll: unscrolled row blank");
+    fails = fails + check(row_blank(^g_sc, 2, 0, 8), "scroll: row 2 blank");
+
+    // ---- overlays are skipped as children, painted when direct -----------------------
+    var d_ov: slab.Decl = slab.Decl.new(4);
+    const o_box: u32 = push_node(^d_ov, slab.NodeKind.Box, sty.Sizing.Fill, sty.Sizing.Fill);
+    const o_ov: u32 = add_child(^d_ov, o_box, slab.NodeKind.Overlay, sty.Sizing.Fixed(4), sty.Sizing.Fixed(2));
+    const o_txt: u32 = add_child(^d_ov, o_ov, slab.NodeKind.Text, sty.Sizing.Fixed(2), sty.Sizing.Fixed(1));
+    set_text(^d_ov, o_txt, "zz");
+    var l_ov: slab.Laid = slab.Laid.new(4);
+    l_ov.prepare(3, 8, 3);
+    l_ov.rect.set(o_box as usize, area.Area.new(0, 0, 8, 3));
+    l_ov.inner.set(o_box as usize, area.Area.new(0, 0, 8, 3));
+    l_ov.rect.set(o_ov as usize, area.Area.new(0, 0, 4, 2));
+    l_ov.inner.set(o_ov as usize, area.Area.new(0, 0, 4, 2));
+    l_ov.rect.set(o_txt as usize, area.Area.new(0, 0, 2, 1));
+    l_ov.inner.set(o_txt as usize, area.Area.new(0, 0, 2, 1));
+    var g_ov: grid.Grid = grid.Grid.new(8, 3);
+    var sc_ov: scratch.PaintScratch = scratch.PaintScratch.new();
+    const _ov1: bool = raster.paint_node(
+        &d_ov,
+        &l_ov,
+        th,
+        ^g_ov,
+        raster.NodePaint { iu: o_box, ox: 0, oy: 0, parent_bg: 0, depth: 0, in_selected: false, bg_clean: true },
+        ^sc_ov,
+    );
+    fails = fails + check(row_blank(^g_ov, 0, 0, 8) && row_blank(^g_ov, 1, 0, 8) && row_blank(^g_ov, 2, 0, 8), "overlay: skipped as a child of the box");
+    var g_ov2: grid.Grid = grid.Grid.new(8, 3);
+    const _ov2: bool = raster.paint_node(
+        &d_ov,
+        &l_ov,
+        th,
+        ^g_ov2,
+        raster.NodePaint { iu: o_ov, ox: 0, oy: 0, parent_bg: 0, depth: 0, in_selected: false, bg_clean: true },
+        ^sc_ov,
+    );
+    const exp_ov_bg: u32 = if th.overlay.is_default() { 0 } else { th.overlay.raw };
+    fails = fails + check(ch_at(^g_ov2, 0, 0) == 122 && ch_at(^g_ov2, 1, 0) == 122, "overlay: direct paint draws its child");
+    fails = fails + check(ch_at(^g_ov2, 2, 0) == 32, "overlay: nothing past the child");
+    fails = fails + check(bg_at(^g_ov2, 2, 0) == exp_ov_bg && bg_at(^g_ov2, 3, 1) == exp_ov_bg, "overlay: backdrop lane");
+    fails = fails + check(ch_at(^g_ov2, 4, 0) == 32 && bg_at(^g_ov2, 4, 0) == 0, "overlay: outside the overlay untouched");
+    var g_ov3: grid.Grid = grid.Grid.new(8, 3);
+    const ov3: bool = raster.paint_node(
+        &d_ov,
+        &l_ov,
+        th,
+        ^g_ov3,
+        raster.NodePaint { iu: o_ov, ox: 0, oy: 0, parent_bg: 0, depth: 1, in_selected: false, bg_clean: true },
+        ^sc_ov,
+    );
+    fails = fails + check(ov3, "overlay: depth>0 returns contained");
+    fails = fails + check(row_blank(^g_ov3, 0, 0, 8) && row_blank(^g_ov3, 1, 0, 8) && row_blank(^g_ov3, 2, 0, 8), "overlay: depth>0 paints nothing");
+
+    // ---- background inheritance: a child with no bg takes the parent's --------------
+    var d_bg: slab.Decl = slab.Decl.new(4);
+    const b_box: u32 = push_node(^d_bg, slab.NodeKind.Box, sty.Sizing.Fill, sty.Sizing.Fill);
+    var st_bg: packed.TuiStyle = packed.TuiStyle.zero();
+    st_bg.bg = cb.PackedColor.ansi(2).raw;
+    d_bg.style.set(b_box as usize, st_bg);
+    const b_txt: u32 = add_child(^d_bg, b_box, slab.NodeKind.Text, sty.Sizing.Fill, sty.Sizing.Fill);
+    set_text(^d_bg, b_txt, "hi");
+    var l_bg: slab.Laid = slab.Laid.new(4);
+    l_bg.prepare(2, 8, 3);
+    l_bg.rect.set(b_box as usize, area.Area.new(0, 0, 4, 2));
+    l_bg.inner.set(b_box as usize, area.Area.new(0, 0, 4, 2));
+    l_bg.rect.set(b_txt as usize, area.Area.new(0, 0, 2, 1));
+    l_bg.inner.set(b_txt as usize, area.Area.new(0, 0, 2, 1));
+    var g_bg: grid.Grid = grid.Grid.new(8, 3);
+    var sc_bg: scratch.PaintScratch = scratch.PaintScratch.new();
+    const _bg_ok: bool = raster.paint_node(
+        &d_bg,
+        &l_bg,
+        th,
+        ^g_bg,
+        raster.NodePaint { iu: b_box, ox: 0, oy: 0, parent_bg: 0, depth: 0, in_selected: false, bg_clean: true },
+        ^sc_bg,
+    );
+    const bg2: u32 = cb.PackedColor.ansi(2).raw;
+    fails = fails + check(ch_at(^g_bg, 0, 0) == 104 && ch_at(^g_bg, 1, 0) == 105, "bg tree: text glyphs");
+    fails = fails + check(bg_at(^g_bg, 0, 0) == bg2 && bg_at(^g_bg, 2, 0) == bg2 && bg_at(^g_bg, 3, 1) == bg2, "bg tree: parent bg fills the node");
+    fails = fails + check(fg_at(^g_bg, 0, 0) == th.text.foreground.raw && bg_at(^g_bg, 0, 0) == bg2, "bg tree: child text keeps the inherited bg");
+    fails = fails + check(ch_at(^g_bg, 0, 2) == 32 && bg_at(^g_bg, 0, 2) == 0, "bg tree: outside untouched");
+
+    // ---- button leaf dispatch through paint_node --------------------------------------
+    var d_btn: slab.Decl = slab.Decl.new(2);
+    const b_btn: u32 = push_node(^d_btn, slab.NodeKind.Button, sty.Sizing.Fill, sty.Sizing.Fill);
+    set_text(^d_btn, b_btn, "Save");
+    var l_btn: slab.Laid = slab.Laid.new(2);
+    l_btn.prepare(1, 8, 2);
+    l_btn.rect.set(0, area.Area.new(0, 0, 6, 1));
+    l_btn.inner.set(0, area.Area.new(0, 0, 6, 1));
+    var g_btn: grid.Grid = grid.Grid.new(8, 2);
+    var sc_btn: scratch.PaintScratch = scratch.PaintScratch.new();
+    const btn_ok: bool = raster.paint_node(
+        &d_btn,
+        &l_btn,
+        th,
+        ^g_btn,
+        raster.NodePaint { iu: b_btn, ox: 0, oy: 0, parent_bg: 0, depth: 0, in_selected: false, bg_clean: true },
+        ^sc_btn,
+    );
+    fails = fails + check(btn_ok, "button: contained");
+    fails = fails + check(ch_at(^g_btn, 1, 0) == 83 && ch_at(^g_btn, 2, 0) == 97 && ch_at(^g_btn, 3, 0) == 118 && ch_at(^g_btn, 4, 0) == 101, "button: centred label");
+    fails = fails + check(ch_at(^g_btn, 0, 0) == 32 && ch_at(^g_btn, 5, 0) == 32, "button: padding cells blank");
+    fails = fails + check(fg_at(^g_btn, 1, 0) == th.text.foreground.raw && bg_at(^g_btn, 1, 0) == 0, "button: default fg/bg");
+
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

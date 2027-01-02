@@ -1,0 +1,492 @@
+// surface.craft — root/overlay paint entry points, node bounds, and
+// canvas-layer helpers for the tui engine.
+//
+// Port of the upstream tui/engine/surface (279 lines).
+//
+// The layer sits on top of the P5.4 rasterizer (`raster.craft`): `paint*`
+// clears the cursor/clip stack, optionally paints the theme base fill, walks
+// the non-overlay roots through `paint_node`, and (for the overlay entries)
+// dims the backdrop and repaints each declared `Overlay` on top. `node_bounds`
+// resolves a node's grid-space inner origin and visible rects by walking its
+// clipping/Scroll ancestor chain; `canvas_owner_overlay` and
+// `active_canvas_range` serve the layered-paint bookkeeping.
+//
+// Port notes (Upstream -> Craft):
+//   * Upstream's by-value `d: Decl` / `l: Laid` / `theme: tui.Theme` /
+//     `mut g: terminal.Grid` / `mut sc: PaintScratch` params are `&slab.Decl`
+//     / `&slab.Laid` / `theme.Theme` / `^grid.Grid` / `^scratch.PaintScratch`
+//     (Craft has no `mut` value params; P5.4 precedent).
+//   * Upstream's `g.cols`/`g.rows` are the ported grid's `g.w`/`g.h`.
+//   * `terminal.Style` clearing goes through the `text.craft` `cell_style`
+//     lane bridge (P5.2 precedent): `raw_to_term_style(0, base, 0)` becomes
+//     `etext.cell_style(0, t.base.raw, 0)` for `draw.clear_rect`.
+//   * Upstream's private `box_contains` (the upstream hit) is a local copy here —
+//     P7.1 extends hit.craft and should converge on one definition.
+//   * `CELL_ATTR_SHIFT` (ui.tokens) is restated as a local constant, matching
+//     the cell.craft/draw.craft precedent (the tokens package does not carry
+//     the lane-layout shifts).
+//   * Upstream's `mut chain: [u32; 128]` in-out param is a `^[128]u32` exclusive
+//     borrow; Craft arrays are zero-initialized on declaration, so the
+//     `[0u32; 128]` literal is unnecessary.
+//   * NOT wired into lib.craft — engine-internal, consumed by path like
+//     packed/slab/metrics/flex/measure/place/scratch/text/widgets/raster.
+
+use draw = include(../../terminal/src/draw.craft);
+use grid = include(../../terminal/src/grid.craft);
+use cb = include(../../tokens/src/cell_bits.craft);
+use area = include(../../tokens/src/area.craft);
+use slab = include(./slab.craft);
+use packed = include(./packed.craft);
+use scratch = include(./scratch.craft);
+use raster = include(./raster.craft);
+use hit = include(./hit.craft);
+use etext = include(./text.craft);
+use theme = include(../theme.craft);
+
+/// Lane-a attribute shift (Upstream: `ui.tokens.CELL_ATTR_SHIFT`).
+const CELL_ATTR_SHIFT: u64 = 32;
+
+// ---- root paint ------------------------------------------------------------------
+
+/// Paints the root background and every non-overlay root node into `g` using
+/// `sc` for any overlapping/unsorted `Input` spans (clearing the cursor and
+/// clip stack first). Zero-alloc on warm frames once `sc` and `g`'s pool have
+/// reached capacity.
+pub fn paint_base_with_scratch(
+    d: &slab.Decl,
+    l: &slab.Laid,
+    t: theme.Theme,
+    g: ^grid.Grid,
+    sc: ^scratch.PaintScratch,
+) {
+    const link_gen: u64 = g.link_generation();
+    paint_base_once(d, l, t, g, sc);
+    // Repaint at most once if a mid-frame OSC 8 link-table rollover cleared
+    // earlier cells.
+    if g.link_generation() != link_gen {
+        paint_base_once(d, l, t, g, sc);
+    }
+}
+
+fn paint_base_once(
+    d: &slab.Decl,
+    l: &slab.Laid,
+    t: theme.Theme,
+    g: ^grid.Grid,
+    sc: ^scratch.PaintScratch,
+) {
+    g.hide_cursor();
+    g.reset_clips();
+    if !t.base.is_default() {
+        const fw: u16 = if g.w > 65535 { 65535 } else { g.w as u16 };
+        const fh: u16 = if g.h > 65535 { 65535 } else { g.h as u16 };
+        draw.clear_rect(
+            g,
+            area.Area.new(0, 0, fw, fh),
+            etext.cell_style(0, t.base.raw, 0),
+        );
+    } else {
+        g.clear();
+    }
+    const n: u64 = d.len();
+    var root_clean: bool = true;
+    var i: u64 = 0;
+    while i < n {
+        if d.parent.get(i as usize) == slab.NO_NODE && d.kind.get(i as usize) != slab.NodeKind.Overlay {
+            const _contained: bool = raster.paint_node(
+                d,
+                l,
+                t,
+                g,
+                raster.NodePaint {
+                    iu: i as u32,
+                    ox: 0,
+                    oy: 0,
+                    parent_bg: t.base.raw,
+                    depth: 0,
+                    in_selected: false,
+                    bg_clean: root_clean,
+                },
+                sc,
+            );
+            root_clean = false;
+        }
+        i = i + 1;
+    }
+}
+
+/// Paints the root background and every non-overlay root node into `g`
+/// (clearing the cursor and clip stack first). Pair with `paint_overlays`
+/// when direct canvas drawing sits underneath modals.
+pub fn paint_base(d: &slab.Decl, l: &slab.Laid, t: theme.Theme, g: ^grid.Grid) {
+    var sc: scratch.PaintScratch = scratch.PaintScratch.new();
+    paint_base_with_scratch(d, l, t, g, ^sc);
+}
+
+// ---- backdrop dim ------------------------------------------------------------------
+
+/// Scales one RGB-tagged packed color toward the backdrop by `keep/255`
+/// (Upstream: `dim_color`). Non-RGB words pass through unchanged.
+fn dim_color(raw: u32, keep: u32) -> u32 {
+    if (raw >> 24) == cb.COLOR_TAG_RGB {
+        const r: u32 = (((raw >> 16) & 0xFF) * keep + 127) / 255;
+        const g: u32 = (((raw >> 8) & 0xFF) * keep + 127) / 255;
+        const b: u32 = ((raw & 0xFF) * keep + 127) / 255;
+        return cb.PackedColor.rgb(r as u8, g as u8, b as u8).raw;
+    }
+    return raw;
+}
+
+/// Dim every cell of `g` by `alpha` (Upstream: `dim_backdrop`): RGB-tagged fg/bg
+/// channels scale by `(255 - alpha) / 255`, and cells whose fg is not
+/// RGB-tagged get the DIM attr bit OR'd into lane a. Rows that changed are
+/// marked damaged.
+fn dim_backdrop(g: ^grid.Grid, alpha: u8) {
+    if alpha == 0 || g.w == 0 || g.h == 0 {
+        return;
+    }
+    const keep: u32 = 255 - alpha as u32;
+    const dim_bit: u64 = (cb.ATTR_DIM as u64) << CELL_ATTR_SHIFT;
+    const cols: u64 = g.w as u64;
+    const rows: u64 = g.h as u64;
+    const total: u64 = g.next_b.len() as u64;
+    const total_a: u64 = g.next_a.len() as u64;
+    const rgb_tag: u32 = cb.COLOR_TAG_RGB;
+    var r: u64 = 0;
+    while r < g.h as u64 {
+        const base: u64 = r * cols;
+        if base >= total {
+            break;
+        }
+        const rem_b: u64 = total - base;
+        const row_b: u64 = if rem_b < cols { rem_b } else { cols };
+        const has_a: bool = base < total_a;
+        const row_a: u64 = if has_a {
+            const rem_a: u64 = total_a - base;
+            if rem_a < row_b {
+                rem_a
+            } else {
+                row_b
+            }
+        } else {
+            0
+        };
+        const a_lo: u64 = if has_a { base } else { total_a };
+        var changed: bool = false;
+        var c: u64 = 0;
+        while c < row_b {
+            const ob: u64 = g.next_b.get((base + c) as usize);
+            const fg: u32 = ob as u32;
+            const bg: u32 = (ob >> 32) as u32;
+            const fg_is_rgb: bool = (fg >> 24) == rgb_tag;
+            const bg_is_rgb: bool = (bg >> 24) == rgb_tag;
+            if fg_is_rgb || bg_is_rgb {
+                const nfg: u32 = if fg_is_rgb {
+                    dim_color(fg, keep)
+                } else {
+                    fg
+                };
+                const nbg: u32 = if bg_is_rgb {
+                    dim_color(bg, keep)
+                } else {
+                    bg
+                };
+                const nb: u64 = (nfg as u64) | ((nbg as u64) << 32);
+                if nb != ob {
+                    g.next_b.set((base + c) as usize, nb);
+                    changed = true;
+                }
+            }
+            if !fg_is_rgb && c < row_a {
+                const oa: u64 = g.next_a.get((a_lo + c) as usize);
+                const na: u64 = oa | dim_bit;
+                if na != oa {
+                    g.next_a.set((a_lo + c) as usize, na);
+                    changed = true;
+                }
+            }
+            c = c + 1;
+        }
+        if changed {
+            g.mark_row_damaged(r);
+        }
+        r = r + 1;
+    }
+}
+
+// ---- overlay layer ------------------------------------------------------------------
+
+/// Returns the nearest enclosing `Overlay` node index for `node`, or
+/// `NO_NODE` when `node` belongs to the base layer (or the ancestor chain
+/// exceeds the 128-node depth cap). Upstream: `canvas_owner_overlay`.
+pub fn canvas_owner_overlay(d: &slab.Decl, node: u32) -> u32 {
+    const n: u64 = d.len();
+    var cur: u32 = node;
+    var steps: u64 = 0;
+    while cur != slab.NO_NODE && steps < slab.MAX_TREE_DEPTH {
+        const cu: u64 = cur as u64;
+        if cu >= d.len() {
+            return slab.NO_NODE;
+        }
+        if d.kind.get(cur as usize) == slab.NodeKind.Overlay {
+            return cur;
+        }
+        cur = d.parent.get(cur as usize);
+    }
+    return slab.NO_NODE;
+}
+
+fn box_contains(px: i64, py: i64, w: u16, h: u16, qx: i64, qy: i64) -> bool {
+    return qx >= px && qy >= py && qx < px + w as i64 && qy < py + h as i64;
+}
+
+fn paint_overlay_node_with_scratch(
+    d: &slab.Decl,
+    l: &slab.Laid,
+    t: theme.Theme,
+    g: ^grid.Grid,
+    ov: u32,
+    sc: ^scratch.PaintScratch,
+) {
+    g.reset_clips();
+    const ovu: u64 = ov as u64;
+    if ovu >= d.len() {
+        return;
+    }
+    const si: u64 = d.slot.get(ovu as usize) as u64;
+    if si < d.overlays.len() as u64 && (d.style.get(ovu as usize).flags & packed.SFLAG_BACKDROP) != 0 {
+        const alpha: u8 = d.overlays.get(si as usize).backdrop_alpha;
+        if alpha > 0 {
+            dim_backdrop(g, alpha);
+        }
+    }
+    const cur: (u64, u64, bool) = g.cursor();
+    if cur.2 && ovu < l.rect.len() as u64 && ovu < l.pos_x.len() as u64 && ovu < l.pos_y.len() as u64 {
+        const ov_rect: area.Area = l.rect.get(ovu as usize);
+        if ov_rect.w > 0
+            && ov_rect.h > 0
+            && box_contains(
+                l.pos_x.get(ovu as usize),
+                l.pos_y.get(ovu as usize),
+                ov_rect.w,
+                ov_rect.h,
+                cur.0 as i64,
+                cur.1 as i64,
+            )
+        {
+            g.hide_cursor();
+        }
+    }
+    const _ok: bool = raster.paint_node(
+        d,
+        l,
+        t,
+        g,
+        raster.NodePaint {
+            iu: ov,
+            ox: 0,
+            oy: 0,
+            parent_bg: t.base.raw,
+            depth: 0,
+            in_selected: false,
+            bg_clean: false,
+        },
+        sc,
+    );
+}
+
+/// Paints a single declared overlay `ov` (including its optional backdrop
+/// dim) on top of `g`. Upstream: `paint_overlay_node`.
+pub fn paint_overlay_node(
+    d: &slab.Decl,
+    l: &slab.Laid,
+    t: theme.Theme,
+    g: ^grid.Grid,
+    ov: u32,
+) {
+    var sc: scratch.PaintScratch = scratch.PaintScratch.new();
+    paint_overlay_node_with_scratch(d, l, t, g, ov, ^sc);
+}
+
+/// Paints every declared overlay on top of `g` in declaration order, reusing
+/// `sc` for any overlapping/unsorted `Input` spans. Zero-alloc on warm frames
+/// once `sc` and the grid pool have reached capacity.
+pub fn paint_overlays_with_scratch(
+    d: &slab.Decl,
+    l: &slab.Laid,
+    t: theme.Theme,
+    g: ^grid.Grid,
+    sc: ^scratch.PaintScratch,
+) {
+    g.reset_clips();
+    const m: u64 = l.overlays.len() as u64;
+    var k: u64 = 0;
+    while k < m {
+        paint_overlay_node_with_scratch(d, l, t, g, l.overlays.get(k as usize), sc);
+        k = k + 1;
+    }
+}
+
+/// Paints every declared overlay on top of `g` in declaration order.
+pub fn paint_overlays(d: &slab.Decl, l: &slab.Laid, t: theme.Theme, g: ^grid.Grid) {
+    var sc: scratch.PaintScratch = scratch.PaintScratch.new();
+    paint_overlays_with_scratch(d, l, t, g, ^sc);
+}
+
+/// Paints the whole declared frame into `g`: root grid background, every
+/// non-overlay root node, then every layout overlay in order on top, reusing
+/// `sc` for any overlapping/unsorted `Input` spans. Clears the hardware cursor
+/// and clip stack first.
+pub fn paint_with_scratch(
+    d: &slab.Decl,
+    l: &slab.Laid,
+    t: theme.Theme,
+    g: ^grid.Grid,
+    sc: ^scratch.PaintScratch,
+) {
+    const link_gen: u64 = g.link_generation();
+    paint_base_once(d, l, t, g, sc);
+    paint_overlays_with_scratch(d, l, t, g, ^sc);
+    // Repaint both layers at most once if either base or an overlay rolled
+    // over `g.links`.
+    if g.link_generation() != link_gen {
+        paint_base_once(d, l, t, g, sc);
+        paint_overlays_with_scratch(d, l, t, g, sc);
+    }
+}
+
+/// Paints the whole declared frame into `g`: root grid background, every
+/// non-overlay root node, then every layout overlay in order on top. Clears
+/// the hardware cursor and clip stack first.
+pub fn paint(d: &slab.Decl, l: &slab.Laid, t: theme.Theme, g: ^grid.Grid) {
+    var sc: scratch.PaintScratch = scratch.PaintScratch.new();
+    paint_with_scratch(d, l, t, g, ^sc);
+}
+
+// ---- node bounds -------------------------------------------------------------------
+
+/// Fills `chain` from `node` up to its root or enclosing `Overlay` when `l`
+/// covers `d` and the ancestor chain fits within `MAX_TREE_DEPTH`. Returns the
+/// populated length, or `0` when invalid. Upstream: `collect_ancestor_chain`.
+/// `pub` for P7.2 `focus.craft` (additive visibility, P5.5 precedent;
+/// engine-internal by convention).
+pub fn collect_ancestor_chain(d: &slab.Decl, l: &slab.Laid, node: u64, chain: ^[128]u32) -> u64 {
+    const n: u64 = d.len();
+    if node >= n
+        || l.rect.len() as u64 < n
+        || l.inner.len() as u64 < n
+        || l.pos_x.len() as u64 < n
+        || l.pos_y.len() as u64 < n
+        || l.in_x.len() as u64 < n
+        || l.in_y.len() as u64 < n
+    {
+        return 0;
+    }
+    var len: u64 = 0;
+    var cur: u32 = node as u32;
+    while cur != slab.NO_NODE && len < slab.MAX_TREE_DEPTH {
+        const cu: u64 = cur as u64;
+        if cu >= d.len() {
+            return 0;
+        }
+        chain[len as usize] = cur;
+        len = len + 1;
+        if d.kind.get(cu as usize) == slab.NodeKind.Overlay {
+            return len;
+        }
+        cur = d.parent.get(cu as usize);
+    }
+    if cur == slab.NO_NODE {
+        return len;
+    }
+    return 0;
+}
+
+/// Computes `(inner_origin_x, inner_origin_y, visible_rect, visible_inner)`
+/// for `node` in grid coordinates by walking clipping and `Scroll` ancestors
+/// from its root or enclosing `Overlay`. Zero heap allocations (uses a
+/// 128-entry stack chain matching the painter's depth cap).
+/// Upstream: `node_bounds`.
+pub fn node_bounds(d: &slab.Decl, l: &slab.Laid, node: u64) -> (i64, i64, area.Area, area.Area) {
+    const zero: area.Area = area.Area.zero();
+    var chain: [128]u32;
+    const len: u64 = collect_ancestor_chain(d, l, node, ^chain);
+    if len == 0 {
+        const zero2: area.Area = area.Area.zero();
+        return (0, 0, zero2, zero2);
+    }
+    var ox: i64 = 0;
+    var oy: i64 = 0;
+    var clip: area.Area = area.Area.new(0, 0, l.cols, l.rows);
+    var k: u64 = len;
+    while k > 1 {
+        k = k - 1;
+        const a: u64 = chain[k as usize] as u64;
+        const st: packed.TuiStyle = d.style.get(a as usize);
+        const kind: slab.NodeKind = d.kind.get(a as usize);
+        const r: area.Area = l.rect.get(a as usize);
+        const inner: area.Area = l.inner.get(a as usize);
+        var vis_a: area.Area = scratch.shifted_clip(
+            scratch.sat_add(ox, l.pos_x.get(a as usize)),
+            scratch.sat_add(oy, l.pos_y.get(a as usize)),
+            r.w as u64,
+            r.h as u64,
+            clip,
+        );
+        if raster.clips_children(st, kind) {
+            const clip_w: u64 = if kind == slab.NodeKind.Scroll {
+                hit.tui_scroll_content_w(d, l, a, inner.w as u64, inner.h as u64)
+            } else {
+                inner.w as u64
+            };
+            clip = scratch.shifted_clip(
+                scratch.sat_add(ox, l.in_x.get(a as usize)),
+                scratch.sat_add(oy, l.in_y.get(a as usize)),
+                clip_w,
+                inner.h as u64,
+                vis_a,
+            );
+        }
+        const no: (i64, i64) = raster.apply_scroll(d, a, kind, ox, oy);
+        ox = no.0;
+        oy = no.1;
+    }
+    const nr: area.Area = l.rect.get(node as usize);
+    const ni: area.Area = l.inner.get(node as usize);
+    const vis_rect: area.Area = scratch.shifted_clip(
+        scratch.sat_add(ox, l.pos_x.get(node as usize)),
+        scratch.sat_add(oy, l.pos_y.get(node as usize)),
+        nr.w as u64,
+        nr.h as u64,
+        clip,
+    );
+    const ix: i64 = scratch.sat_add(ox, l.in_x.get(node as usize));
+    const iy: i64 = scratch.sat_add(oy, l.in_y.get(node as usize));
+    const vis_inner: area.Area = scratch.shifted_clip(ix, iy, ni.w as u64, ni.h as u64, vis_rect);
+    return (ix, iy, vis_rect, vis_inner);
+}
+
+/// Returns the visible inner content rectangle of `node` after scroll offsets
+/// and ancestor clips. Upstream: `node_visible_inner_rect`.
+pub fn node_visible_inner_rect(d: &slab.Decl, l: &slab.Laid, node: u64) -> area.Area {
+    const _res: (i64, i64, area.Area, area.Area) = node_bounds(d, l, node);
+    return _res.3;
+}
+
+// ---- canvas layers -------------------------------------------------------------------
+
+/// Half-open `[lo, hi)` slice of `d.canvases` active for the current layered
+/// paint invocation: the single selected `active_canvas_slot` in O(1), an
+/// empty range when out of bounds, or all declared canvases when unfiltered.
+/// Upstream: `active_canvas_range`.
+pub fn active_canvas_range(d: &slab.Decl) -> (u64, u64) {
+    const n: u64 = d.canvases.len() as u64;
+    if d.active_canvas_slot == slab.NO_NODE {
+        return (0, d.canvases.len() as u64);
+    }
+    const i: u64 = d.active_canvas_slot as u64;
+    if i < d.canvases.len() as u64 {
+        return (i, i + 1);
+    }
+    return (d.canvases.len() as u64, d.canvases.len() as u64);
+}

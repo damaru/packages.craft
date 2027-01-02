@@ -1,0 +1,90 @@
+// id.craft — order-sensitive hierarchical node identity.
+//
+// Port of the upstream tui/id plus the SplitMix64 helpers it calls from
+// the upstream tui/engine/packed (`id_mix`, `id_step`).
+//
+// An `Id` is a single `u64`. `bits == 0` is the unkeyed sentinel (`NO_ID`). Child and
+// index identities are derived by hashing a domain tag together with the parent's bits
+// through a SplitMix64 avalanche (Stafford Mix13), so the same name under different
+// parents — or a named child vs. an indexed child — yields distinct ids.
+//
+// Craft note: Upstream's `name.hash()` is replaced by `std/hash`'s `hash_str` (FNV-1a),
+// which plays the same role of turning a name into a 64-bit local hash.
+
+use derive = include(std/derive.craft);
+use hash = include(std/hash.craft);
+
+// SplitMix64 Weyl increment (`2^64 / phi`, rounded odd).
+const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+
+// Stafford Mix13 finalizer: turns a 64-bit state word into a well-mixed output.
+fn mix13(z: u64) -> u64 {
+    const z1: u64 = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9;
+    const z2: u64 = (z1 ^ (z1 >> 27)) * 0x94D0_49BB_1331_11EB;
+    return z2 ^ (z2 >> 31);
+}
+
+// Domain tags distinguishing the derivation channels (distinct from Upstream's tags).
+const TAG_CHILD: u64 = 1;
+const TAG_INDEX: u64 = 2;
+const TAG_AUTO: u64 = 3;
+
+// SplitMix64 avalanche mixer shared by `Id.child`, `Id.index`, and scoped auto-`Id`s.
+fn id_mix(tag: u64, h: u64) -> u64 {
+    return mix13((h ^ (tag * SPLITMIX_GAMMA)) + SPLITMIX_GAMMA);
+}
+
+// Derives a non-zero child identity hash from `parent_bits` and `local`.
+fn id_step(parent_bits: u64, local: u64) -> u64 {
+    const bits: u64 = id_mix(parent_bits, local);
+    if bits == 0 {
+        return 1;
+    }
+    return bits;
+}
+
+// Order-sensitive hierarchical identity. `Id { bits: 0 }` is the unkeyed sentinel `NO_ID`.
+pub struct Id {
+    pub bits: u64,
+}
+derive.derive_eq(Id);
+derive.derive_hash(Id);
+
+// Unkeyed sentinel identity (`Id { bits: 0 }`).
+pub const NO_ID: Id = Id { bits: 0 };
+
+// Root basis for hierarchical component keys.
+pub const ROOT_ID: Id = Id { bits: 0x9E37_79B9_7F4A_7C15 };
+
+// Returns the root identity (`ROOT_ID`).
+pub fn Id.root() -> Id {
+    return ROOT_ID;
+}
+
+// Returns the unkeyed sentinel identity (`NO_ID`).
+pub fn Id.none() -> Id {
+    return NO_ID;
+}
+
+// Whether `k` is the unkeyed sentinel identity.
+pub fn Id.is_none(k: Id) -> bool {
+    return k.bits == 0;
+}
+
+// Derives a named child key under `parent`.
+pub fn Id.child(parent: Id, name: str) -> Id {
+    return Id { bits: id_step(parent.bits, id_mix(TAG_CHILD, hash.hash_str(name))) };
+}
+
+// Derives an indexed child key under `parent` (distinct domain from `Id.child`).
+pub fn Id.index(parent: Id, at: u64) -> Id {
+    return Id { bits: id_step(parent.bits, id_mix(TAG_INDEX, at)) };
+}
+
+// Derives an ordinal auto-identity under `parent` in domain tag 3 (distinct from `Id.child`
+// tag 1 and `Id.index` tag 2; 64-bit hash, not collision-free) for unkeyed containers that opt
+// into focus or `hover_background`. `pub` from P8.1 so `src/view.craft`'s
+// `next_auto_id` can consume it (engine-internal by convention, P3.6 precedent).
+pub fn auto_id(parent: Id, ordinal: u64) -> Id {
+    return Id { bits: id_step(parent.bits, id_mix(TAG_AUTO, ordinal)) };
+}

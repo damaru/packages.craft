@@ -1,0 +1,110 @@
+// fuzzy_tests.craft — runtime smoke tests for the fuzzy port.
+// Run with: craft test examples/tui/packages/fuzzy/src/fuzzy_tests.craft
+
+use a = include(std/assert.craft);
+use vec = include(std/vec.craft);
+use fz = include(./fuzzy.craft);
+use fq = include(./fuzzy_query.craft);
+
+// Build an owned byte vector from a `str` literal.
+fn b(s: str) -> vec.Vec(u8) {
+    var v: vec.Vec(u8) = vec.Vec(u8).new();
+    var i: usize = 0;
+    const n: usize = s.len();
+    while i < n {
+        v.push(s[i]);
+        i = i + 1;
+    }
+    return v;
+}
+
+test "subseq" {
+    const nb: vec.Vec(u8) = b("abc");
+    const nbs: []u8 = nb.as_slice();
+    const h1: vec.Vec(u8) = b("a_b_c");
+    const h1s: []u8 = h1.as_slice();
+    a.assert(fz.is_subseq(nbs, h1s, fz.CaseFold.Sensitive));
+    const h2: vec.Vec(u8) = b("ab");
+    const h2s: []u8 = h2.as_slice();
+    a.assert(!fz.is_subseq(nbs, h2s, fz.CaseFold.Sensitive));
+}
+
+test "fold" {
+    const nb: vec.Vec(u8) = b("ABC");
+    const nbs: []u8 = nb.as_slice();
+    const hb: vec.Vec(u8) = b("xaxbxc");
+    const hbs: []u8 = hb.as_slice();
+    // Folded, "ABC" is a subsequence of "xaxbxc"; sensitive, it is not.
+    a.assert(fz.is_subseq(nbs, hbs, fz.CaseFold.Fold));
+    a.assert(!fz.is_subseq(nbs, hbs, fz.CaseFold.Sensitive));
+}
+
+test "score_contiguous" {
+    const m: fz.Matcher = fz.Matcher.new(fz.CaseMode.Sensitive);
+    const nb: vec.Vec(u8) = b("abc");
+    const nbs: []u8 = nb.as_slice();
+    const hb: vec.Vec(u8) = b("abc");
+    const hbs: []u8 = hb.as_slice();
+    const sc: Option(i64) = m.score_only(nbs, hbs);
+    // a@0 first (16+16), b@1 consecutive (+16+12), c@2 consecutive (+16+12) = 88.
+    a.assert(match sc { Some(v) => { v == 88 }, None => { false } });
+}
+
+test "score_example" {
+    const m: fz.Matcher = fz.Matcher.new(fz.CaseMode.Sensitive);
+    const nb: vec.Vec(u8) = b("abc");
+    const nbs: []u8 = nb.as_slice();
+    const hb: vec.Vec(u8) = b("a_b_c xabc");
+    const hbs: []u8 = hb.as_slice();
+    const sc: Option(i64) = m.score_only(nbs, hbs);
+    // The byte-0-anchored embedding [0,2,4] scores 74 (see module docs).
+    a.assert(match sc { Some(v) => { v == 74 }, None => { false } });
+}
+
+test "match_indices" {
+    const m: fz.Matcher = fz.Matcher.new(fz.CaseMode.Sensitive);
+    const nb: vec.Vec(u8) = b("ab");
+    const nbs: []u8 = nb.as_slice();
+    const hb: vec.Vec(u8) = b("axbxc");
+    const hbs: []u8 = hb.as_slice();
+    const mm: Option(fz.Match) = m.match_indices(nbs, hbs);
+    match mm {
+        Some(mt) => {
+            a.assert(mt.positions.len() == 2);
+            a.assert(mt.positions.get(0) == 0);
+            a.assert(mt.positions.get(1) == 2);
+        }
+        None => { a.assert(false); }
+    }
+}
+
+test "parse_terms" {
+    const terms: vec.Vec(fq.Term) = fq.parse_terms("foo bar", fq.QueryMode.Fuzzy);
+    a.assert(terms.len() == 2);
+    const terms2: vec.Vec(fq.Term) = fq.parse_terms("^pre", fq.QueryMode.Fuzzy);
+    a.assert(terms2.len() == 1);
+    const t0: Option(ref(fq.Term)) = terms2.at(0);
+    match t0 { Some(t) => { a.assert(t.kind == fq.TermKind.Prefix); } None => { a.assert(false); } }
+}
+
+test "anchored_prefix" {
+    const sc: Option(i64) = fz.anchored("foo", "foobar", fz.CaseMode.Sensitive, fz.Anchor.Prefix);
+    var ok1: bool = false;
+    match sc { Some(_) => { ok1 = true; } None => { ok1 = false; } }
+    a.assert(ok1);
+    const sc2: Option(i64) = fz.anchored("bar", "foobar", fz.CaseMode.Sensitive, fz.Anchor.Prefix);
+    var ok2: bool = true;
+    match sc2 { Some(_) => { ok2 = false; } None => { ok2 = true; } }
+    a.assert(ok2);
+}
+
+test "rank_lines" {
+    var lines: vec.Vec(str) = vec.Vec(str).new();
+    lines.push("foobar");
+    lines.push("zzz");
+    const lbs: []str = lines.as_slice();
+    const m: fz.Matcher = fz.Matcher.new(fz.CaseMode.Sensitive);
+    const ranked: vec.Vec(fz.Ranked) = m.rank_lines("fb", lbs, 0, fq.QueryMode.Fuzzy);
+    a.assert(ranked.len() == 1);
+    a.assert(ranked.get(0).index == 0);
+}

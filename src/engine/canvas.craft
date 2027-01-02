@@ -1,0 +1,182 @@
+// canvas.craft — visible-rect queries and clipped canvas paint helpers for
+// the tui engine.
+//
+// Port of the upstream tui/canvas (81 lines). NOTE: the task brief
+// named this file `engine/canvas` (upstream); upstream it is `tui/canvas` (upstream)
+// — a sibling of `engine/surface` (upstream), not a member of the engine namespace.
+// Everything it reads (`active_canvas_range`, `node_bounds`) lives in the P5.5
+// `surface.craft`, so it lands here as a sibling engine module.
+//
+// The layer is thin by design. A "canvas" here is a *declared* canvas — a
+// `Decl.canvases` slot naming a node — not an immediate-mode drawing surface:
+// every query resolves a declared slot (by `Id` or by `tag`) to its grid-space
+// visible inner rect through `surface.node_bounds`, and every paint entry
+// brackets the caller's drawing with the grid's clip stack for that rect. The
+// drawing itself belongs to the caller's callback.
+//
+// Port notes (Upstream -> Craft):
+//   * Upstream's by-value `d: tui.engine.Decl` / `l: tui.engine.Laid` params are
+//     `&slab.Decl` / `&slab.Laid`, and Upstream's `mut g: terminal.Grid` is
+//     `^grid.Grid` (Craft has no `mut` value params; P5.4/P5.5 precedent).
+//   * Upstream's `slot.node.to_u64()` is `slot.node as u64` — the ported
+//     `CanvasSlot.node` is already a `u32`.
+//   * Upstream's `vis.is_empty()` is `area.Area.is_empty(vis)`.
+//   * **The callback params are protocols, not closures.** Upstream's
+//     `(ui.tokens.Area, mut terminal.Grid) -> ()` and
+//     `(tui.engine.CanvasSlot, ui.tokens.Area, mut terminal.Grid) -> ()`
+//     arguments have no direct Craft equivalent here, so each paint entry
+//     takes its visitor through the required protocol: `CanvasPainter` for
+//     `paint_canvas`, `CanvasWalker` for `paint_each_canvas`. Implementors
+//     pass `ref(Self)` — the same shape as the `RichMeasurer` protocol seam
+//     in packages/tokens/src/rich_text.craft.
+//   * Upstream's `defer { terminal.pop_clip(mut g) }` is an explicit
+//     `g.pop_clip()` after the visitor call: neither entry returns between
+//     push and pop, so the clip stack stays balanced without `defer`.
+//   * Upstream's `@inline` has no Craft counterpart.
+//   * NOT wired into lib.craft — engine-internal, consumed by path like
+//     packed/slab/metrics/flex/measure/place/scratch/text/widgets/raster/
+//     surface.
+
+use nid = include(../id.craft);
+use area = include(../../tokens/src/area.craft);
+use grid = include(../../terminal/src/grid.craft);
+use slab = include(./slab.craft);
+use surface = include(./surface.craft);
+
+// ---- drawing visitors --------------------------------------------------------------------
+
+/// Clipped-draw visitor for `paint_canvas` (Upstream's `(ui.tokens.Area, mut
+/// terminal.Grid) -> ()`): the canvas's translated visible inner rect plus the
+/// grid that rect was pushed onto as a clip.
+pub protocol CanvasPainter(V: type) {
+    fn paint_clipped(self: ref(V), rect: area.Area, g: ^grid.Grid);
+}
+
+/// Per-canvas visitor for `paint_each_canvas` (Upstream's `(tui.engine.CanvasSlot,
+/// ui.tokens.Area, mut terminal.Grid) -> ()`).
+pub protocol CanvasWalker(V: type) {
+    fn walk_canvas(self: ref(V), slot: slab.CanvasSlot, rect: area.Area, g: ^grid.Grid);
+}
+
+// ---- visible-rect queries ---------------------------------------------------------------
+
+/// Returns the visible grid rectangle of `node` after scroll offsets and
+/// ancestor clips (the third component of `surface.node_bounds`). Upstream:
+/// `node_visible_rect`.
+pub fn node_visible_rect(d: &slab.Decl, l: &slab.Laid, node: u64) -> area.Area {
+    const nb: (i64, i64, area.Area, area.Area) = surface.node_bounds(d, l, node);
+    return nb.2;
+}
+
+/// Returns the translated, clipped visible inner area of the canvas whose id
+/// is `target`, or `None` when it is absent, filtered out of the active layer
+/// pass, or scrolled/clipped out of view. Upstream: `canvas_area`.
+pub fn canvas_area(d: &slab.Decl, l: &slab.Laid, target: nid.Id) -> Option(area.Area) {
+    const rng: (u64, u64) = surface.active_canvas_range(d);
+    var i: u64 = rng.0;
+    while i < rng.1 {
+        const slot: slab.CanvasSlot = d.canvases.get(i as usize);
+        if slot.id == target {
+            const nb: (i64, i64, area.Area, area.Area) =
+                surface.node_bounds(d, l, slot.node as u64);
+            if !area.Area.is_empty(nb.3) {
+                return Option.Some(nb.3);
+            }
+            return Option.None;
+        }
+        i = i + 1;
+    }
+    return Option.None;
+}
+
+/// Returns the translated, clipped visible inner area of the first active
+/// canvas carrying `tag`, or `None` when it is absent, filtered out of the
+/// active layer pass, or scrolled/clipped out of view. Upstream:
+/// `canvas_area_by_tag`.
+pub fn canvas_area_by_tag(d: &slab.Decl, l: &slab.Laid, tag: u32) -> Option(area.Area) {
+    const rng: (u64, u64) = surface.active_canvas_range(d);
+    var i: u64 = rng.0;
+    while i < rng.1 {
+        const slot: slab.CanvasSlot = d.canvases.get(i as usize);
+        if slot.tag == tag {
+            const nb: (i64, i64, area.Area, area.Area) =
+                surface.node_bounds(d, l, slot.node as u64);
+            if !area.Area.is_empty(nb.3) {
+                return Option.Some(nb.3);
+            }
+            return Option.None;
+        }
+        i = i + 1;
+    }
+    return Option.None;
+}
+
+/// Returns the translated (possibly negative) inner origin `(x, y)` of
+/// `target` in grid space — useful when a canvas is partially scrolled past
+/// the top or left edge of its clip. Upstream: `canvas_origin`.
+pub fn canvas_origin(d: &slab.Decl, l: &slab.Laid, target: nid.Id) -> Option((i64, i64)) {
+    const rng: (u64, u64) = surface.active_canvas_range(d);
+    var i: u64 = rng.0;
+    while i < rng.1 {
+        const slot: slab.CanvasSlot = d.canvases.get(i as usize);
+        if slot.id == target && slot.node as u64 < l.in_x.len() as u64 {
+            const nb: (i64, i64, area.Area, area.Area) = surface.node_bounds(d, l, slot.node as u64);
+            return Option.Some((nb.0, nb.1));
+        }
+        i = i + 1;
+    }
+    return Option.None;
+}
+
+// ---- clipped paint helpers ---------------------------------------------------------------
+
+/// Invokes the visitor for canvas `target` when it is visible, bracketing the
+/// grid with its translated visible inner rect as a clip. Upstream: `paint_canvas`.
+pub fn paint_canvas(
+    V: type,
+    d: &slab.Decl,
+    l: &slab.Laid,
+    target: nid.Id,
+    g: ^grid.Grid,
+    v: ref(V),
+) where
+    CanvasPainter(V)
+{
+    const found: Option(area.Area) = canvas_area(d, l, target);
+    match found {
+        Some(rect) => {
+            g.push_clip(rect);
+            // `^g` re-borrows: `g` is used again right after the visitor call.
+            v.paint_clipped(rect, ^g);
+            g.pop_clip();
+        }
+        None => {}
+    }
+}
+
+/// Invokes the visitor once for each active, visible declared canvas,
+/// bracketing each call with a clip for that canvas's translated visible
+/// inner area. Upstream: `paint_each_canvas`.
+pub fn paint_each_canvas(
+    V: type,
+    d: &slab.Decl,
+    l: &slab.Laid,
+    g: ^grid.Grid,
+    v: ref(V),
+) where
+    CanvasWalker(V)
+{
+    const rng: (u64, u64) = surface.active_canvas_range(d);
+    var i: u64 = rng.0;
+    while i < rng.1 {
+        const slot: slab.CanvasSlot = d.canvases.get(i as usize);
+        const nb: (i64, i64, area.Area, area.Area) = surface.node_bounds(d, l, slot.node as u64);
+        const rect: area.Area = nb.3;
+        if !area.Area.is_empty(rect) {
+            g.push_clip(rect);
+            v.walk_canvas(slot, rect, ^g);
+            g.pop_clip();
+        }
+        i = i + 1;
+    }
+}

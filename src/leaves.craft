@@ -1,0 +1,633 @@
+// leaves.craft — Phase-8 leaf emitters and event attachment (task P8.3).
+//
+// Port of the upstream tui/leaves (360 lines): the emitters that sit on
+// top of the P8.1/P8.2 `View<Msg>` builder in src/view.craft.
+//
+//   * `text`, `text_with_suffix`, `text_untrusted` — plain, suffixed, and
+//     hazard-stripped text leaves;
+//   * `span`, `link_span` — one styled slice of an open `RichText` leaf,
+//     optionally OSC 8 hyperlinked;
+//   * `spacer`, `divider` — empty gaps and 1-cell rules;
+//   * `button`, `badge`, `progress` — the interactive/compact leaves;
+//   * `canvas`, `input_box`, `input_span` — escape-hatch painting and text
+//     input with staged rich spans.
+//
+// Event attachment (`on_click`, `on_hover`, `on_backdrop_click`) rounds out the
+// set: Upstream spells those `View.on_click(v, msg)` methods; Craft cannot add a
+// method to a type declared in another module, so they are free functions here
+// taking the builder as their second argument.
+//
+// The public API is the same set Upstream exposes; only the spelling differs (see
+// the deviations note in examples/tui/PORT-PLAN.md, P8.3).
+
+use color = include(../tokens/src/cell_bits.craft);
+use nid = include(./id.craft);
+use sty = include(./style.craft);
+use view = include(./view.craft);
+use slab = include(./engine/slab.craft);
+use packed = include(./engine/packed.craft);
+use san = include(../terminal/src/sanitize.craft);
+
+// ---- default option values ---------------------------------------------------------
+//
+// Upstream writes `View.text(v, s)` and lets the parameter default to
+// `TextOptions {}`; Craft has no default parameter values, so each option struct
+// gets an explicit constructor here reproducing Upstream's field defaults.
+
+/// Default `TextOptions`: default ink, hug sizing, no wrap, right cut, start
+/// alignment, no emphasis flags.
+pub fn text_options() -> sty.TextOptions {
+    return sty.TextOptions {
+        foreground: color.PackedColor.default(),
+        background: color.PackedColor.default(),
+        width: sty.Sizing.Hug,
+        height: sty.Sizing.Hug,
+        attributes: 0,
+        cut: sty.Cut.Right,
+        align: sty.TextAlign.Start,
+        bold: false,
+        dim: false,
+        italic: false,
+        underline: false,
+        reverse: false,
+        strike: false,
+        wrap: false,
+    };
+}
+
+/// Default `DividerOptions`: a `Single` horizontal rule with no ink.
+pub fn divider_options() -> sty.DividerOptions {
+    return sty.DividerOptions {
+        foreground: color.PackedColor.default(),
+        background: color.PackedColor.default(),
+        attributes: 0,
+        border: sty.Border.Single,
+        axis: sty.Axis.Horizontal,
+    };
+}
+
+/// Default `ButtonOptions`: no border, hug width, secondary emphasis.
+pub fn button_options() -> sty.ButtonOptions {
+    return sty.ButtonOptions {
+        foreground: color.PackedColor.default(),
+        background: color.PackedColor.default(),
+        border_color: color.PackedColor.default(),
+        padding: sty.Insets.x(1),
+        width: sty.Sizing.Hug,
+        attributes: 0,
+        border: sty.Border.None,
+        bold: false,
+        dim: false,
+        italic: false,
+        underline: false,
+        reverse: false,
+        strike: false,
+        emphasis: sty.Emphasis.Secondary,
+        disabled: false,
+    };
+}
+
+/// Default `ProgressOptions`: fills the available width.
+pub fn progress_options() -> sty.ProgressOptions {
+    return sty.ProgressOptions {
+        foreground: color.PackedColor.default(),
+        background: color.PackedColor.default(),
+        track_color: color.PackedColor.default(),
+        width: sty.Sizing.Fill,
+        attributes: 0,
+        permille: 0,
+    };
+}
+
+/// Default `CanvasOptions`: fills the available area, not focusable.
+pub fn canvas_options() -> sty.CanvasOptions {
+    return sty.CanvasOptions {
+        background: color.PackedColor.default(),
+        tag: 0,
+        width: sty.Sizing.Fill,
+        height: sty.Sizing.Fill,
+        focusable: false,
+    };
+}
+
+/// Default `InputOptions`: fills the width, hugs one row, no border.
+pub fn input_options() -> sty.InputOptions {
+    return sty.InputOptions {
+        foreground: color.PackedColor.default(),
+        background: color.PackedColor.default(),
+        border_color: color.PackedColor.default(),
+        placeholder_color: color.PackedColor.default(),
+        padding: sty.Insets.zero(),
+        cursor_col: 0,
+        cursor_row: 0,
+        scroll_x: 0,
+        scroll_y: 0,
+        width: sty.Sizing.Fill,
+        height: sty.Sizing.Hug,
+        attributes: 0,
+        border: sty.Border.None,
+        bold: false,
+        dim: false,
+        italic: false,
+        underline: false,
+        reverse: false,
+        strike: false,
+        multiline: false,
+        is_placeholder: false,
+        disabled: false,
+    };
+}
+
+// ---- leaf node spec ---------------------------------------------------------------
+
+/// The per-node fields a leaf emitter sets.
+///
+/// Upstream passes a `NodeSpec` with per-field defaults to its private
+/// `view_push_node`; Craft structs have no field defaults, so `leaf_spec()`
+/// mints the all-defaults value and each emitter mutates the fields it cares
+/// about (the CONVENTIONS.md pattern). `min_w`, `max_w`, `span_off` and
+/// `span_len` are absent because no leaf sets them: `view_push_node` already
+/// pushes their defaults.
+pub struct LeafSpec {
+    pub kind: slab.NodeKind,
+    pub id: nid.Id,
+    pub style: packed.TuiStyle,
+    pub w: sty.Sizing,
+    pub h: sty.Sizing,
+    pub text_off: u32,
+    pub text_len: u32,
+    pub aux_color: u32,
+    pub slot: u32,
+    pub msg_idx: i32,
+    pub pad_sides: u32,
+    pub ff0: u8,
+}
+
+/// An all-defaults `LeafSpec` (Upstream's `NodeSpec` field defaults).
+pub fn leaf_spec() -> LeafSpec {
+    return LeafSpec {
+        kind: slab.NodeKind.Text,
+        id: nid.Id.none(),
+        style: packed.TuiStyle.zero(),
+        w: sty.Sizing.Hug,
+        h: sty.Sizing.Hug,
+        text_off: 0,
+        text_len: 0,
+        aux_color: 0,
+        slot: 0,
+        msg_idx: slab.NO_MSG,
+        pad_sides: 0,
+        ff0: 0,
+    };
+}
+
+/// Appends one leaf node under the innermost open container and applies `spec`.
+///
+/// `view_push_node` already pushed the tree links and the per-node defaults
+/// (plus the focused/hovered focus bits), so this only overwrites the columns a
+/// leaf emitter cares about and ORs `spec.ff0` into the focus flags.
+pub fn push_leaf(M: type, v: ^view.View(M), spec: LeafSpec) -> u32 {
+    const idx: u32 = view.view_push_node(M, v, spec.kind, spec.id);
+    const n: usize = idx as usize;
+    v.decl.style.set(n, spec.style);
+    v.decl.w.set(n, spec.w);
+    v.decl.h.set(n, spec.h);
+    v.decl.text_off.set(n, spec.text_off);
+    v.decl.text_len.set(n, spec.text_len);
+    v.decl.aux_color.set(n, spec.aux_color);
+    v.decl.slot.set(n, spec.slot);
+    v.decl.msg_idx.set(n, spec.msg_idx);
+    v.decl.pad_sides.set(n, spec.pad_sides);
+    const base: u8 = v.decl.focus_flags.get(n);
+    v.decl.focus_flags.set(n, base | spec.ff0);
+    return idx;
+}
+
+// ---- text leaves ---------------------------------------------------------------------
+
+/// Emits a plain text leaf.
+pub fn text(M: type, v: ^view.View(M), s: str, options: sty.TextOptions) {
+    const tl: (u32, u32) = view.view_push_text(M, v, s);
+    view.view_push_text_node(M, v, tl.0, tl.1, options);
+}
+
+/// Emits a plain text leaf from `s` immediately followed by `suffix`, both in
+/// one contiguous `Decl.text` range, so callers never concatenate.
+pub fn text_with_suffix(
+    M: type,
+    v: ^view.View(M),
+    s: str,
+    suffix: str,
+    options: sty.TextOptions,
+) {
+    const off: usize = v.decl.text.len();
+    v.decl.text.push_str(s);
+    v.decl.text.push_str(suffix);
+    const len: u32 = (v.decl.text.len() - off) as u32;
+    const _node: u32 = view.view_push_text_node(M, v, off as u32, len, options);
+}
+
+/// Emits text that may come from an untrusted source: terminal escape
+/// sequences and C0/C1/BiDi hazards are stripped first (`has_term_hazard`
+/// short-circuits the clean case, so the common path allocates nothing).
+pub fn text_untrusted(M: type, v: ^view.View(M), s: str, options: sty.TextOptions) {
+    if !san.has_term_hazard(s) {
+        text(M, v, s, options);
+        return;
+    }
+    v.sanitize_buf.clear();
+    san.push_sanitized(^v.sanitize_buf, s, true);
+    const off: usize = v.decl.text.len();
+    v.decl.text.push_str(v.sanitize_buf.as_str());
+    const len: u32 = (v.decl.text.len() - off) as u32;
+    v.sanitize_buf.clear();
+    const _kept: u32 = view.view_push_text_node(M, v, off as u32, len, options);
+}
+
+// ---- rich text spans ------------------------------------------------------------------
+
+/// Appends one styled span to the currently open `RichText` leaf.
+///
+/// Upstream proves "a `RichText` leaf is open" with `require_rich_ok`. Craft has
+/// no proof to discharge here, so a span emitted outside an open `RichText`
+/// leaf is ignored (the builder is left untouched) instead of trapping — the
+/// P8.1 rule of reporting a rejected call rather than corrupting state.
+pub fn span(M: type, v: ^view.View(M), s: str, style: sty.Style) {
+    if v.active_rich == slab.NO_NODE {
+        return;
+    }
+    const tl: (u32, u32) = view.view_push_text(M, v, s);
+    v.decl.spans.push(slab.RichSpan {
+        off: tl.0,
+        len: tl.1,
+        fg: style.foreground.raw,
+        bg: style.background.raw,
+    });
+    v.decl.span_attr.push(sty.Style.resolved_attributes(style));
+}
+
+/// Appends one styled span carrying an OSC 8 hyperlink `url`.
+///
+/// An empty `url` (or one that terminal sanitization would strip to empty)
+/// leaves the span unlinked and never touches the link arena.
+pub fn link_span(
+    M: type,
+    v: ^view.View(M),
+    s: str,
+    url: str,
+    style: sty.Style,
+) {
+    if v.active_rich == slab.NO_NODE {
+        return;
+    }
+    const span_idx: u32 = v.decl.spans.len() as u32;
+    span(M, v, s, style);
+    if url.len() == 0 {
+        return;
+    }
+    const off: usize = v.decl.link_text.len();
+    v.decl.link_text.push_str(url);
+    const len: u32 = (v.decl.link_text.len() - off) as u32;
+    v.decl.span_links.push(slab.SpanLink {
+        span: span_idx,
+        off: off as u32,
+        len: len,
+    });
+}
+
+// ---- fixed-shape leaves ---------------------------------------------------------------
+
+/// Declares an empty flexible or fixed spacer.
+pub fn spacer(M: type, v: ^view.View(M), width: sty.Sizing, height: sty.Sizing) {
+    var spec: LeafSpec = leaf_spec();
+    spec.kind = slab.NodeKind.Spacer;
+    spec.w = width;
+    spec.h = height;
+    const _node: u32 = push_leaf(M, v, spec);
+}
+
+/// Declares a horizontal or vertical 1-cell divider line.
+pub fn divider(M: type, v: ^view.View(M), options: sty.DividerOptions) {
+    var st: packed.TuiStyle = packed.TuiStyle.zero();
+    st.fg = options.foreground.raw;
+    st.bg = options.background.raw;
+    st.attr = options.attributes;
+    st.border = packed.pack_border(options.border);
+    const vertical: bool = options.axis == sty.Axis.Vertical;
+    var spec: LeafSpec = leaf_spec();
+    if vertical {
+        spec.kind = slab.NodeKind.DividerV;
+        spec.w = sty.Sizing.Fixed(1);
+        spec.h = sty.Sizing.Fill;
+    } else {
+        spec.kind = slab.NodeKind.Divider;
+        spec.w = sty.Sizing.Fill;
+        spec.h = sty.Sizing.Fixed(1);
+    }
+    spec.style = st;
+    push_leaf(M, v, spec);
+}
+
+// ---- widget leaves --------------------------------------------------------------------
+
+/// A focusable, clickable button dispatching `on_press` when activated.
+///
+/// Matches Upstream's `View.button`: an enabled button pushes `on_press` onto
+/// `View.msgs` and records the pre-push index in `Decl.msg_idx`, so the stored
+/// index always resolves into the message table (a disabled button stores
+/// `NO_MSG` and pushes nothing).
+pub fn button(
+    M: type,
+    v: ^view.View(M),
+    key: str,
+    label: str,
+    on_press: M,
+    options: sty.ButtonOptions,
+) {
+    const id: nid.Id = nid.Id.child(view.cur_scope_id(M, v), key);
+    const tl: (u32, u32) = view.view_push_text(M, v, label);
+    var msg_i: i32 = slab.NO_MSG;
+    if !options.disabled {
+        // Upstream's `View.button` does `v.msgs.push(move on_press)` and records
+        // the pre-push index; without the push the recorded `msg_idx` would
+        // point past the end of `View.msgs`.
+        msg_i = v.msgs.len() as i32;
+        v.msgs.push(on_press);
+    }
+    var st: packed.TuiStyle = packed.TuiStyle.zero();
+    st.fg = options.foreground.raw;
+    st.bg = options.background.raw;
+    st.attr = sty.ButtonOptions.resolved_attributes(options);
+    st.border = packed.pack_border(options.border);
+    var ff: u8 = slab.FOCUS_CAN;
+    if options.disabled {
+        ff = ff | slab.FOCUS_DISABLED;
+    }
+    if options.emphasis == sty.Emphasis.Primary {
+        ff = ff | slab.FOCUS_PRIMARY;
+    }
+    const bi: sty.Insets = sty.Border.insets(options.border);
+    const rows: u16 = 1 + bi.top as u16 + bi.bottom as u16
+        + options.padding.top as u16 + options.padding.bottom as u16;
+    var spec: LeafSpec = leaf_spec();
+    spec.kind = slab.NodeKind.Button;
+    spec.id = id;
+    spec.style = st;
+    spec.w = options.width;
+    spec.h = sty.Sizing.Fixed(rows);
+    spec.text_off = tl.0;
+    spec.text_len = tl.1;
+    spec.aux_color = options.border_color.raw;
+    spec.pad_sides = packed.pack_insets(options.padding);
+    spec.msg_idx = msg_i;
+    spec.ff0 = ff;
+    push_leaf(M, v, spec);
+}
+
+/// Declares a compact inline badge/pill (`label` with 1-cell horizontal
+/// padding when the style carries a background).
+pub fn badge(M: type, v: ^view.View(M), label: str, style: sty.Style) {
+    const tl: (u32, u32) = view.view_push_text(M, v, label);
+    var st: packed.TuiStyle = packed.TuiStyle.zero();
+    st.fg = style.foreground.raw;
+    st.bg = style.background.raw;
+    st.attr = sty.Style.resolved_attributes(style);
+    var pad: sty.Insets = sty.Insets.zero();
+    if !style.background.is_default() {
+        pad = sty.Insets.x(1);
+    }
+    var spec: LeafSpec = leaf_spec();
+    spec.kind = slab.NodeKind.Badge;
+    spec.style = st;
+    spec.w = sty.Sizing.Hug;
+    spec.h = sty.Sizing.Fixed(1);
+    spec.text_off = tl.0;
+    spec.text_len = tl.1;
+    spec.pad_sides = packed.pack_insets(pad);
+    const node: u32 = push_leaf(M, v, spec);
+    v.decl.min_h.set(node as usize, 1);
+    v.decl.max_h.set(node as usize, 1);
+}
+
+/// Declares a 1-row progress bar; `options.permille` is clamped to `0..=1000`.
+pub fn progress(M: type, v: ^view.View(M), options: sty.ProgressOptions) {
+    var pm: u32 = options.permille as u32;
+    if pm > 1000 {
+        pm = 1000;
+    }
+    var st: packed.TuiStyle = packed.TuiStyle.zero();
+    st.fg = options.foreground.raw;
+    st.bg = options.background.raw;
+    st.attr = options.attributes;
+    var spec: LeafSpec = leaf_spec();
+    spec.kind = slab.NodeKind.Progress;
+    spec.style = st;
+    spec.w = options.width;
+    spec.h = sty.Sizing.Fixed(1);
+    spec.aux_color = options.track_color.raw;
+    spec.slot = pm;
+    const node: u32 = push_leaf(M, v, spec);
+    v.decl.min_h.set(node as usize, 1);
+    v.decl.max_h.set(node as usize, 1);
+}
+
+/// Resolves a canvas slot: the caller paints into it after layout.
+pub fn canvas(M: type, v: ^view.View(M), key: str, options: sty.CanvasOptions) -> u32 {
+    const id: nid.Id = nid.Id.child(view.cur_scope_id(M, v), key);
+    const cs: u32 = v.decl.canvases.len() as u32;
+    var st: packed.TuiStyle = packed.TuiStyle.zero();
+    st.bg = options.background.raw;
+    st.flags = packed.SFLAG_CLIP;
+    var ff: u8 = 0;
+    if options.focusable {
+        ff = slab.FOCUS_CAN;
+    }
+    var spec: LeafSpec = leaf_spec();
+    spec.kind = slab.NodeKind.Canvas;
+    spec.id = id;
+    spec.style = st;
+    spec.w = options.width;
+    spec.h = options.height;
+    spec.slot = cs;
+    spec.ff0 = ff;
+    const node: u32 = push_leaf(M, v, spec);
+    v.decl.canvases.push(slab.CanvasSlot { id: id, node: node, tag: options.tag });
+    return node;
+}
+
+/// Declares a text input box showing `display_text` (or the placeholder when
+/// `options.is_placeholder`); the caller reads `View.last_id()` for its `Id`.
+pub fn input_box(
+    M: type,
+    v: ^view.View(M),
+    key: str,
+    display_text: str,
+    options: sty.InputOptions,
+) -> u32 {
+    const id: nid.Id = nid.Id.child(view.cur_scope_id(M, v), key);
+    const tl: (u32, u32) = view.view_push_text(M, v, display_text);
+    const slot: u32 = v.decl.inputs.len() as u32;
+    var fg: color.PackedColor = options.foreground;
+    if options.is_placeholder {
+        fg = options.placeholder_color;
+    }
+    var st: packed.TuiStyle = packed.TuiStyle.zero();
+    st.fg = fg.raw;
+    st.bg = options.background.raw;
+    st.attr = sty.InputOptions.resolved_attributes(options);
+    st.border = packed.pack_border(options.border);
+    st.flags = packed.SFLAG_CLIP;
+    var ff: u8 = slab.FOCUS_CAN;
+    if options.disabled {
+        ff = ff | slab.FOCUS_DISABLED;
+    }
+    var spec: LeafSpec = leaf_spec();
+    spec.kind = slab.NodeKind.Input;
+    spec.id = id;
+    spec.style = st;
+    spec.w = options.width;
+    spec.h = options.height;
+    spec.text_off = tl.0;
+    spec.text_len = tl.1;
+    spec.aux_color = options.border_color.raw;
+    spec.slot = slot;
+    spec.pad_sides = packed.pack_insets(options.padding);
+    spec.ff0 = ff;
+    const node: u32 = push_leaf(M, v, spec);
+    view.view_flush_input_spans(M, v);
+    v.decl.inputs.push(slab.InputSlot {
+        id: id,
+        node: node,
+        cursor_col: options.cursor_col,
+        cursor_row: options.cursor_row,
+        scroll_x: options.scroll_x,
+        scroll_y: options.scroll_y,
+        multiline: options.multiline,
+        is_placeholder: options.is_placeholder,
+    });
+    v.last_input_slot = slot as i32;
+    return node;
+}
+
+/// Attaches a styled byte range (relative to the input display text) to the
+/// most recently declared `Input` node. Ranges are staged and flushed by the
+/// next `input_box` or `finish_build`.
+pub fn input_span(
+    M: type,
+    v: ^view.View(M),
+    byte_off: u32,
+    byte_len: u32,
+    style: sty.Style,
+) {
+    if v.last_input_slot < 0 || v.active_rich != slab.NO_NODE || byte_len == 0 {
+        return;
+    }
+    const slot: usize = v.last_input_slot as usize;
+    if slot >= v.decl.inputs.len() {
+        return;
+    }
+    const ni: usize = v.decl.inputs.get(slot).node as usize;
+    if ni >= v.decl.kind.len() || v.decl.kind.get(ni) != slab.NodeKind.Input {
+        return;
+    }
+    const tlen: u32 = v.decl.text_len.get(ni);
+    if byte_off >= tlen {
+        return;
+    }
+    const rem: u32 = tlen - byte_off;
+    var clamped: u32 = byte_len;
+    if byte_len > rem {
+        clamped = rem;
+    }
+    const sp_len: usize = v.decl.spans.len();
+    const pend_len: usize = v.pending_input_spans.len();
+    if sp_len >= 4294967295 || pend_len >= 4294967295 - sp_len {
+        return;
+    }
+    if v.pending_spans_ordered {
+        const off64: u64 = byte_off as u64;
+        if clamped == 0 || (pend_len > 0 && off64 < v.pending_spans_prev_end) {
+            v.pending_spans_ordered = false;
+        } else {
+            v.pending_spans_prev_end = off64 + (clamped as u64);
+        }
+    }
+    v.pending_input_spans.push(slab.RichSpan {
+        off: byte_off,
+        len: clamped,
+        fg: style.foreground.raw,
+        bg: style.background.raw,
+    });
+    v.pending_input_attrs.push(sty.Style.resolved_attributes(style));
+}
+
+// ---- event attachment -------------------------------------------------------------------
+
+/// Attaches a click/press message to the most recently declared (or closed)
+/// node. `on_click` records it in `Decl.msg_idx`.
+pub fn on_click(M: type, v: ^view.View(M), msg: M) {
+    if v.last_node != slab.NO_NODE {
+        const mi: i32 = v.msgs.len() as i32;
+        v.msgs.push(msg);
+        v.decl.msg_idx.set(v.last_node as usize, mi);
+    }
+}
+
+/// Attaches a hover-enter message to the most recently declared (or closed)
+/// node. Works both right inside a container body and immediately after the
+/// container closes; recorded in `Decl.hover_msg_idx`.
+pub fn on_hover(M: type, v: ^view.View(M), msg: M) {
+    if v.last_node != slab.NO_NODE {
+        const mi: i32 = v.msgs.len() as i32;
+        v.msgs.push(msg);
+        v.decl.hover_msg_idx.set(v.last_node as usize, mi);
+    }
+}
+
+/// Attaches a message dispatched when clicking outside an `Overlay`'s backdrop.
+///
+/// Works inside `overlay(...)` (or right after `open_overlay`) and immediately
+/// after `overlay(...)` closes; a call anywhere else is a no-op, matching
+/// `on_click` and `on_hover`.
+pub fn on_backdrop_click(M: type, v: ^view.View(M), msg: M) {
+    const n_ov: usize = v.decl.overlays.len();
+    if n_ov == 0 {
+        return;
+    }
+    var target: usize = n_ov;
+    if v.last_node != slab.NO_NODE && v.last_node < v.decl.kind.len() as u32 {
+        if v.decl.kind.get(v.last_node as usize) == slab.NodeKind.Overlay {
+            const si: u32 = v.decl.slot.get(v.last_node as usize);
+            if si as usize < n_ov {
+                target = si as usize;
+            }
+        }
+    }
+    if target == n_ov {
+        var i: usize = v.open.len();
+        while i > 0 {
+            i = i - 1;
+            const node: u32 = v.open.get(i);
+            if node as usize < v.decl.kind.len()
+                && v.decl.kind.get(node as usize) == slab.NodeKind.Overlay
+            {
+                const slot: u32 = v.decl.slot.get(node as usize);
+                if slot as usize < n_ov {
+                    target = slot as usize;
+                    break;
+                }
+            }
+        }
+    }
+    if target == n_ov {
+        return;
+    }
+    // Upstream pushes the message before recording its index (the upstream leaves
+    // `on_backdrop_click`); the port had dropped the push, leaving
+    // `backdrop_msg_idx` one past the end of the message table.
+    const mi: i32 = v.msgs.len() as i32;
+    v.msgs.push(msg);
+    var ov: slab.OverlaySlot = v.decl.overlays.get(target);
+    ov.backdrop_msg_idx = mi;
+    v.decl.overlays.set(target, ov);
+}

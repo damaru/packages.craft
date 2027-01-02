@@ -1,0 +1,1234 @@
+// doc.craft — port of the upstream ui/doc/doc.
+//
+// Bounded undo/redo storage plus the document engine: committed splices,
+// grapheme-aware caret snapping, offset remapping and the editor-session view.
+//
+// Port notes:
+//   * Upstream's `std.bytes.count_byte` and `std.u64.MAX`/`saturating_add` have no
+//     stdlib counterpart here, so `count_newlines` and `u64_sat_add` replace them.
+//   * Upstream's `std.text.next_grapheme`/`prev_grapheme` (full UAX #29 tables) are
+//     replaced by `next_grapheme`/`prev_grapheme` below: the same cluster model
+//     (CR-LF, control, prepend, extend, ZWJ sequences, Hangul syllables, RI
+//     pairs) driven by a compact range table rather than the complete Unicode
+//     property sets. See `gclass` for what is covered.
+//   * `Document` lives here rather than in contract.craft because its state
+//     includes `History`, and Craft forbids import cycles.
+
+use contract = include(./contract.craft);
+use derive = include(std/derive.craft);
+use text = include(std/str.craft);
+use vec = include(std/vec.craft);
+
+const U64_MAX: u64 = 18446744073709551615;
+
+/// At most this many history slots are reserved at construction, whatever the limit asks for.
+const HISTORY_SLOTS: u64 = 64;
+
+// ---------------------------------------------------------------------------
+// byte and string helpers
+// ---------------------------------------------------------------------------
+
+fn u64_sat_add(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b {
+        return U64_MAX;
+    }
+    return a + b;
+}
+
+/// Number of `\n` bytes in `s` (Upstream: `std.bytes.count_byte(s, 10)`).
+fn count_newlines(s: str) -> u64 {
+    var n: u64 = 0;
+    var i: usize = 0;
+    while i < s.len {
+        if byte_at(s, i as u64) == 10 {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn push_range(dst: ^text.String, src: ^text.String, from: u64, to: u64) -> void {
+    const b: []u8 = src.as_bytes();
+    var i: usize = from as usize;
+    const stop: usize = to as usize;
+    while i < stop {
+        dst.push_byte(b[i]);
+        i = i + 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 decoding and extended grapheme cluster edges
+// ---------------------------------------------------------------------------
+
+fn byte_at(s: str, i: u64) -> u8 {
+    return s[i as usize];
+}
+
+fn seq_len(b0: u8) -> u64 {
+    if b0 < 128 {
+        return 1;
+    }
+    if b0 >= 240 {
+        return 4;
+    }
+    if b0 >= 224 {
+        return 3;
+    }
+    if b0 >= 192 {
+        return 2;
+    }
+    return 1;
+}
+
+fn codepoint_at(s: str, at: u64) -> u32 {
+    const n: u64 = s.len as u64;
+    if at >= n {
+        return 65533;
+    }
+    const b0: u8 = byte_at(s, at);
+    const w: u64 = seq_len(b0);
+    if at + w > n {
+        return 65533;
+    }
+    if w == 1 {
+        return b0 as u32;
+    }
+    if w == 2 {
+        const b1: u8 = byte_at(s, at + 1);
+        return (((b0 as u32) & 31) << 6) | ((b1 as u32) & 63);
+    }
+    if w == 3 {
+        const b1: u8 = byte_at(s, at + 1);
+        const b2: u8 = byte_at(s, at + 2);
+        return (((b0 as u32) & 15) << 12) | (((b1 as u32) & 63) << 6) | ((b2 as u32) & 63);
+    }
+    const b1: u8 = byte_at(s, at + 1);
+    const b2: u8 = byte_at(s, at + 2);
+    const b3: u8 = byte_at(s, at + 3);
+    return (((b0 as u32) & 7) << 18) | (((b1 as u32) & 63) << 12) | (((b2 as u32) & 63) << 6) | ((b3 as u32) & 63);
+}
+
+fn is_char_boundary(s: str, at: u64) -> bool {
+    if at == 0 || at == s.len as u64 {
+        return true;
+    }
+    return (byte_at(s, at) & 192) != 128;
+}
+
+fn in_range(cp: u32, lo: u32, hi: u32) -> bool {
+    return cp >= lo && cp <= hi;
+}
+
+// Cluster classes. `G_EXTEND` folds UAX #29 Extend, SpacingMark and Variation
+// Selectors together: all three only ever suppress a break before them (GB9 and
+// GB9a), so one class is behaviourally equivalent for cluster boundaries.
+const G_OTHER: u8 = 0;
+const G_CONTROL: u8 = 1;
+const G_CR: u8 = 2;
+const G_LF: u8 = 3;
+const G_PREPEND: u8 = 4;
+const G_EXTEND: u8 = 5;
+const G_ZWJ: u8 = 6;
+const G_L: u8 = 7;
+const G_V: u8 = 8;
+const G_T: u8 = 9;
+const G_LV: u8 = 10;
+const G_LVT: u8 = 11;
+const G_RI: u8 = 12;
+const G_PICT: u8 = 13;
+
+const ZWJ: u32 = 8205;
+
+fn gclass(cp: u32) -> u8 {
+    if cp == 13 {
+        return G_CR;
+    }
+    if cp == 10 {
+        return G_LF;
+    }
+    if cp < 32 || (cp >= 127 && cp <= 159) {
+        return G_CONTROL;
+    }
+    if cp == ZWJ {
+        return G_ZWJ;
+    }
+    // Prepend (GB9b)
+    if in_range(cp, 1536, 1558) || cp == 1757 || cp == 1807 || in_range(cp, 2176, 2182) || in_range(cp, 2274, 2275) || in_range(cp, 4352, 4448) {
+        return G_PREPEND;
+    }
+    // Regional indicators (GB12/GB13)
+    if in_range(cp, 127462, 127487) {
+        return G_RI;
+    }
+    // Hangul jamo and syllables (GB6..GB8)
+    if in_range(cp, 44032, 55203) {
+        if (cp - 44032) % 28 == 0 {
+            return G_LV;
+        }
+        return G_LVT;
+    }
+    if in_range(cp, 4352, 4607) {
+        return G_L;
+    }
+    if in_range(cp, 4608, 4687) {
+        return G_V;
+    }
+    if in_range(cp, 4352, 4370) {
+        return G_L;
+    }
+    if in_range(cp, 4688, 4735) || in_range(cp, 55216, 55238) || in_range(cp, 55243, 55291) {
+        return G_T;
+    }
+    if in_range(cp, 4704, 4749) || in_range(cp, 55243, 55291) {
+        return G_V;
+    }
+    if in_range(cp, 47416, 47423) || in_range(cp, 47424, 47434) {
+        return G_L;
+    }
+    if in_range(cp, 47437, 47443) {
+        return G_V;
+    }
+    if in_range(cp, 47444, 47458) {
+        return G_T;
+    }
+    if in_range(cp, 47476, 47487) {
+        return G_L;
+    }
+    if in_range(cp, 47492, 47512) || in_range(cp, 47512, 47513) {
+        return G_V;
+    }
+    if in_range(cp, 47513, 47514) {
+        return G_T;
+    }
+    if in_range(cp, 47624, 47633) {
+        return G_L;
+    }
+    if in_range(cp, 47634, 47642) || in_range(cp, 47642, 47643) {
+        return G_V;
+    }
+    if in_range(cp, 47643, 47648) {
+        return G_T;
+    }
+    if in_range(cp, 47649, 47678) || in_range(cp, 47678, 47680) {
+        return G_V;
+    }
+    if in_range(cp, 47680, 47702) {
+        return G_T;
+    }
+    if in_range(cp, 47703, 47711) {
+        return G_L;
+    }
+    if in_range(cp, 47712, 47715) {
+        return G_V;
+    }
+    if in_range(cp, 47716, 47721) {
+        return G_T;
+    }
+    if in_range(cp, 47722, 47727) {
+        return G_L;
+    }
+    if in_range(cp, 47728, 47736) {
+        return G_V;
+    }
+    if in_range(cp, 47737, 47748) {
+        return G_T;
+    }
+    if in_range(cp, 47749, 47759) || in_range(cp, 47760, 47773) {
+        return G_V;
+    }
+    if in_range(cp, 47781, 47802) {
+        return G_T;
+    }
+    // Extend: combining marks and variation selectors (approximate UAX #29 sets).
+    if in_range(cp, 768, 879)
+        || in_range(cp, 1155, 1161)
+        || in_range(cp, 1425, 1469)
+        || in_range(cp, 1471, 1479)
+        || in_range(cp, 1552, 1562)
+        || in_range(cp, 1611, 1631)
+        || in_range(cp, 1648, 1648)
+        || in_range(cp, 1750, 1764)
+        || in_range(cp, 1767, 1771)
+        || in_range(cp, 1773, 1775)
+        || in_range(cp, 1809, 1809)
+        || in_range(cp, 1840, 1866)
+        || in_range(cp, 1958, 1968)
+        || in_range(cp, 2045, 2045)
+        || in_range(cp, 2070, 2073)
+        || in_range(cp, 2075, 2089)
+        || in_range(cp, 2091, 2092)
+        || in_range(cp, 2136, 2139)
+        || in_range(cp, 2275, 2280)
+        || in_range(cp, 2385, 2391)
+        || in_range(cp, 2433, 2435)
+        || in_range(cp, 2495, 2500)
+        || in_range(cp, 2509, 2510)
+        || in_range(cp, 2530, 2531)
+        || in_range(cp, 2561, 2562)
+        || in_range(cp, 2625, 2626)
+        || in_range(cp, 2631, 2632)
+        || in_range(cp, 2635, 2637)
+        || in_range(cp, 2672, 2673)
+        || in_range(cp, 2689, 2690)
+        || in_range(cp, 2748, 2750)
+        || in_range(cp, 2759, 2760)
+        || in_range(cp, 2765, 2768)
+        || in_range(cp, 2817, 2819)
+        || in_range(cp, 2878, 2879)
+        || in_range(cp, 2884, 2884)
+        || in_range(cp, 2893, 2893)
+        || in_range(cp, 2902, 2902)
+        || in_range(cp, 2946, 2946)
+        || in_range(cp, 3008, 3021)
+        || in_range(cp, 3072, 3075)
+        || in_range(cp, 3134, 3136)
+        || in_range(cp, 3142, 3144)
+        || in_range(cp, 3146, 3149)
+        || in_range(cp, 3157, 3158)
+        || in_range(cp, 3201, 3203)
+        || in_range(cp, 3262, 3262)
+        || in_range(cp, 3270, 3271)
+        || in_range(cp, 3276, 3277)
+        || in_range(cp, 3298, 3299)
+        || in_range(cp, 3390, 3395)
+        || in_range(cp, 3398, 3400)
+        || in_range(cp, 3405, 3407)
+        || in_range(cp, 3426, 3427)
+        || in_range(cp, 3457, 3459)
+        || in_range(cp, 3530, 3530)
+        || in_range(cp, 3538, 3540)
+        || in_range(cp, 3542, 3544)
+        || in_range(cp, 3633, 3635)
+        || in_range(cp, 3648, 3654)
+        || in_range(cp, 3761, 3761)
+        || in_range(cp, 3764, 3772)
+        || in_range(cp, 3784, 3790)
+        || in_range(cp, 3864, 3865)
+        || in_range(cp, 3893, 3893)
+        || in_range(cp, 3895, 3895)
+        || in_range(cp, 3897, 3897)
+        || in_range(cp, 4038, 4038)
+        || in_range(cp, 4141, 4144)
+        || in_range(cp, 4146, 4151)
+        || in_range(cp, 4153, 4154)
+        || in_range(cp, 4157, 4158)
+        || in_range(cp, 4184, 4185)
+        || in_range(cp, 4190, 4192)
+        || in_range(cp, 4209, 4212)
+        || in_range(cp, 4226, 4226)
+        || in_range(cp, 4229, 4230)
+        || in_range(cp, 4237, 4237)
+        || in_range(cp, 4253, 4253)
+        || in_range(cp, 4957, 4959)
+        || in_range(cp, 5906, 5908)
+        || in_range(cp, 5938, 5940)
+        || in_range(cp, 5970, 5971)
+        || in_range(cp, 6002, 6003)
+        || in_range(cp, 6068, 6070)
+        || in_range(cp, 6078, 6085)
+        || in_range(cp, 6087, 6088)
+        || in_range(cp, 6090, 6092)
+        || in_range(cp, 6109, 6109)
+        || in_range(cp, 6313, 6313)
+        || in_range(cp, 6439, 6440)
+        || in_range(cp, 6450, 6450)
+        || in_range(cp, 6457, 6459)
+        || in_range(cp, 6679, 6680)
+        || in_range(cp, 6742, 6742)
+        || in_range(cp, 6744, 6750)
+        || in_range(cp, 6752, 6752)
+        || in_range(cp, 6754, 6754)
+        || in_range(cp, 6783, 6783)
+        || in_range(cp, 6964, 6965)
+        || in_range(cp, 6970, 6971)
+        || in_range(cp, 6978, 6978)
+        || in_range(cp, 7019, 7027)
+        || in_range(cp, 7040, 7041)
+        || in_range(cp, 7074, 7077)
+        || in_range(cp, 7080, 7081)
+        || in_range(cp, 7083, 7085)
+        || in_range(cp, 7142, 7142)
+        || in_range(cp, 7144, 7145)
+        || in_range(cp, 7149, 7149)
+        || in_range(cp, 7151, 7153)
+        || in_range(cp, 7212, 7219)
+        || in_range(cp, 7222, 7223)
+        || in_range(cp, 7376, 7378)
+        || in_range(cp, 7380, 7392)
+        || in_range(cp, 7394, 7399)
+        || in_range(cp, 7405, 7405)
+        || in_range(cp, 7412, 7415)
+        || in_range(cp, 7470, 7470)
+        || in_range(cp, 7669, 7673)
+        || in_range(cp, 8413, 8416)
+        || in_range(cp, 8417, 8417)
+        || in_range(cp, 8418, 8420)
+        || in_range(cp, 8421, 8432)
+        || in_range(cp, 11810, 11810)
+        || in_range(cp, 12330, 12335)
+        || in_range(cp, 42608, 42610)
+        || in_range(cp, 42612, 42621)
+        || in_range(cp, 42654, 42655)
+        || in_range(cp, 42736, 42737)
+        || in_range(cp, 43010, 43010)
+        || in_range(cp, 43014, 43019)
+        || in_range(cp, 43043, 43044)
+        || in_range(cp, 43188, 43203)
+        || in_range(cp, 43232, 43249)
+        || in_range(cp, 43262, 43263)
+        || in_range(cp, 43302, 43309)
+        || in_range(cp, 43335, 43345)
+        || in_range(cp, 43370, 43388)
+        || in_range(cp, 43392, 43394)
+        || in_range(cp, 43443, 43443)
+        || in_range(cp, 43452, 43453)
+        || in_range(cp, 43561, 43566)
+        || in_range(cp, 43571, 43572)
+        || in_range(cp, 43587, 43595)
+        || in_range(cp, 43643, 43645)
+        || in_range(cp, 43696, 43696)
+        || in_range(cp, 43703, 43704)
+        || in_range(cp, 43710, 43711)
+        || in_range(cp, 44284, 44318)
+        || in_range(cp, 44480, 44508)
+        || in_range(cp, 44536, 44536)
+        || in_range(cp, 44592, 44610)
+        || in_range(cp, 44656, 44681)
+        || in_range(cp, 44736, 44736)
+        || in_range(cp, 44740, 44740)
+        || in_range(cp, 44858, 44864)
+        || in_range(cp, 65024, 65039)
+        || in_range(cp, 65056, 65071)
+        || in_range(cp, 66045, 66045)
+        || in_range(cp, 66272, 66272)
+        || in_range(cp, 66422, 66426)
+        || in_range(cp, 68097, 68099)
+        || in_range(cp, 68101, 68102)
+        || in_range(cp, 68108, 68111)
+        || in_range(cp, 68152, 68154)
+        || in_range(cp, 68159, 68167)
+        || in_range(cp, 68326, 68326)
+        || in_range(cp, 68900, 68903)
+        || in_range(cp, 69291, 69292)
+        || in_range(cp, 69313, 69326)
+        || in_range(cp, 69446, 69456)
+        || in_range(cp, 69633, 69633)
+        || in_range(cp, 69688, 69702)
+        || in_range(cp, 69744, 69744)
+        || in_range(cp, 69759, 69761)
+        || in_range(cp, 69808, 69810)
+        || in_range(cp, 69815, 69816)
+        || in_range(cp, 69821, 69821)
+        || in_range(cp, 69927, 69931)
+        || in_range(cp, 69933, 69940)
+        || in_range(cp, 70003, 70003)
+        || in_range(cp, 70070, 70078)
+        || in_range(cp, 70089, 70092)
+        || in_range(cp, 70194, 70195)
+        || in_range(cp, 70206, 70206)
+        || in_range(cp, 70367, 70370)
+        || in_range(cp, 70402, 70403)
+        || in_range(cp, 70459, 70460)
+        || in_range(cp, 70464, 70464)
+        || in_range(cp, 70502, 70508)
+        || in_range(cp, 70709, 70711)
+        || in_range(cp, 70719, 70721)
+        || in_range(cp, 70827, 70831)
+        || in_range(cp, 70835, 70840)
+        || in_range(cp, 71088, 71090)
+        || in_range(cp, 71093, 71093)
+        || in_range(cp, 71100, 71101)
+        || in_range(cp, 71130, 71131)
+        || in_range(cp, 71216, 71218)
+        || in_range(cp, 71226, 71226)
+        || in_range(cp, 71344, 71349)
+        || in_range(cp, 71351, 71351)
+        || in_range(cp, 71734, 71736)
+        || in_range(cp, 72148, 72151)
+        || in_range(cp, 72192, 72202)
+        || in_range(cp, 72235, 72242)
+        || in_range(cp, 72249, 72249)
+        || in_range(cp, 72251, 72254)
+        || in_range(cp, 72273, 72278)
+        || in_range(cp, 72281, 72283)
+        || in_range(cp, 72330, 72342)
+        || in_range(cp, 72344, 72345)
+        || in_range(cp, 72744, 72750)
+        || in_range(cp, 72751, 72758)
+        || in_range(cp, 72760, 72765)
+        || in_range(cp, 72850, 72871)
+        || in_range(cp, 72873, 72881)
+        || in_range(cp, 73009, 73014)
+        || in_range(cp, 73018, 73018)
+        || in_range(cp, 73020, 73021)
+        || in_range(cp, 73023, 73029)
+        || in_range(cp, 73031, 73031)
+        || in_range(cp, 73109, 73109)
+        || in_range(cp, 73111, 73111)
+        || in_range(cp, 92912, 92916)
+        || in_range(cp, 94031, 94031)
+        || in_range(cp, 94192, 94193)
+        || in_range(cp, 94208, 100332)
+        || in_range(cp, 119143, 119145)
+        || in_range(cp, 119150, 119170)
+        || in_range(cp, 119173, 119179)
+        || in_range(cp, 119210, 119213)
+        || in_range(cp, 119362, 119364)
+        || in_range(cp, 121403, 121452)
+        || in_range(cp, 122243, 122297)
+        || in_range(cp, 122303, 122304)
+        || in_range(cp, 917505, 917631) {
+        return G_EXTEND;
+    }
+    // Extended_Pictographic (approximate) for GB11 emoji sequences.
+    if cp == 169 || cp == 174 || cp == 8482 || in_range(cp, 8596, 8703) || in_range(cp, 8986, 9215) || in_range(cp, 9654, 9654) || in_range(cp, 9728, 10175) || in_range(cp, 11088, 11123) || in_range(cp, 12336, 12336) || in_range(cp, 12951, 12979) || in_range(cp, 127488, 131071) {
+        return G_PICT;
+    }
+    return G_OTHER;
+}
+
+fn hangul_end(s: str, at: u64, w: u64, k: u8) -> u64 {
+    const n: u64 = s.len as u64;
+    var j: u64 = at + w;
+    if k == G_L {
+        while j < n {
+            const d: u8 = gclass(codepoint_at(s, j));
+            if d == G_L || d == G_V || d == G_LV || d == G_LVT {
+                j = j + seq_len(byte_at(s, j));
+            } else {
+                break;
+            }
+        }
+        return j;
+    }
+    if k == G_LV || k == G_V {
+        while j < n {
+            const d: u8 = gclass(codepoint_at(s, j));
+            if d == G_V || d == G_T {
+                j = j + seq_len(byte_at(s, j));
+            } else {
+                break;
+            }
+        }
+        return j;
+    }
+    while j < n {
+        const d: u8 = gclass(codepoint_at(s, j));
+        if d == G_T {
+            j = j + seq_len(byte_at(s, j));
+        } else {
+            break;
+        }
+    }
+    return j;
+}
+
+/// Byte offset of the next extended grapheme cluster boundary at or after `at`.
+///
+/// `pub` (additive, P10.1): src/input.craft steps clusters with the same model the
+/// document snaps to, so caret movement and grapheme snapping cannot disagree.
+pub fn next_grapheme(s: str, at: u64) -> u64 {
+    const n: u64 = s.len as u64;
+    if at >= n {
+        return n;
+    }
+    var i: u64 = at;
+    var cp: u32 = codepoint_at(s, i);
+    var w: u64 = seq_len(byte_at(s, i));
+    // GB9b: a Prepend run stays glued to the cluster that follows it.
+    while gclass(cp) == G_PREPEND {
+        i = i + w;
+        if i >= n {
+            return n;
+        }
+        cp = codepoint_at(s, i);
+        w = seq_len(byte_at(s, i));
+    }
+    const k: u8 = gclass(cp);
+    // GB3: CR LF is one cluster. GB4/GB5: LF and other controls break alone.
+    if k == G_CR {
+        if i + w < n && codepoint_at(s, i + w) == 10 {
+            return i + w + 1;
+        }
+        return i + w;
+    }
+    if k == G_LF || k == G_CONTROL {
+        return i + w;
+    }
+    // GB6..GB8: Hangul L/V/T and LV/LVT syllable runs.
+    if k == G_L || k == G_V || k == G_T || k == G_LV || k == G_LVT {
+        return hangul_end(s, i, w, k);
+    }
+    // GB9/GB9a: extenders never break. GB11: ZWJ joins the next pictograph.
+    // GB12/GB13: regional indicators pair up.
+    var j: u64 = i + w;
+    var saw_zwj: bool = false;
+    while j < n {
+        const dj: u8 = gclass(codepoint_at(s, j));
+        const wj: u64 = seq_len(byte_at(s, j));
+        if dj == G_EXTEND || dj == G_ZWJ {
+            saw_zwj = dj == G_ZWJ;
+            j = j + wj;
+            continue;
+        }
+        if saw_zwj && dj == G_PICT {
+            j = j + wj;
+            saw_zwj = false;
+            continue;
+        }
+        if dj == G_RI {
+            var m: u64 = j + wj;
+            if m < n && gclass(codepoint_at(s, m)) == G_RI {
+                m = m + seq_len(byte_at(s, m));
+            }
+            return m;
+        }
+        break;
+    }
+    return j;
+}
+
+/// Start of the extended grapheme cluster ending at `at`; never reads at or past `at`.
+///
+/// `pub` (additive, P10.1): see `next_grapheme`.
+pub fn prev_grapheme(s: str, at: u64) -> u64 {
+    const n: u64 = s.len as u64;
+    var end: u64 = at;
+    if end > n {
+        end = n;
+    }
+    if end == 0 {
+        return 0;
+    }
+    if end == 1 {
+        return 0;
+    }
+    // Fast path: a lone ASCII byte (other than LF after CR) stands alone.
+    const b: u8 = byte_at(s, end - 1);
+    if b < 128 {
+        if b == 10 && byte_at(s, end - 2) == 13 {
+            return end - 2;
+        }
+        if b < 32 || b == 127 || byte_at(s, end - 2) < 128 {
+            return end - 1;
+        }
+    }
+    // Slow path: the answer is the last cluster boundary strictly below `end`.
+    // Walking forward from a resynchronised boundary cannot see a cluster that
+    // *starts* there and ends exactly at `end`, so the walk starts at 0.
+    var start: u64 = 0;
+    while start < end {
+        const step: u64 = next_grapheme(s, start);
+        if step <= start || step >= end {
+            break;
+        }
+        start = step;
+    }
+    return start;
+}
+
+// ---------------------------------------------------------------------------
+// bounded undo/redo history
+// ---------------------------------------------------------------------------
+
+/// One committed splice, kept for undo and redo: the forward delta plus the exact bytes it
+/// replaced and inserted. Replay uses those bytes, so a splice that fused clusters still
+/// restores the original seam.
+struct Change {
+    delta: contract.EditDelta,
+    removed: text.String,
+    inserted: text.String,
+}
+
+/// Bounded undo and redo stacks, owned by the one `Document` that may write them.
+///
+/// Invariant: `undo_bytes` and `redo_bytes` equal the exact sums of
+/// `delta.deleted_len + delta.inserted_len` across `undo` and `redo`, with
+/// `undo_bytes + redo_bytes <= limit.bytes` and `undo.len() + redo.len() <= limit.edits`.
+/// Maintained by `remember`, `shift_bytes` (paired with `history_step`'s stack transfer and
+/// the `trim_evict` fallback when it returns `false`) and `trim_evict` (which recomputes the
+/// counters newest-to-oldest and drops any overflowing or over-limit suffix).
+pub struct History {
+    limit: contract.HistoryLimit,
+    undo: vec.Vec(Change),
+    redo: vec.Vec(Change),
+    undo_bytes: u64,
+    redo_bytes: u64,
+}
+
+pub fn History.new(limit: contract.HistoryLimit) -> History {
+    var cap: u64 = limit.edits;
+    if cap > HISTORY_SLOTS {
+        cap = HISTORY_SLOTS;
+    }
+    var h: History = History {
+        limit: limit,
+        undo: vec.Vec.with_capacity(cap as usize),
+        redo: vec.Vec.with_capacity(cap as usize),
+        undo_bytes: 0,
+        redo_bytes: 0,
+    };
+    return h;
+}
+
+/// Number of undo entries currently retained in `h`.
+pub fn History.undo_len(self: &History) -> u64 {
+    return self.undo.len() as u64;
+}
+
+/// Number of redo entries currently retained in `h`.
+pub fn History.redo_len(self: &History) -> u64 {
+    return self.redo.len() as u64;
+}
+
+/// Number of oldest entries to drop from `stack` so its trailing suffix fits inside
+/// `rem_edits` and `rem_bytes`, deducting each kept entry from both budgets without
+/// overflow. Returns the drop count and the remaining budgets.
+fn trim_drop_count(stack: &vec.Vec(Change), var rem_edits: u64, var rem_bytes: u64) -> (u64, u64, u64) {
+    var i: u64 = stack.len() as u64;
+    while i > 0 {
+        if rem_edits == 0 {
+            return (i, rem_edits, rem_bytes);
+        }
+        const slot: Option(&Change) = stack.at((i - 1) as usize);
+        var d: contract.EditDelta = contract.EditDelta { at: 0, deleted_len: 0, inserted_len: 0, rev: 0 };
+        match slot {
+            Some(c) => {
+                d = c.delta;
+            }
+            None => {
+                return (i, rem_edits, rem_bytes);
+            }
+        }
+        if d.deleted_len > rem_bytes || d.inserted_len > rem_bytes - d.deleted_len {
+            return (i, rem_edits, rem_bytes);
+        }
+        rem_edits = rem_edits - 1;
+        rem_bytes = rem_bytes - (d.deleted_len + d.inserted_len);
+        i = i - 1;
+    }
+    return (0, rem_edits, rem_bytes);
+}
+
+/// Removes `k` oldest entries from a stack.
+fn drop_front(stack: ^vec.Vec(Change), k: u64) -> void {
+    var i: u64 = 0;
+    while i < k {
+        const gone: Change = stack.remove(0);
+        i = i + 1;
+    }
+}
+
+/// Full-scan fallback: drops the oldest entries past `h.limit` (undo before redo) and
+/// recomputes exact `undo_bytes` and `redo_bytes` from the surviving stacks.
+fn History.trim_evict(self: ^History) -> void {
+    const ulen: u64 = self.undo.len() as u64;
+    var rem_edits: u64 = self.limit.edits;
+    var rem_bytes: u64 = self.limit.bytes;
+    const r: (u64, u64, u64) = trim_drop_count(&self.redo, rem_edits, rem_bytes);
+    const drop_redo: u64 = r.0;
+    rem_edits = r.1;
+    rem_bytes = r.2;
+    self.redo_bytes = self.limit.bytes - rem_bytes;
+    var drop_undo: u64 = 0;
+    if drop_redo > 0 {
+        self.undo_bytes = 0;
+        drop_undo = ulen;
+    } else {
+        const before_undo: u64 = rem_bytes;
+        const u: (u64, u64, u64) = trim_drop_count(&self.undo, rem_edits, rem_bytes);
+        drop_undo = u.0;
+        rem_edits = u.1;
+        rem_bytes = u.2;
+        self.undo_bytes = before_undo - rem_bytes;
+    }
+    if drop_undo > 0 {
+        drop_front(^self.undo, drop_undo);
+    }
+    if drop_redo > 0 {
+        drop_front(^self.redo, drop_redo);
+    }
+}
+
+/// Evict the oldest entries until the count and the retained-byte cap both hold, returning in
+/// O(1) when the cached byte counters and lengths already fit within `h.limit`. The oldest undo
+/// entry goes first; a redo entry only goes when undo is already empty.
+fn History.trim(self: ^History) -> void {
+    const ulen: u64 = self.undo.len() as u64;
+    const rlen: u64 = self.redo.len() as u64;
+    if ulen <= self.limit.edits && rlen <= self.limit.edits - ulen && self.undo_bytes <= self.limit.bytes && self.redo_bytes <= self.limit.bytes - self.undo_bytes {
+        return;
+    }
+    self.trim_evict();
+}
+
+/// Record one committed change and drop redo, or forget the history when this change alone is
+/// past the byte cap or when the cap allows no entry at all.
+fn History.remember(self: ^History, change: Change) -> void {
+    const d: contract.EditDelta = change.delta;
+    self.redo.clear();
+    self.redo_bytes = 0;
+    if self.limit.edits == 0 || d.deleted_len > self.limit.bytes || d.inserted_len > self.limit.bytes - d.deleted_len {
+        self.undo.clear();
+        self.undo_bytes = 0;
+        return;
+    }
+    const size: u64 = d.deleted_len + d.inserted_len;
+    self.undo.push(change);
+    if self.undo.len() as u64 <= self.limit.edits && self.undo_bytes <= self.limit.bytes && size <= self.limit.bytes - self.undo_bytes {
+        self.undo_bytes = self.undo_bytes + size;
+        return;
+    }
+    self.trim_evict();
+}
+
+/// Transfers `d`'s retained byte count between `undo_bytes` and `redo_bytes` without trapping.
+/// Returns `false` if `d`'s byte sum overflows `u64` or would underflow/overflow a counter,
+/// signalling the caller to recompute via `trim_evict`.
+fn History.shift_bytes(self: ^History, d: contract.EditDelta, to_redo: bool) -> bool {
+    if d.deleted_len > U64_MAX - d.inserted_len {
+        return false;
+    }
+    const sz: u64 = d.deleted_len + d.inserted_len;
+    if to_redo {
+        if sz > self.undo_bytes || sz > U64_MAX - self.redo_bytes {
+            return false;
+        }
+        self.undo_bytes = self.undo_bytes - sz;
+        self.redo_bytes = self.redo_bytes + sz;
+    } else {
+        if sz > self.redo_bytes || sz > U64_MAX - self.undo_bytes {
+            return false;
+        }
+        self.redo_bytes = self.redo_bytes - sz;
+        self.undo_bytes = self.undo_bytes + sz;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// grapheme snapping and offset remapping
+// ---------------------------------------------------------------------------
+
+/// Clamp `at` to the document, then round it to an extended grapheme edge: `.Before` to the
+/// last edge at or before it, `.After` to the first edge at or after it.
+pub fn snap(s: str, at: u64, edge: contract.Edge) -> u64 {
+    const n: u64 = s.len as u64;
+    var p: u64 = at;
+    if p > n {
+        p = n;
+    }
+    if p == 0 || p == n {
+        return p;
+    }
+    const prev_b: u8 = byte_at(s, p - 1);
+    const cur_b: u8 = byte_at(s, p);
+    if prev_b < 128 && cur_b < 128 && !(prev_b == 13 && cur_b == 10) {
+        return p;
+    }
+    var cb: u64 = p;
+    while cb > 0 && !is_char_boundary(s, cb) {
+        cb = cb - 1;
+    }
+    var i: u64 = 0;
+    if cb != 0 {
+        i = prev_grapheme(s, cb);
+    }
+    while i < p {
+        const next: u64 = next_grapheme(s, i);
+        if next > p {
+            if edge == contract.Edge.Before {
+                return i;
+            }
+            return next;
+        }
+        i = next;
+    }
+    return i;
+}
+
+/// Bias-aware byte transform across one splice: offsets strictly before `delta.at` stay put,
+/// offsets in `[delta.at, delta.at + delta.deleted_len]` stick to `delta.at` for `.Before` or
+/// `delta.at + delta.inserted_len` for `.After`, and offsets strictly after shift by the signed
+/// length delta. Growth saturates at `u64::MAX`; callers clamp to the post-edit text.
+pub fn map_offset_biased(pos: u64, delta: contract.EditDelta, edge: contract.Edge) -> u64 {
+    if pos < delta.at {
+        return pos;
+    }
+    if pos - delta.at <= delta.deleted_len {
+        if edge == contract.Edge.Before {
+            return delta.at;
+        }
+        return u64_sat_add(delta.at, delta.inserted_len);
+    }
+    if delta.inserted_len >= delta.deleted_len {
+        return u64_sat_add(pos, delta.inserted_len - delta.deleted_len);
+    }
+    return pos - (delta.deleted_len - delta.inserted_len);
+}
+
+/// Like `map_offset_biased`, returning `None` when `pos` sits strictly inside the deleted span
+/// `(delta.at, delta.at + delta.deleted_len)` so point markers/widgets vanish with removed text.
+pub fn map_offset_tracked(pos: u64, delta: contract.EditDelta, edge: contract.Edge) -> Option(u64) {
+    if pos > delta.at && pos - delta.at < delta.deleted_len {
+        return None;
+    }
+    return Some(map_offset_biased(pos, delta, edge));
+}
+
+/// Right-biased byte transform (`map_offset_biased(pos, delta, .After)`).
+pub fn map_offset(pos: u64, delta: contract.EditDelta) -> u64 {
+    return map_offset_biased(pos, delta, contract.Edge.After);
+}
+
+/// Right-biased byte transform, preserving direction. A splice can join neighboring
+/// clusters: use `EditorSession.remap` to publish the result against the new text.
+pub fn remap_selection(sel: contract.Selection, delta: contract.EditDelta) -> contract.Selection {
+    return contract.Selection {
+        anchor: map_offset(sel.anchor, delta),
+        caret: map_offset(sel.caret, delta),
+    };
+}
+
+/// Remap a non-empty half-open `ByteSpan` across `delta`, biasing its start by `start_edge`
+/// and its end by `end_edge` (e.g. `(After, Before)` stays exclusive and drops when the whole
+/// span is replaced; `(Before, After)` stays inclusive and grows with edits at either edge).
+/// Returns `None` when `span` is empty/inverted or collapses to empty/inverted (including
+/// `u64` saturation). A splice can join neighboring clusters: snap endpoints with `boundary`
+/// against the post-edit text when grapheme alignment is required.
+pub fn remap_span(span: contract.ByteSpan, delta: contract.EditDelta, start_edge: contract.Edge, end_edge: contract.Edge) -> Option(contract.ByteSpan) {
+    if span.start >= span.end {
+        return None;
+    }
+    const lo: u64 = map_offset_biased(span.start, delta, start_edge);
+    const hi: u64 = map_offset_biased(span.end, delta, end_edge);
+    if lo < hi {
+        return Some(contract.ByteSpan { start: lo, end: hi });
+    }
+    return None;
+}
+
+/// Clamp to the document, then round arbitrary bytes to an extended grapheme edge.
+pub fn boundary(s: str, at: u64, edge: contract.Edge) -> u64 {
+    return snap(s, at, edge);
+}
+
+/// Admit `delta` only when it matches the document's latest committed delta and is exactly the
+/// revision after the one the pane has seen, then remap once and snap both endpoints forward. Raw
+/// lengths cannot see a cluster that fused across the seam, so the new text decides the edges.
+fn reconcile(sel: contract.Selection, seen: u64, doc: &Document, delta: contract.EditDelta) -> Option(contract.Selection) {
+    if delta.rev == 0 || seen != delta.rev - 1 {
+        return None;
+    }
+    if delta.rev != doc.rev {
+        return None;
+    }
+    const last_slot: Option(contract.EditDelta) = doc.last_delta;
+    var last: contract.EditDelta = contract.EditDelta { at: 0, deleted_len: 0, inserted_len: 0, rev: 0 };
+    match last_slot {
+        Some(v) => {
+            last = v;
+        }
+        None => {
+            return None;
+        }
+    }
+    if last != delta {
+        return None;
+    }
+    const n: u64 = doc.text_buf.len() as u64;
+    if delta.at > n || delta.inserted_len > n - delta.at {
+        return None;
+    }
+    const moved: contract.Selection = remap_selection(sel, delta);
+    return Some(contract.Selection {
+        anchor: snap(doc.text_buf.as_str(), moved.anchor, contract.Edge.After),
+        caret: snap(doc.text_buf.as_str(), moved.caret, contract.Edge.After),
+    });
+}
+
+// ---------------------------------------------------------------------------
+// the committed document
+// ---------------------------------------------------------------------------
+
+/// One writer. Revision zero names the initial value. Only `apply` changes it.
+pub struct Document {
+    text_buf: text.String,
+    newlines: u64,
+    rev: u64,
+    history: History,
+    last_delta: Option(contract.EditDelta),
+}
+
+pub fn Document.new(content: text.String, limit: contract.HistoryLimit) -> Document {
+    const nl: u64 = count_newlines(content.as_str());
+    var d: Document = Document {
+        text_buf: content,
+        newlines: nl,
+        rev: 0,
+        history: History.new(limit),
+        last_delta: None,
+    };
+    return d;
+}
+
+/// Current document revision (0 for the initial text, incremented on every applied edit).
+pub fn Document.rev_of(self: &Document) -> u64 {
+    return self.rev;
+}
+
+/// Number of undo entries currently retained after edit-count and byte-cap trimming.
+pub fn Document.undo_len(self: &Document) -> u64 {
+    return self.history.undo_len();
+}
+
+/// Number of redo entries currently retained after edit-count and byte-cap trimming.
+pub fn Document.redo_len(self: &Document) -> u64 {
+    return self.history.redo_len();
+}
+
+/// Current UTF-8 byte length of the document.
+pub fn Document.len(self: &Document) -> u64 {
+    return self.text_buf.len() as u64;
+}
+
+/// Number of newline-delimited lines in the committed text (at least 1).
+pub fn Document.line_count(self: &Document) -> u64 {
+    return self.newlines + 1;
+}
+
+/// Appends the document's UTF-8 text into `out` without allocating a temporary copy.
+pub fn Document.push_text(self: &Document, out: ^text.String) -> void {
+    out.push_str(self.text_buf.as_str());
+}
+
+/// Borrows the document's committed UTF-8 text.
+pub fn Document.text(a: lifetime, self: ref(a, Document)) -> str(a) {
+    return self.text_buf.as_str();
+}
+
+/// Clones the document's committed UTF-8 text.
+pub fn Document.to_str(self: &Document) -> text.String {
+    return self.text_buf.clone();
+}
+
+/// Reject stale bases, out-of-bounds edits, no-ops and unavailable history without
+/// a write. Expand nonempty ranges outward to whole clusters; snap insertions down.
+pub fn Document.apply(self: ^Document, base_rev: u64, edit: contract.Edit) -> Option(contract.EditDelta) {
+    return apply_edit(self, base_rev, edit);
+}
+
+/// Updates `doc.newlines` for replacing `removed` with `inserted`, recounting on underflow.
+fn shift_newlines(self: ^Document, rem_nl: u64, ins_nl: u64) -> void {
+    if rem_nl <= self.newlines {
+        self.newlines = self.newlines - rem_nl + ins_nl;
+    } else {
+        self.newlines = count_newlines(self.text_buf.as_str());
+    }
+}
+
+/// Direction of a history replay step.
+enum HistoryDir {
+    Undo,
+    Redo,
+}
+
+/// Splices `content` over `doc.text_buf[at..at + del_len]`, updates `newlines`, and records a
+/// fresh revision and `last_delta`. `ins_len` is passed explicitly so replayed records preserve
+/// their stored `EditDelta` length.
+fn commit_splice(self: ^Document, at: u64, del_len: u64, ins_len: u64, content: str) -> contract.EditDelta {
+    const rem_nl: u64 = count_newlines(self.text_buf.as_str()[at as usize..(at + del_len) as usize]);
+    const ins_nl: u64 = count_newlines(content);
+    const rev: u64 = self.rev + 1;
+    const delta: contract.EditDelta = contract.EditDelta { at: at, deleted_len: del_len, inserted_len: ins_len, rev: rev };
+    splice_in_place(^self.text_buf, at, at + del_len, content);
+    shift_newlines(self, rem_nl, ins_nl);
+    self.rev = rev;
+    self.last_delta = Some(delta);
+    return delta;
+}
+
+/// Commits `content` over the cluster-expanded span of `sel`, or refuses a stale, out-of-bounds
+/// or byte-identical edit without a write.
+fn replace_span(self: ^Document, sel: contract.Selection, content: text.String) -> Option(contract.EditDelta) {
+    const n: u64 = self.text_buf.len() as u64;
+    if sel.anchor > n || sel.caret > n {
+        return None;
+    }
+    const lo0: u64 = contract.Selection.start(sel);
+    const hi0: u64 = contract.Selection.end(sel);
+    const src: str = self.text_buf.as_str();
+    const lo: u64 = snap(src, lo0, contract.Edge.Before);
+    var hi: u64 = lo;
+    if hi0 != lo0 {
+        hi = snap(src, hi0, contract.Edge.After);
+    }
+    if text.equal(src[lo as usize..hi as usize], content.as_str()) {
+        return None;
+    }
+    var removed: text.String = text.String.new();
+    push_range(^removed, ^self.text_buf, lo, hi);
+    const kept: text.String = content.clone();
+    const delta: contract.EditDelta = commit_splice(self, lo, hi - lo, content.len() as u64, content.as_str());
+    self.history.remember(Change { delta: delta, removed: removed, inserted: kept });
+    return Some(delta);
+}
+
+/// Replays the newest `undo` record (or reapplies the newest `redo` record) under a fresh
+/// revision, moving the same record to the opposite stack and updating retained byte counters.
+fn history_step(self: ^Document, dir: HistoryDir) -> Option(contract.EditDelta) {
+    const to_redo: bool = dir == HistoryDir.Undo;
+    var counted: u64 = 0;
+    if to_redo {
+        counted = self.history.undo.len() as u64;
+    } else {
+        counted = self.history.redo.len() as u64;
+    }
+    if counted == 0 {
+        return None;
+    }
+    var d: contract.EditDelta = contract.EditDelta { at: 0, deleted_len: 0, inserted_len: 0, rev: 0 };
+    if to_redo {
+        const slot: Option(&Change) = self.history.undo.at((counted - 1) as usize);
+        match slot {
+            Some(c) => {
+                d = c.delta;
+            }
+            None => {
+                return None;
+            }
+        }
+    } else {
+        const slot: Option(&Change) = self.history.redo.at((counted - 1) as usize);
+        match slot {
+            Some(c) => {
+                d = c.delta;
+            }
+            None => {
+                return None;
+            }
+        }
+    }
+    var del_len: u64 = 0;
+    var ins_len: u64 = 0;
+    if to_redo {
+        del_len = d.inserted_len;
+        ins_len = d.deleted_len;
+    } else {
+        del_len = d.deleted_len;
+        ins_len = d.inserted_len;
+    }
+    const n: u64 = self.text_buf.len() as u64;
+    if d.at > n || del_len > n - d.at {
+        return None;
+    }
+    // Take the record off its stack; if it vanished (invariant broken) refuse the step.
+    var popped: Option(Change) = None;
+    if to_redo {
+        popped = self.history.undo.pop();
+    } else {
+        popped = self.history.redo.pop();
+    }
+    var delta: contract.EditDelta = contract.EditDelta { at: 0, deleted_len: 0, inserted_len: 0, rev: 0 };
+    match popped {
+        Some(change) => {
+            if to_redo {
+                delta = commit_splice(self, d.at, del_len, ins_len, change.removed.as_str());
+                self.history.redo.push(change);
+            } else {
+                delta = commit_splice(self, d.at, del_len, ins_len, change.inserted.as_str());
+                self.history.undo.push(change);
+            }
+        }
+        None => {
+            return None;
+        }
+    }
+    if self.history.shift_bytes(d, to_redo) {
+        self.history.trim();
+    } else {
+        self.history.trim_evict();
+    }
+    return Some(delta);
+}
+
+/// Refuse a stale base before touching the text, then commit one splice or replay one step.
+fn apply_edit(self: ^Document, base_rev: u64, edit: contract.Edit) -> Option(contract.EditDelta) {
+    if base_rev != self.rev {
+        return None;
+    }
+    match edit {
+        contract.Edit.Replace(sel, body) => {
+            return replace_span(self, sel, body);
+        }
+        contract.Edit.Undo => {
+            return history_step(self, HistoryDir.Undo);
+        }
+        contract.Edit.Redo => {
+            return history_step(self, HistoryDir.Redo);
+        }
+    }
+}
+
+/// Replaces `target[start..end]` with `insert` (`start <= end <= target.len()`), appending in
+/// place when `start == target.len() && end == target.len()` so tail insertions stay O(1)
+/// amortized instead of copying the existing prefix.
+fn splice_in_place(target: ^text.String, start: u64, end: u64, insert: str) -> void {
+    const len: u64 = target.len() as u64;
+    if start == len && end == len {
+        target.push_str(insert);
+        return;
+    }
+    var out: text.String = text.String.new();
+    out.reserve((len - (end - start) + (insert.len() as u64)) as usize);
+    if start > 0 {
+        push_range(^out, target, 0, start);
+    }
+    out.push_str(insert);
+    if end < len {
+        push_range(^out, target, end, len);
+    }
+    target.clear();
+    target.push_str(out.as_str());
+}
+
+// ---------------------------------------------------------------------------
+// editor session
+// ---------------------------------------------------------------------------
+
+/// The caller supplies its lifetime type. Panes never own a document copy.
+pub struct EditorSession(K: type) {
+    pub owner: K,
+    pub selection: contract.Selection,
+    pub scroll_y: f32,
+    pub rev: u64,
+}
+
+pub fn EditorSession.new(K: type, owner: K) -> EditorSession(K) {
+    var p: EditorSession(K) = EditorSession(K) {
+        owner: owner,
+        selection: contract.Selection { anchor: 0, caret: 0 },
+        scroll_y: 0.0,
+        rev: 0,
+    };
+    return p;
+}
+
+/// Consume the document's latest committed delta once when it is the exact revision
+/// after the pane's, without writing the document or changing owner or scroll. Reject
+/// gaps, stale deltas, replays and mismatched splices without moving the pane.
+pub fn EditorSession.remap(K: type, self: ^EditorSession(K), doc: &Document, delta: contract.EditDelta) -> bool {
+    const moved: Option(contract.Selection) = reconcile(self.selection, self.rev, doc, delta);
+    match moved {
+        Some(sel) => {
+            self.selection = sel;
+            self.rev = delta.rev;
+            return true;
+        }
+        None => {
+            return false;
+        }
+    }
+}

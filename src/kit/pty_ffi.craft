@@ -1,0 +1,373 @@
+// pty_ffi.craft — Phase-14 PTY FFI primitives (task P14.6 part i).
+//
+// Minimal, self-contained pseudo-terminal spawn/read/write/resize/reap layer
+// for the Craft port. Primitives only: no widgets, no rendering, no grid.
+//
+// The C surface follows the `extern "C"` precedent of
+// packages/terminal/src/host.craft and wake.craft (raw_ptr + ^x as ptr T,
+// every foreign call and every `var` global inside `unsafe { }`). The child
+// side mirrors ../claw/plugins/tea/tea_pty.c: openpty() for the master/slave
+// pair, fork(), execvp() in the child, waitpid(WNOHANG) for reaping, kill()
+// for stopping, and ioctl(TIOCSWINSZ) for resize. All symbols (openpty,
+// fork, execvp, waitpid, kill, ioctl, read, write, close, poll) live in
+// glibc's libc.so.6 on this toolchain, so no extra link flag is needed.
+//
+// Lifecycle guarantees:
+//   * every spawned pid is tracked in a fixed session table; pty_alive()
+//     reaps with waitpid(WNOHANG) and caches the outcome, so no zombie is
+//     left behind once the caller stops polling or calls pty_stop();
+//   * pty_stop() sends SIGTERM, waits a bounded number of WNOHANG polls,
+//     escalates to SIGKILL, then does one blocking waitpid() — the session
+//     slot is always freed afterwards;
+//   * pty_read() polls the master for up to READ_POLL_MS before reading, so
+//     a silent child costs one short poll, not a hang; reads are capped at
+//     READ_CAP bytes per call;
+//   * pty_write() retries at most WRITE_RETRIES times on EINTR and otherwise
+//     returns -1; callers should keep writes small (the pty buffer can fill
+//     when the child never reads its stdin).
+
+use vec = include(std/vec.craft);
+use text = include(std/str.craft);
+
+// ---- FFI ----------------------------------------------------------------------
+
+// struct winsize layout: { ushort ws_row; ushort ws_col; ushort ws_xpixel;
+// ushort ws_ypixel; } (Linux sys/ioctl.h).
+struct RawWinsize {
+    ws_row: u16,
+    ws_col: u16,
+    ws_xpixel: u16,
+    ws_ypixel: u16,
+}
+
+// struct pollfd layout: { int fd; short events; short revents; }.
+struct RawPollFd {
+    fd: c_int,
+    events: u16,
+    revents: u16,
+}
+
+extern "C" {
+    fn openpty(amaster: ptr c_int, aslave: ptr c_int, name: ptr c_char, termp: ptr void, winp: ptr RawWinsize) -> c_int;
+    fn fork() -> c_int;
+    fn setsid() -> c_int;
+    fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+    fn execvp(file: ptr void, argv: ptr void) -> c_int;
+    fn _exit(code: c_int) -> void;
+    fn read(fd: c_int, buf: ptr u8, n: usize) -> isize;
+    fn write(fd: c_int, buf: ptr const u8, n: usize) -> isize;
+    fn close(fd: c_int) -> c_int;
+    fn kill(pid: c_int, sig: c_int) -> c_int;
+    fn waitpid(pid: c_int, status: ptr c_int, options: c_int) -> c_int;
+    fn ioctl(fd: c_int, req: c_ulong, arg: ptr void) -> c_int;
+    fn poll(fds: ptr RawPollFd, nfds: usize, timeout_ms: c_int) -> c_int;
+    fn __errno_location() -> ptr c_int;
+}
+
+const SIG_TERM: c_int = 15;
+const SIG_KILL: c_int = 9;
+const WNOHANG: c_int = 1;
+const POLLIN_BIT: u16 = 1;
+const TIOCSWINSZ: c_ulong = 0x5414;
+const ENO_EINTR: c_int = 4;
+const ENO_ECHILD: c_int = 10;
+
+// ---- session table ------------------------------------------------------------
+
+const MAX_SESSIONS: usize = 8;
+const READ_POLL_MS: c_int = 30; // poll window before a pty_read attempt
+const READ_CAP: usize = 4096; // max bytes drained per pty_read call
+const WRITE_RETRIES: u32 = 8; // EINTR retry budget for pty_write
+// execvp wants a NULL-terminated argv; a fixed cap keeps the primitive small.
+const MAX_ARGV: usize = 16;
+
+struct Session {
+    active: bool,
+    pid: c_int,
+    master: c_int,
+    done: bool,
+}
+
+var SESSIONS: [MAX_SESSIONS]Session;
+
+fn last_errno() -> c_int {
+    var ep: ptr c_int = null;
+    unsafe { ep = __errno_location(); }
+    if ep == null {
+        return 0;
+    }
+    var v: c_int = 0;
+    unsafe { v = *ep; }
+    return v;
+}
+
+// Index of the active session for `pid`, or -1.
+fn slot_of(pid: i32) -> i32 {
+    var i: usize = 0;
+    while i < MAX_SESSIONS {
+        if unsafe { SESSIONS[i].active } && unsafe { SESSIONS[i].pid == pid as c_int } {
+            return i as i32;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Free a session slot and close its master fd. Only called on active slots.
+fn slot_free(i: usize) -> void {
+    if unsafe { SESSIONS[i].master } >= 0 {
+        const _rc: c_int = unsafe { close(unsafe { SESSIONS[i].master }) };
+    }
+    unsafe {
+        SESSIONS[i].active = false;
+        SESSIONS[i].done = false;
+        SESSIONS[i].pid = 0;
+        SESSIONS[i].master = -1;
+    }
+}
+
+// ---- public API ---------------------------------------------------------------
+
+// Spawn `argv0 args[..]` under a fresh pty of `rows` x `cols` cells.
+// Returns the child pid, or -1 on failure (no session consumed).
+pub fn pty_spawn(argv0: str, args: &vec.Vec(str), rows: u32, cols: u32) -> i32 {
+    // execvp wants a NULL-terminated argv; a fixed cap keeps the primitive small.
+    if args.len() + 2 > MAX_ARGV {
+        return -1;
+    }
+    // Find a free slot first so a failed openpty costs nothing.
+    var slot: i32 = -1;
+    var i: usize = 0;
+    while i < MAX_SESSIONS {
+        if !unsafe { SESSIONS[i].active } {
+            slot = i as i32;
+            break;
+        }
+        i = i + 1;
+    }
+    if slot < 0 {
+        return -1;
+    }
+
+    // Build the C argv: [argv0, args..., NULL], kept alive in `owned`.
+    var owned: vec.Vec(text.CString) = vec.Vec(text.CString).new();
+    match text.CString.from_str(argv0) {
+        Ok(cs) => { owned.push(cs); }
+        Err(_) => { return -1; }
+    }
+    var k: usize = 0;
+    while k < args.len() {
+        match text.CString.from_str(args.get(k)) {
+            Ok(cs) => { owned.push(cs); }
+            Err(_) => { return -1; }
+        }
+        k = k + 1;
+    }
+    var argv: [MAX_ARGV]ptr const c_char;
+    var ac: usize = 0;
+    while ac < owned.len() {
+        argv[ac] = owned.get_ref(ac).as_ptr();
+        ac = ac + 1;
+    }
+    argv[ac] = null;
+
+    // Open the pty pair at the requested size.
+    var mfd: c_int = 0;
+    var sfd: c_int = 0;
+    var ws: RawWinsize;
+    ws.ws_row = rows as u16;
+    ws.ws_col = cols as u16;
+    ws.ws_xpixel = 0;
+    ws.ws_ypixel = 0;
+    const orc: c_int = unsafe {
+        openpty(^mfd as ptr c_int, ^sfd as ptr c_int, null as ptr c_char, null as ptr void, ^ws as ptr RawWinsize)
+    };
+    if orc != 0 {
+        return -1;
+    }
+
+    const pid: c_int = unsafe { fork() };
+    if pid < 0 {
+        const _c1: c_int = unsafe { close(mfd) };
+        const _c2: c_int = unsafe { close(sfd) };
+        return -1;
+    }
+    if pid == 0 {
+        // Child: new session, slave as stdio, then exec. (openpty only opens
+        // the pair; the session wiring is what tea's forkpty does for us.)
+        const _sid: c_int = unsafe { setsid() };
+        const _cm: c_int = unsafe { close(mfd) };
+        const _d0: c_int = unsafe { dup2(sfd, 0) };
+        const _d1: c_int = unsafe { dup2(sfd, 1) };
+        const _d2: c_int = unsafe { dup2(sfd, 2) };
+        if sfd > 2 {
+            const _cs: c_int = unsafe { close(sfd) };
+        }
+        unsafe { execvp(owned.get_ref(0).as_ptr() as ptr void, raw_ptr(argv) as ptr void) };
+        unsafe { _exit(127) };
+        return -1; // unreachable; keeps the type checker honest
+    }
+    // Parent: the slave end is only needed by the child.
+    const _cs: c_int = unsafe { close(sfd) };
+    unsafe {
+        SESSIONS[slot as usize].active = true;
+        SESSIONS[slot as usize].pid = pid;
+        SESSIONS[slot as usize].master = mfd;
+        SESSIONS[slot as usize].done = false;
+    }
+    return pid as i32;
+}
+
+// Read up to `max` bytes of child output from the master fd. Polls for up to
+// READ_POLL_MS first, so a silent child returns 0 instead of blocking.
+// Returns bytes read (0 = none/EOF), or -1 on error or unknown pid.
+pub fn pty_read(pid: i32, out: ^vec.Vec(u8), max: u32) -> i32 {
+    const i: i32 = slot_of(pid);
+    if i < 0 {
+        return -1;
+    }
+    var pfds: [1]RawPollFd;
+    pfds[0].fd = unsafe { SESSIONS[i as usize].master };
+    pfds[0].events = POLLIN_BIT;
+    pfds[0].revents = 0;
+    const prc: c_int = unsafe { poll(raw_ptr(pfds), 1, READ_POLL_MS) };
+    if prc < 0 {
+        return -1;
+    }
+    if prc == 0 {
+        return 0; // nothing within the poll window
+    }
+    var cap: usize = max as usize;
+    if cap > READ_CAP {
+        cap = READ_CAP;
+    }
+    if cap == 0 {
+        return 0;
+    }
+    var buf: [READ_CAP]u8;
+    const got: isize = unsafe { read(unsafe { SESSIONS[i as usize].master }, raw_ptr(buf), cap) };
+    if got < 0 {
+        return -1;
+    }
+    var b: usize = 0;
+    while b < got as usize {
+        out.push(buf[b]);
+        b = b + 1;
+    }
+    return got as i32;
+}
+
+// Write `data` to the child's stdin (the master side). Returns bytes written,
+// or -1 on error / unknown pid / EINTR budget exhausted.
+pub fn pty_write(pid: i32, data: str) -> i32 {
+    const i: i32 = slot_of(pid);
+    if i < 0 {
+        return -1;
+    }
+    const master: c_int = unsafe { SESSIONS[i as usize].master };
+    var off: usize = 0;
+    var retries: u32 = 0;
+    while off < data.len {
+        const rem: str = data[off..data.len];
+        const n: isize = unsafe { write(master, raw_ptr(rem) as ptr const u8, rem.len) };
+        if n > 0 {
+            off = off + n as usize;
+            continue;
+        }
+        if n == 0 {
+            return -1;
+        }
+        if last_errno() == ENO_EINTR && retries < WRITE_RETRIES {
+            retries = retries + 1;
+            continue;
+        }
+        return -1;
+    }
+    return off as i32;
+}
+
+// Resize the child's pty window (TIOCSWINSZ). Returns 0 on success, -1 on
+// error or unknown pid.
+pub fn pty_resize(pid: i32, rows: u32, cols: u32) -> i32 {
+    const i: i32 = slot_of(pid);
+    if i < 0 {
+        return -1;
+    }
+    var ws: RawWinsize;
+    ws.ws_row = rows as u16;
+    ws.ws_col = cols as u16;
+    ws.ws_xpixel = 0;
+    ws.ws_ypixel = 0;
+    const rc: c_int = unsafe { ioctl(unsafe { SESSIONS[i as usize].master }, TIOCSWINSZ, ^ws as ptr void) };
+    if rc != 0 {
+        return -1;
+    }
+    return 0;
+}
+
+// True while the child is (probably) still running. Reaps with
+// waitpid(WNOHANG) and caches the outcome, so a finished child is reaped at
+// most once and no zombie outlives this call. Unknown pids are not alive.
+pub fn pty_alive(pid: i32) -> bool {
+    const i: i32 = slot_of(pid);
+    if i < 0 {
+        return false;
+    }
+    if unsafe { SESSIONS[i as usize].done } {
+        return false;
+    }
+    var st: c_int = 0;
+    const r: c_int = unsafe { waitpid(pid as c_int, ^st as ptr c_int, WNOHANG) };
+    if r == pid as c_int {
+        unsafe { SESSIONS[i as usize].done = true; }
+        slot_free(i as usize);
+        return false;
+    }
+    if r < 0 {
+        // ECHILD (or gone): treat as dead and free the slot.
+        const err: c_int = last_errno();
+        if err == ENO_ECHILD || err == 0 {
+            slot_free(i as usize);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Terminate the child (SIGTERM, bounded WNOHANG wait, SIGKILL escalation,
+// blocking reap) and free its session. Returns 0 once reaped, -1 if the pid
+// was never spawned here.
+pub fn pty_stop(pid: i32) -> i32 {
+    const i: i32 = slot_of(pid);
+    if i < 0 {
+        return -1;
+    }
+    const cp: c_int = pid as c_int;
+    var st: c_int = 0;
+    // Already exited? Reap without signalling.
+    const r0: c_int = unsafe { waitpid(cp, ^st as ptr c_int, WNOHANG) };
+    if r0 != 0 {
+        slot_free(i as usize);
+        return 0;
+    }
+    const _k1: c_int = unsafe { kill(cp, SIG_TERM) };
+    var guard: u32 = 0;
+    while guard < 64 {
+        const r: c_int = unsafe { waitpid(cp, ^st as ptr c_int, WNOHANG) };
+        if r != 0 {
+            slot_free(i as usize);
+            return 0;
+        }
+        guard = guard + 1;
+        // 5 ms breather between polls (poll with nfds 0 is a portable sleep).
+        var nofds: ptr RawPollFd = null;
+        const _s: c_int = unsafe { poll(nofds, 0, 5) };
+    }
+    const _k2: c_int = unsafe { kill(cp, SIG_KILL) };
+    // SIGKILL cannot be caught or ignored; this reap is guaranteed to return
+    // for a live child (a process stuck in uninterruptible D state is an
+    // OS-level condition outside this module's control).
+    const _r2: c_int = unsafe { waitpid(cp, ^st as ptr c_int, 0) };
+    slot_free(i as usize);
+    return 0;
+}

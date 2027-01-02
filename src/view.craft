@@ -1,0 +1,1008 @@
+// view.craft — Phase-8 declarative view builder, PART 1: the frame-builder core.
+//
+// Port of the upstream tui/view (792 lines), part 1 only:
+//   * `View<Msg>`   — the frame builder: node tree, hover/focus state, and the
+//                     `View.reset` pass/fail contract;
+//   * `Group`         — the open/close token for a layout container, plus the
+//                       `open_box` / `open_row` / `open_col` / `open_scroll` /
+//                       `open_overlay` family (keyed and unkeyed);
+//   * `RichGroup`     — the open/close token for an inline `RichText` leaf;
+//   * `IdScope`       — the token for a pushed `Id` scope (`push_key`,
+//                     `push_index`, keyed containers) and its auto-`Id`
+//                     ordinal counter.
+//
+// Part 2 (P8.2) adds the trailing-closure block forms (`v.row(b) { ... }`) and
+// the keyed/indexed sibling helpers; part 3 (P8.3) adds the leaf emitters. This
+// part ports the layer those sit on.
+//
+// THE LINEAR-TYPE ADAPTATION (the P8.1 deviation).
+// Upstream marks `Group`, `RichGroup`, and `IdScope` `linear` and consumes them
+// with `move`, so the compiler proves "opened exactly once, closed LIFO, never
+// across a frame boundary". Craft has no linear types and no move-only values,
+// so the same obligations become runtime-checked closes:
+//
+//   * every close returns a `ViewErr` (`Ok`, `StaleFrame`, `NotInnermost`,
+//     `ScopeDepth`, `RichActive`, `RichStale`, `Unclosed`) instead of trapping,
+//     and leaves the builder untouched when it rejects;
+//   * the frame `gen` recorded in each token rejects a close that arrives in a
+//     later frame (`StaleFrame`);
+//   * `View.end` compares the token's node against the top of the open stack,
+//     so a non-LIFO or replayed close is `NotInnermost`;
+//   * `View.open_*` records the `Id`-stack depth in the token and `View.end`
+//     re-checks it, so a mismatched close order is `ScopeDepth`;
+//   * `View.finish_build` reports `Unclosed` while containers remain open.
+//
+// Well-formed code ignores the `ViewErr` — the same ergonomics as Upstream's
+// compile-time proof, but diagnosable. See demos/p8_view1.craft.
+//
+// Other deviations: `theme` / `hovered` / `mouse_col` / `mouse_row` stay plain
+// public fields (a same-named method would collide); `View.with_theme` becomes
+// `swap_theme` + `restore_theme` around a `defer` block, since a Craft closure
+// cannot capture a generic `View(M)`; and Upstream's `Group.close` /
+// `RichGroup.close` destructuring helpers have no counterpart.
+
+use vec = include(std/vec.craft);
+use text = include(std/str.craft);
+use color = include(../tokens/src/cell_bits.craft);
+use nid = include(./id.craft);
+use sty = include(./style.craft);
+use theme = include(./theme.craft);
+use slab = include(./engine/slab.craft);
+use packed = include(./engine/packed.craft);
+use scratch = include(./engine/scratch.craft);
+use meas = include(../tokens/src/measure.craft);
+
+// ---- diagnostics ------------------------------------------------------------------
+
+/// Outcome of every open/close protocol call. Upstream encodes the same
+/// obligations as linear-token consumption plus `require_*` proofs; Craft
+/// reports them as data, so a malformed tree is diagnosable rather than a trap.
+pub enum ViewErr {
+    /// The close applied.
+    Done,
+    /// The token came from a different frame generation (seen after `reset`).
+    StaleFrame,
+    /// The node is not the innermost open container: out-of-order `end`, or a
+    /// token that was already consumed.
+    NotInnermost,
+    /// The `Id`-scope stack is not where the token recorded it.
+    ScopeDepth,
+    /// A `RichText` leaf is already open (`open_rich` nested).
+    RichActive,
+    /// The `end_rich` token does not match the open `RichText` leaf.
+    RichStale,
+    /// Containers are still open at `finish_build`.
+    Unclosed,
+}
+
+/// Short human-readable name for a `ViewErr` (diagnostics output).
+pub fn ViewErr.name(e: ViewErr) -> str(static) {
+    match e {
+        ViewErr.Done => {
+            return "ok";
+        },
+        ViewErr.StaleFrame => {
+            return "stale frame generation";
+        },
+        ViewErr.NotInnermost => {
+            return "not the innermost open container";
+        },
+        ViewErr.ScopeDepth => {
+            return "id-scope depth mismatch";
+        },
+        ViewErr.RichActive => {
+            return "rich text leaf already open";
+        },
+        ViewErr.RichStale => {
+            return "rich text token does not match the open leaf";
+        },
+        ViewErr.Unclosed => {
+            return "containers still open";
+        },
+    }
+}
+
+// ---- open/close tokens ----------------------------------------------------------------
+
+/// Replaces Upstream's `linear struct Group`: the ticket handed back by
+/// `View.open_*` and consumed by `View.end`. Craft has no move semantics, so
+/// the ticket is a plain value; `View.end` verifies the frame generation and
+/// the LIFO top-of-stack node, and a replayed ticket fails because node indices
+/// are never reused within a frame.
+pub struct Group {
+    node: u32,
+    ids_depth: usize,
+    scope_depth: usize,
+    gen: u64,
+}
+
+/// The node index this ticket opened (its `Decl` position).
+pub fn Group.node_index(self: ref(Group)) -> u32 {
+    return self.node;
+}
+
+/// Replaces Upstream's `linear struct RichGroup`: the ticket for an open
+/// `RichText` leaf, consumed by `View.end_rich`.
+pub struct RichGroup {
+    node: u32,
+    span_start: u32,
+    gen: u64,
+}
+
+/// The node index a `RichGroup` opened.
+pub fn RichGroup.node_index(self: ref(RichGroup)) -> u32 {
+    return self.node;
+}
+
+/// Replaces Upstream's `linear struct IdScope`: the ticket for a pushed `Id`
+/// scope, consumed by `View.pop_scope`.
+pub struct IdScope {
+    depth: usize,
+    gen: u64,
+}
+
+/// `Pure` scopes (`push_key`, `push_index`) emit no node; `Container` scopes
+/// belong to keyed containers, which do emit one and own a fresh auto-`Id`
+/// ordinal counter.
+pub enum ScopeKind {
+    Pure,
+    Container,
+}
+
+/// One `Id` scope frame: the auto-`Id` ordinal counter plus the scope's kind.
+pub struct ScopeFrame {
+    pub next_ordinal: u32,
+    pub kind: ScopeKind,
+}
+/// A fresh `Pure` scope frame with an empty ordinal counter.
+pub fn pure_frame() -> ScopeFrame {
+    return ScopeFrame { next_ordinal: 0, kind: ScopeKind.Pure };
+}
+
+/// A fresh `Container` scope frame (a keyed container's own `Id` scope).
+pub fn container_frame() -> ScopeFrame {
+    return ScopeFrame { next_ordinal: 0, kind: ScopeKind.Container };
+}
+
+// ---- View ---------------------------------------------------------------------------
+
+/// Phase-1 frame builder: `Decl` node tree plus the message table, and the
+/// hover/focus/pointer state the builder reads while emitting nodes.
+///
+/// `reset` re-establishes the frame; `ViewErr`-returning closes replace
+/// Upstream's linear-token proofs (see the file header).
+pub struct View(M: type) {
+    /// The declared node tree (rebuilt every frame).
+    pub decl: slab.Decl,
+    /// Frame message table (index space for `msg_idx`).
+    pub msgs: vec.Vec(M),
+    /// Open-container node stack, innermost last. Empty means "no container".
+    /// `pub` (P8.3) so `leaves.on_backdrop_click` can walk enclosing overlays.
+    pub open: vec.Vec(u32),
+    /// Enclosing `Id` stack; the top is the current scope.
+    ids: vec.Vec(nid.Id),
+    /// One frame per distinct `Id` scope (pushed by `push_key`, `push_index`,
+    /// and keyed containers) so transparent wrappers share one ordinal counter
+    /// and `scope_hovered` stays exact on hash collisions.
+    scopes: vec.Vec(ScopeFrame),
+    /// Viewport width in cells.
+    pub cols: u16,
+    /// Viewport height in cells.
+    pub rows: u16,
+    /// Frame timestamp in nanoseconds.
+    pub now_ns: u64,
+    /// The `Id` that currently holds keyboard focus.
+    pub focused: nid.Id,
+    /// Deepest node with an `Id` under the pointer.
+    pub hovered: nid.Id,
+    /// Ancestor hover chain, outermost first.
+    hover_chain: vec.Vec(nid.Id),
+    /// Pointer column in cells, or `-1`.
+    pub mouse_col: i16,
+    /// Pointer row in cells, or `-1`.
+    pub mouse_row: i16,
+    /// Most recently emitted (or closed) node.
+    pub last_node: u32,
+    /// `Input` node the staged rich spans belong to, or `-1`. `pub` (P8.3) so
+    /// `leaves.input_span` can stage spans against it.
+    pub last_input_slot: i32,
+    /// Rich spans staged for `last_input_slot`, not yet flushed into `decl`.
+    pub pending_input_spans: vec.Vec(slab.RichSpan),
+    /// Whether the staged spans are already sorted and disjoint.
+    pub pending_spans_ordered: bool,
+    /// End offset of the previous staged span (ordering check).
+    pub pending_spans_prev_end: u64,
+    /// Per-span attribute masks parallel to `pending_input_spans`.
+    pub pending_input_attrs: vec.Vec(u16),
+    /// Scratch for the overlap-flattening sweep.
+    input_span_scratch: scratch.PaintScratch,
+    /// Staging buffer for sanitized span text. `pub` (P8.3) for
+    /// `View.text_untrusted`.
+    pub sanitize_buf: text.String,
+    /// The open `RichText` node, or `NO_NODE`.
+    pub active_rich: u32,
+    /// Frame generation; bumped by `reset` so stale tokens are rejected.
+    gen: u64,
+    /// Whether any builder call read the viewport size this frame.
+    pub reads_viewport: bool,
+    /// The active semantic theme.
+    pub theme: theme.Theme,
+    /// Text measurement method for this frame.
+    pub width_method: meas.WidthMethod,
+}
+
+// ---- construction -------------------------------------------------------------------
+
+/// Creates a new `View<Msg>` pre-sized for `cap` nodes.
+pub fn View(M: type).new(cap: u64, cols: u16, rows: u16, th: theme.Theme) -> View(M) {
+    var v: View(M) = View(M) {
+        decl: slab.Decl.new(cap),
+        msgs: vec.Vec(M).with_capacity(16),
+        open: vec.Vec(u32).with_capacity(32),
+        ids: vec.Vec(nid.Id).with_capacity(32),
+        scopes: vec.Vec(ScopeFrame).with_capacity(32),
+        cols: cols,
+        rows: rows,
+        now_ns: 0,
+        focused: nid.Id.none(),
+        hovered: nid.Id.none(),
+        hover_chain: vec.Vec(nid.Id).with_capacity(16),
+        mouse_col: -1,
+        mouse_row: -1,
+        last_node: slab.NO_NODE,
+        last_input_slot: -1,
+        pending_input_spans: vec.Vec(slab.RichSpan).new(),
+        pending_spans_ordered: true,
+        pending_spans_prev_end: 0,
+        pending_input_attrs: vec.Vec(u16).new(),
+        input_span_scratch: scratch.PaintScratch.new(),
+        sanitize_buf: text.String.new(),
+        active_rich: slab.NO_NODE,
+        gen: 0,
+        reads_viewport: false,
+        theme: th,
+        width_method: meas.WidthMethod.Unicode,
+    };
+    v.ids.push(nid.Id.root());
+    v.scopes.push(pure_frame());
+    return v;
+}
+
+
+// ---- reset / hover --------------------------------------------------------------------
+
+/// Resets the frame for a new build: clears the tree and every staging buffer,
+/// keeps all heap capacity, and bumps the generation so tokens handed out by
+/// the previous frame are rejected.
+pub fn View(M: type).reset(
+    self: ^View(M),
+    cols: u16,
+    rows: u16,
+    now_ns: u64,
+    focused: nid.Id,
+    hovered: nid.Id,
+    th: theme.Theme,
+) {
+    self.decl.clear();
+    self.msgs.clear();
+    self.open.clear();
+    self.ids.clear();
+    self.ids.push(nid.Id.root());
+    self.scopes.clear();
+    self.scopes.push(pure_frame());
+    self.cols = cols;
+    self.rows = rows;
+    self.now_ns = now_ns;
+    self.focused = focused;
+    self.hovered = hovered;
+    self.hover_chain.clear();
+    self.mouse_col = -1;
+    self.mouse_row = -1;
+    self.last_node = slab.NO_NODE;
+    self.last_input_slot = -1;
+    self.pending_input_spans.clear();
+    self.pending_spans_ordered = true;
+    self.pending_spans_prev_end = 0;
+    self.pending_input_attrs.clear();
+    self.input_span_scratch.clear();
+    self.sanitize_buf.clear();
+    self.active_rich = slab.NO_NODE;
+    self.gen = self.gen + 1;
+    self.reads_viewport = false;
+    self.theme = th;
+}/// Replaces the hover chain: the deepest node becomes `hovered`, and the chain
+/// drives `is_hovered` for ancestor highlighting.
+pub fn View(M: type).set_hover_chain(
+    self: ^View(M),
+    chain: &vec.Vec(nid.Id),
+    col: i16,
+    row: i16,
+) {
+    self.hover_chain.clear();
+    var i: usize = 0;
+    const n: usize = chain.len();
+    while i < n {
+        self.hover_chain.push(chain.get(i));
+        i = i + 1;
+    }
+    if chain.len() > 0 {
+        self.hovered = chain.get(0);
+    } else {
+        self.hovered = nid.Id.none();
+    }
+    self.mouse_col = col;
+    self.mouse_row = row;
+}
+
+// ---- node emission ----------------------------------------------------------------------
+
+/// Appends one node under the innermost open container (or as a root when the
+/// open stack is empty), wiring the parent/child/sibling chains.
+pub fn view_push_node(M: type, v: ^View(M), kind: slab.NodeKind, id: nid.Id) -> u32 {
+    const idx: u32 = v.decl.kind.len() as u32;
+    const n_open: usize = v.open.len();
+    var parent: u32 = slab.NO_NODE;
+    if n_open > 0 {
+        parent = v.open.get(n_open - 1);
+    }
+    var ff: u8 = 0;
+    if !nid.Id.is_none(id) && v.focused == id {
+        ff = ff | slab.FOCUS_ACTIVE;
+    }
+    if v.is_hovered(id) {
+        ff = ff | slab.FOCUS_HOVERED;
+    }
+    v.decl.id.push(id);
+    v.decl.kind.push(kind);
+    v.decl.parent.push(parent);
+    v.decl.first_child.push(slab.NO_NODE);
+    v.decl.last_child.push(slab.NO_NODE);
+    v.decl.next_sibling.push(slab.NO_NODE);
+    v.decl.style.push(packed.TuiStyle.zero());
+    v.decl.w.push(sty.Sizing.Hug);
+    v.decl.h.push(sty.Sizing.Hug);
+    v.decl.min_w.push(0);
+    v.decl.max_w.push(65535);
+    v.decl.min_h.push(0);
+    v.decl.max_h.push(65535);
+    v.decl.text_off.push(0);
+    v.decl.text_len.push(0);
+    v.decl.span_off.push(0);
+    v.decl.span_len.push(0);
+    v.decl.aux_color.push(0);
+    v.decl.slot.push(0);
+    v.decl.msg_idx.push(slab.NO_MSG);
+    v.decl.hover_msg_idx.push(slab.NO_MSG);
+    v.decl.pad_sides.push(0);
+    v.decl.focus_flags.push(ff);
+    if parent != slab.NO_NODE {
+        const pu: usize = parent as usize;
+        const prev: u32 = v.decl.last_child.get(pu);
+        if prev == slab.NO_NODE {
+            v.decl.first_child.set(pu, idx);
+        } else {
+            v.decl.next_sibling.set(prev as usize, idx);
+        }
+        v.decl.last_child.set(pu, idx);
+    }
+    v.last_node = idx;
+    return idx;
+}
+/// Whether `id` is the hovered node or an ancestor of it in the hover chain.
+pub fn View(M: type).is_hovered(self: ref(View(M)), id: nid.Id) -> bool {
+    if nid.Id.is_none(id) {
+        return false;
+    }
+    var i: usize = 0;
+    const n: usize = self.hover_chain.len();
+    while i < n {
+        if self.hover_chain.get(i) == id {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Appends a text leaf carrying `s`, returning its `(off, len)` in `Decl.text`.
+pub fn view_push_text(M: type, v: ^View(M), s: str) -> (u32, u32) {
+    const off: u32 = v.decl.text.len() as u32;
+    v.decl.text.push_str(s);
+    const len: u32 = (v.decl.text.len() - (off as usize)) as u32;
+    return (off, len);
+}
+
+/// Appends a text leaf styled by `o` and pointing at `[off, off + len)`.
+pub fn view_push_text_node(M: type, v: ^View(M), off: u32, len: u32, o: sty.TextOptions) -> u32 {
+    const idx: u32 = view_push_node(M, v, slab.NodeKind.Text, nid.Id.none());
+    v.decl.style.set(idx as usize, packed.TuiStyle {
+        fg: o.foreground.raw,
+        bg: o.background.raw,
+        attr: sty.TextOptions.resolved_attributes(o),
+        border: 0,
+        gap: 0,
+        align: 0,
+        flags: view_text_flags(o),
+    });
+    v.decl.w.set(idx as usize, o.width);
+    v.decl.h.set(idx as usize, o.height);
+    v.decl.text_off.set(idx as usize, off);
+    v.decl.text_len.set(idx as usize, len);
+    return idx;
+}
+// ---- text leaves ------------------------------------------------------------------------
+
+/// Maps a `TextOptions` truncation side onto the packed `SFLAG_CUT_*` bit.
+pub fn text_cut_flag(o: sty.TextOptions) -> u8 {
+    match o.cut {
+        sty.Cut.Right => {
+            return 0;
+        },
+        sty.Cut.Left => {
+            return packed.SFLAG_CUT_LEFT;
+        },
+        sty.Cut.Middle => {
+            return packed.SFLAG_CUT_MIDDLE;
+        },
+    }
+}
+
+/// Maps a `TextOptions` alignment onto the packed `SFLAG_TEXT_*` bit.
+pub fn text_align_flag(o: sty.TextOptions) -> u8 {
+    match o.align {
+        sty.TextAlign.Start => {
+            return 0;
+        },
+        sty.TextAlign.Center => {
+            return packed.SFLAG_TEXT_CENTER;
+        },
+        sty.TextAlign.End => {
+            return packed.SFLAG_TEXT_RIGHT;
+        },
+    }
+}
+
+/// The packed text flags for `o`: wrap, truncation side, and alignment.
+pub fn view_text_flags(o: sty.TextOptions) -> u8 {
+    var f: u8 = text_cut_flag(o) | text_align_flag(o);
+    if o.wrap {
+        f = f | packed.SFLAG_WRAP;
+    }
+    return f;
+}// ---- id scopes ----------------------------------------------------------------------------
+
+/// Builds an `IdScope` token. Private: only `push_key` / `push_index` mint one.
+pub fn id_scope(depth: usize, gen: u64) -> IdScope {
+    return IdScope { depth: depth, gen: gen };
+}
+
+/// The `Id` children of the current scope resolve under.
+pub fn View(M: type).scope_id(self: ^View(M)) -> nid.Id {
+    return cur_scope_id(M, self);
+}
+
+/// The `Id` at the top of the current scope stack (the root when empty).
+pub fn cur_scope_id(M: type, v: ^View(M)) -> nid.Id {
+    const n: usize = v.ids.len();
+    if n == 0 {
+        return nid.Id.root();
+    }
+    return v.ids.get(v.ids.len() - 1);
+}
+
+
+/// The child `Id` a leaf named `key` gets under the current `Id` scope.
+/// Additive (P10.1): input.craft's themed text-input builder resolves focus
+/// through it, and it saves every leaf emitter from repeating
+/// `nid.Id.child(cur_scope_id(M, v), key)`.
+pub fn View(M: type).child_id(self: ^View(M), key: str) -> nid.Id {
+    return nid.Id.child(cur_scope_id(M, self), key);
+}
+
+/// Consumes the next ordinal in the active `Id` scope and derives a
+/// domain-tag-3 auto-`Id` under the current scope.
+pub fn next_auto_id(M: type, v: ^View(M)) -> nid.Id {
+    const n: usize = v.scopes.len();
+    var frame: ScopeFrame = v.scopes.get(v.scopes.len() - 1);
+    const ord: u32 = frame.next_ordinal;
+    frame.next_ordinal = ord + 1;
+    v.scopes.set(v.scopes.len() - 1, frame);
+    return nid.auto_id(cur_scope_id(M, v), ord as u64);
+}
+
+/// Pushes a named key scope, isolating descendant keys. Close with
+/// `View.pop_scope`.
+pub fn View(M: type).push_key(self: ^View(M), key: str) -> IdScope {
+    const depth: usize = self.ids.len();
+    const next: nid.Id = nid.Id.child(cur_scope_id(M, self), key);
+    self.ids.push(next);
+    self.scopes.push(pure_frame());
+    return id_scope(depth, self.gen);
+}
+
+/// Pushes an indexed key scope for loop iterations that share child keys.
+/// Close with `View.pop_scope`.
+pub fn View(M: type).push_index(self: ^View(M), at: u64) -> IdScope {
+    const depth: usize = self.ids.len();
+    const next: nid.Id = nid.Id.index(cur_scope_id(M, self), at);
+    self.ids.push(next);
+    self.scopes.push(pure_frame());
+    return id_scope(depth, self.gen);
+}
+
+/// Closes the innermost keyed or indexed scope, rejecting a stale token or one
+/// whose stack depth no longer matches (an out-of-order close).
+pub fn View(M: type).pop_scope(self: ^View(M), tok: IdScope) -> ViewErr {
+    if tok.gen != self.gen {
+        return ViewErr.StaleFrame;
+    }
+    const n: usize = self.ids.len();
+    if n == 0 || n - 1 != tok.depth {
+        return ViewErr.ScopeDepth;
+    }
+    self.ids.truncate(tok.depth);
+    if self.scopes.len() > 0 {
+        self.scopes.truncate(self.scopes.len() - 1);
+    }
+    return ViewErr.Done;
+}
+// ---- container open ----------------------------------------------------------------------
+
+/// Opens one layout container: pushes the node, records the id scope, and
+/// returns the token. `keyed` containers own their own `Id` scope and a fresh
+/// auto-`Id` ordinal counter; unkeyed ones are transparent to descendants.
+pub fn view_open_container(
+    M: type,
+    v: ^View(M),
+    kind: slab.NodeKind,
+    id: nid.Id,
+    b: sty.Box,
+    gap: u8,
+    slot: u32,
+    extra_flags: u8,
+    extra_ff: u8,
+) -> Group {
+    const keyed: bool = !nid.Id.is_none(id);
+    const has_hover_bg: bool = !b.hover_background.is_default();
+    var node_id: nid.Id = id;
+    if !keyed && (b.focusable || !b.hover_background.is_default()) {
+        node_id = next_auto_id(M, v);
+    }
+    var bg: color.PackedColor = b.background;
+    if !b.hover_background.is_default() && v.is_hovered(node_id) {
+        bg = b.hover_background;
+    }
+    var st: packed.TuiStyle = packed.TuiStyle.zero();
+    st.bg = bg.raw;
+    st.border = packed.pack_border(b.border);
+    st.gap = gap;
+    st.align = packed.pack_align_enum(b.align, b.justify);
+    st.flags = extra_flags;
+    if b.clip {
+        st.flags = st.flags | packed.SFLAG_CLIP;
+    }
+    var ff: u8 = extra_ff;
+    if b.focusable {
+        ff = ff | slab.FOCUS_CAN;
+    }
+    if b.selected {
+        ff = ff | slab.FOCUS_SELECTED;
+    }
+    const node: u32 = view_push_node(M, v, kind, node_id);
+    v.decl.style.set(node as usize, st);
+    v.decl.w.set(node as usize, b.width);
+    v.decl.h.set(node as usize, b.height);
+    v.decl.min_w.set(node as usize, b.min_width);
+    v.decl.max_w.set(node as usize, b.max_width);
+    v.decl.min_h.set(node as usize, b.min_height);
+    v.decl.max_h.set(node as usize, b.max_height);
+    v.decl.aux_color.set(node as usize, b.border_color.raw);
+    v.decl.slot.set(node as usize, slot);
+    v.decl.pad_sides.set(node as usize, packed.pack_insets(b.padding));
+    const base_ff: u8 = v.decl.focus_flags.get(node as usize);
+    v.decl.focus_flags.set(node as usize, base_ff | ff);
+    var pushed: nid.Id = cur_scope_id(M, v);
+    if keyed {
+        pushed = id;
+    }
+    const ids_depth: usize = v.ids.len();
+    const scope_depth: usize = v.scopes.len();
+    v.open.push(node);
+    v.ids.push(pushed);
+    if keyed {
+        v.scopes.push(container_frame());
+    }
+    return Group { node: node, ids_depth: ids_depth, scope_depth: scope_depth, gen: v.gen };
+}
+
+/// Opens an unkeyed single-child `Box` container (transparent to descendant
+/// `Id` scopes). Close with `View.end`.
+pub fn View(M: type).open_box(self: ^View(M), b: sty.Box) -> Group {
+    return view_open_container(M, self, slab.NodeKind.Box, nid.Id.none(), b, 0, 0, 0, 0);
+}
+
+/// Opens a keyed `Box` container. Close with `View.end`.
+pub fn View(M: type).open_box_keyed(self: ^View(M), key: str, b: sty.Box) -> Group {
+    const id: nid.Id = nid.Id.child(self.scope_id(), key);
+    return view_open_container(M, self, slab.NodeKind.Box, id, b, 0, 0, 0, 0);
+}
+
+/// Opens an unkeyed horizontal stack. Close with `View.end`.
+pub fn View(M: type).open_row(self: ^View(M), b: sty.Box) -> Group {
+    return view_open_container(M, self, slab.NodeKind.Row, nid.Id.none(), b, b.gap, 0, 0, 0);
+}
+
+/// Opens a keyed horizontal stack. Close with `View.end`.
+pub fn View(M: type).open_row_keyed(self: ^View(M), key: str, b: sty.Box) -> Group {
+    const id: nid.Id = nid.Id.child(self.scope_id(), key);
+    return view_open_container(M, self, slab.NodeKind.Row, id, b, b.gap, 0, 0, 0);
+}
+
+/// Opens an unkeyed vertical stack. Close with `View.end`.
+pub fn View(M: type).open_col(self: ^View(M), b: sty.Box) -> Group {
+    return view_open_container(M, self, slab.NodeKind.Col, nid.Id.none(), b, b.gap, 0, 0, 0);
+}
+
+/// Opens a keyed vertical stack. Close with `View.end`.
+pub fn View(M: type).open_col_keyed(self: ^View(M), key: str, b: sty.Box) -> Group {
+    const id: nid.Id = nid.Id.child(self.scope_id(), key);
+    return view_open_container(M, self, slab.NodeKind.Col, id, b, b.gap, 0, 0, 0);
+}/// Opens a scrollable vertical container. Close with `View.end`.
+pub fn View(M: type).open_scroll(self: ^View(M), key: str, scroll: sty.Scroll) -> Group {
+    const id: nid.Id = nid.Id.child(cur_scope_id(M, self), key);
+    const slot: u32 = self.decl.scrolls.len() as u32;
+    const b: sty.Box = sty.Scroll.to_box(scroll);
+    const g: Group = view_open_container(
+        M, self, slab.NodeKind.Scroll, id, b, b.gap, slot, 0, 0,
+    );
+    self.decl.scrolls.push(slab.ScrollSlot {
+        id: id,
+        node: g.node_index(),
+        offset_y: scroll.offset_y,
+        offset_x: scroll.offset_x,
+        scrollbar: scroll.scrollbar,
+    });
+    return g;
+}
+
+/// Opens an overlay container (painted above normal flow). Close with `View.end`.
+pub fn View(M: type).open_overlay(
+    self: ^View(M),
+    key: str,
+    overlay: sty.Overlay,
+) -> Group {
+    const id: nid.Id = nid.Id.child(cur_scope_id(M, self), key);
+    const slot: u32 = self.decl.overlays.len() as u32;
+    const b: sty.Box = overlay.to_box();
+    var extra_flags: u8 = packed.SFLAG_OVERLAY;
+    if overlay.backdrop {
+        extra_flags = extra_flags | packed.SFLAG_BACKDROP;
+    }
+    var extra_ff: u8 = 0;
+    if overlay.trap_focus {
+        extra_ff = slab.FOCUS_TRAP;
+    }
+    const g: Group = view_open_container(
+        M, self, slab.NodeKind.Overlay, id, b, b.gap, slot, extra_flags, extra_ff,
+    );
+    self.decl.overlays.push(slab.OverlaySlot {
+        node: g.node_index(),
+        anchor: packed.pack_anchor(overlay.anchor),
+        backdrop_alpha: overlay.backdrop_alpha,
+        offset_x: overlay.offset_x,
+        offset_y: overlay.offset_y,
+        backdrop_msg_idx: slab.NO_MSG,
+    });
+    return g;
+}/// Closes the innermost opened container. Returns `NotInnermost` when the
+/// token is not the top of the open stack (out-of-order or replayed close) and
+/// `StaleFrame` when it came from an earlier frame; the builder is left
+/// untouched on rejection.
+pub fn View(M: type).end(self: ^View(M), g: Group) -> ViewErr {
+    if g.gen != self.gen {
+        return ViewErr.StaleFrame;
+    }
+    const n_open: usize = self.open.len();
+    if n_open == 0 {
+        return ViewErr.NotInnermost;
+    }
+    if self.open.get(n_open - 1) != g.node {
+        return ViewErr.NotInnermost;
+    }
+    if self.ids.len() != g.ids_depth + 1 {
+        return ViewErr.ScopeDepth;
+    }
+    self.open.truncate(n_open - 1);
+    self.ids.truncate(g.ids_depth);
+    if self.scopes.len() > g.scope_depth {
+        self.scopes.truncate(g.scope_depth);
+    }
+    self.last_node = g.node;
+    return ViewErr.Done;
+}// ---- rich text leaf -----------------------------------------------------------------------
+
+/// Opens an inline multi-span `RichText` leaf. Add spans through the leaf
+/// helpers and close with `View.end_rich`.
+pub fn View(M: type).open_rich(self: ^View(M), o: sty.TextOptions) -> RichGroup {
+    if self.active_rich != slab.NO_NODE {
+        return rich_group_dead();
+    }
+    var st: packed.TuiStyle = packed.TuiStyle.zero();
+    st.fg = o.foreground.raw;
+    st.bg = o.background.raw;
+    st.attr = sty.TextOptions.resolved_attributes(o);
+    st.flags = view_text_flags(o);
+    const span_start: u32 = self.decl.spans.len() as u32;
+    const node: u32 = view_push_node(M, self, slab.NodeKind.RichText, nid.Id.none());
+    self.decl.style.set(node as usize, st);
+    self.decl.w.set(node as usize, o.width);
+    self.decl.h.set(node as usize, o.height);
+    self.decl.span_off.set(node as usize, span_start);
+    self.active_rich = node;
+    return RichGroup { node: node, span_start: span_start, gen: self.gen };
+}
+
+/// Finishes an open `RichText` leaf, rejecting a nested open, a stale token, or
+/// a token whose span window no longer matches.
+pub fn View(M: type).end_rich(self: ^View(M), g: RichGroup) -> ViewErr {
+    if g.gen != self.gen {
+        return ViewErr.StaleFrame;
+    }
+    const node: u32 = g.node_index();
+    if node == slab.NO_NODE || self.active_rich != node {
+        return ViewErr.RichStale;
+    }
+    const start: u32 = self.decl.span_off.get(node as usize);
+    const now: u32 = self.decl.spans.len() as u32;
+    if start > now {
+        return ViewErr.RichStale;
+    }
+    self.decl.span_len.set(node as usize, now - start);
+    self.active_rich = slab.NO_NODE;
+    self.last_node = node;
+    return ViewErr.Done;
+}/// A dead `RichGroup` token: returned when `open_rich` is called while another
+/// `RichText` leaf is already open. `end_rich` rejects it as `RichStale`.
+pub fn rich_group_dead() -> RichGroup {
+    return RichGroup { node: slab.NO_NODE, span_start: 0, gen: 0 };
+}// ---- frame queries ----------------------------------------------------------------------------
+
+/// Viewport width in cells. `reads_viewport` is set so the runtime can tell
+/// whether the frame's layout depended on the viewport size.
+pub fn View(M: type).width(self: ^View(M)) -> u16 {
+    self.reads_viewport = true;
+    return self.cols;
+}
+
+/// Viewport height in cells (marks `reads_viewport`).
+pub fn View(M: type).height(self: ^View(M)) -> u16 {
+    self.reads_viewport = true;
+    return self.rows;
+}
+
+/// Current frame timestamp in nanoseconds.
+pub fn View(M: type).now(self: ref(View(M))) -> u64 {
+    return self.now_ns;
+}
+
+/// Resolved terminal color depth of the active theme.
+pub fn View(M: type).color_depth(self: ref(View(M))) -> theme.ColorDepth {
+    return self.theme.depth;
+}
+
+/// Replaces the active theme, returning the previous one. Pair with
+/// `View.restore_theme` in a `defer` block to reproduce Upstream's `with_theme`.
+pub fn View(M: type).swap_theme(self: ^View(M), next: theme.Theme) -> theme.Theme {
+    const prev: theme.Theme = self.theme;
+    self.theme = next;
+    return prev;
+}
+
+/// Installs a theme saved by `View.swap_theme` (the `defer` half of Upstream's
+/// `with_theme`).
+pub fn View(M: type).restore_theme(self: ^View(M), saved: theme.Theme) {
+    self.theme = saved;
+}/// Whether the node currently holds keyboard focus (the builder's own notion,
+/// independent of the hit-test path).
+pub fn View(M: type).is_focused(self: ref(View(M)), id: nid.Id) -> bool {
+    return !nid.Id.is_none(id) && self.focused == id;
+}
+
+/// Index of the most recently emitted (or closed) node, or `None`.
+pub fn View(M: type).last_node_index(self: ref(View(M))) -> Option(u32) {
+    if self.last_node == slab.NO_NODE {
+        return Option.None;
+    }
+    return Option.Some(self.last_node);
+}
+
+/// Identity of the most recently emitted (or closed) node.
+pub fn View(M: type).last_id(self: ref(View(M))) -> nid.Id {
+    if self.last_node == slab.NO_NODE {
+        return nid.Id.none();
+    }
+    return self.decl.id.get(self.last_node as usize);
+}
+
+/// Whether the innermost keyed container of the current scope is hovered.
+pub fn View(M: type).scope_hovered(self: ref(View(M))) -> bool {
+    const n: usize = self.scopes.len();
+    if n == 0 {
+        return false;
+    }
+    return self.scopes.get(self.scopes.len() - 1).kind == ScopeKind.Container;
+}
+// ---- staged rich spans ----------------------------------------------------------------------
+
+/// Appends the spans staged for `last_input_slot` into `decl.spans` /
+/// `decl.span_attr` and clears the staging buffers (keeping capacity). Already
+/// sorted, disjoint spans are copied straight through; overlapping or unsorted
+/// spans are flattened through `input_span_scratch` so a warm frame stays
+/// zero-alloc.
+pub fn view_flush_input_spans(M: type, v: ^View(M)) {
+    const pn: usize = v.pending_input_spans.len();
+    if pn == 0 {
+        v.pending_spans_ordered = true;
+        v.pending_spans_prev_end = 0;
+        v.pending_input_attrs.clear();
+        return;
+    }
+    if v.last_input_slot >= 0 && v.pending_input_attrs.len() == pn {
+        const slot: usize = v.last_input_slot as usize;
+        if slot < v.decl.inputs.len() {
+            const ni: usize = v.decl.inputs.get(slot).node as usize;
+            const sp_len: usize = v.decl.spans.len();
+            if ni < v.decl.kind.len()
+                && v.decl.kind.get(ni) == slab.NodeKind.Input
+                && sp_len < 4294967295
+            {
+                if v.pending_spans_ordered {
+                    if pn <= 4294967295 - sp_len {
+                        v.decl.span_off.set(ni, sp_len as u32);
+                        var k: usize = 0;
+                        while k < pn {
+                            v.decl.spans.push(v.pending_input_spans.get(k));
+                            v.decl.span_attr.push(v.pending_input_attrs.get(k));
+                            k = k + 1;
+                        }
+                        v.decl.span_len.set(ni, pn as u32);
+                    }
+                } else {
+                    const tlen: u64 = v.decl.text_len.get(ni) as u64;
+                    const wrote: u64 = scratch.flatten_spans_append(
+                        &v.pending_input_spans,
+                        &v.pending_input_attrs,
+                        0,
+                        tlen,
+                        ^v.input_span_scratch,
+                        ^v.decl.spans,
+                        ^v.decl.span_attr,
+                    );
+                    if wrote > 0 {
+                        v.decl.span_off.set(ni, sp_len as u32);
+                        v.decl.span_len.set(ni, wrote as u32);
+                    }
+                }
+            }
+        }
+    }
+    v.pending_input_spans.clear();
+    v.pending_spans_ordered = true;
+    v.pending_spans_prev_end = 0;
+    v.pending_input_attrs.clear();
+}
+
+/// Verifies every opened container is closed and flushes the staged input
+/// spans into `decl` before layout or painting reads it.
+pub fn View(M: type).finish_build(self: ^View(M)) -> ViewErr {
+    if self.open.len() > 0 {
+        return ViewErr.Unclosed;
+    }
+    if self.active_rich != slab.NO_NODE {
+        return ViewErr.RichActive;
+    }
+    view_flush_input_spans(M, self);
+    self.last_input_slot = -1;
+    return ViewErr.Done;
+}
+
+// ==========================================================================
+// PART 2 (P8.2): container block builders, keyed/indexed variants, auto-Ids.
+//
+// Upstream spells these as `@inline` trailing-closure blocks (`v.row(b) { ... }`,
+// `v.keyed(k) { ... }`). Craft has no trailing closures, and a closure cannot
+// capture a generic `View(M)` (see the P8.1 `with_theme` note), so each block
+// form is a method taking a *body callback* `body: (^View(M)) -> void`: it opens
+// the container/scope, invokes the body with the mutably-borrowed view, then
+// closes it and returns the close's `ViewErr`.
+//
+// DEVIATION (bodies): Upstream's trailing closures can capture surrounding state.
+// A Craft body callback is a plain function pointer, so it must be a named
+// function or a capture-free closure; it receives the view as its only argument
+// and cannot close over locals. Stateful bodies must be restructured to thread
+// their state through the view or through arguments.
+//
+// DEVIATION (name): Upstream's `View.box` block form is exposed as `View.box_block`
+// because `box` is a Craft builtin and a method named `box` fails to lower
+// (`E600-slice`), the same collision that renamed `Grid.box` to `Grid.border`.
+// Every other block form keeps its Upstream name.
+//
+// The auto-`Id` rules are unchanged from part 1 and live in `view_open_container`
+// (an unkeyed container that is `focusable` or has a non-default `hover_background`
+// consumes a per-scope ordinal auto-`Id` while staying transparent to descendant
+// scopes; a keyed container owns its own scope). The block forms simply route
+// through the same openers, so they inherit those rules. See demos/p8_view2.craft.
+// ==========================================================================
+
+/// Unkeyed `Box` container block (Upstream's `View.box`, renamed `box_block`).
+/// The body emits the box's single child.
+pub fn View(M: type).box_block(self: ^View(M), b: sty.Box, body: (^View(M)) -> void) -> ViewErr {
+    const g: Group = self.open_box(b);
+    body(self);
+    return self.end(g);
+}
+
+/// Keyed `Box` container block (Upstream's `View.box_keyed`).
+pub fn View(M: type).box_keyed(self: ^View(M), key: str, b: sty.Box, body: (^View(M)) -> void) -> ViewErr {
+    const g: Group = self.open_box_keyed(key, b);
+    body(self);
+    return self.end(g);
+}
+
+/// Unkeyed horizontal stack block (Upstream's `View.row`).
+pub fn View(M: type).row(self: ^View(M), b: sty.Box, body: (^View(M)) -> void) -> ViewErr {
+    const g: Group = self.open_row(b);
+    body(self);
+    return self.end(g);
+}
+
+/// Keyed horizontal stack block (Upstream's `View.row_keyed`).
+pub fn View(M: type).row_keyed(self: ^View(M), key: str, b: sty.Box, body: (^View(M)) -> void) -> ViewErr {
+    const g: Group = self.open_row_keyed(key, b);
+    body(self);
+    return self.end(g);
+}
+
+/// Unkeyed vertical stack block (Upstream's `View.col`).
+pub fn View(M: type).col(self: ^View(M), b: sty.Box, body: (^View(M)) -> void) -> ViewErr {
+    const g: Group = self.open_col(b);
+    body(self);
+    return self.end(g);
+}
+
+/// Keyed vertical stack block (Upstream's `View.col_keyed`).
+pub fn View(M: type).col_keyed(self: ^View(M), key: str, b: sty.Box, body: (^View(M)) -> void) -> ViewErr {
+    const g: Group = self.open_col_keyed(key, b);
+    body(self);
+    return self.end(g);
+}
+
+/// `Scroll` container block (Upstream's `View.scroll`).
+pub fn View(M: type).scroll(self: ^View(M), key: str, scroll: sty.Scroll, body: (^View(M)) -> void) -> ViewErr {
+    const g: Group = self.open_scroll(key, scroll);
+    body(self);
+    return self.end(g);
+}
+
+/// `Overlay` container block (Upstream's `View.overlay`).
+pub fn View(M: type).overlay(self: ^View(M), key: str, ov: sty.Overlay, body: (^View(M)) -> void) -> ViewErr {
+    const g: Group = self.open_overlay(key, ov);
+    body(self);
+    return self.end(g);
+}
+
+/// Named key scope block (Upstream's `View.keyed`): isolates descendant keys.
+/// Emits no node of its own.
+pub fn View(M: type).keyed(self: ^View(M), key: str, body: (^View(M)) -> void) -> ViewErr {
+    const tok: IdScope = self.push_key(key);
+    body(self);
+    return self.pop_scope(tok);
+}
+
+/// Indexed key scope block (Upstream's `View.indexed`): for loop iterations that
+/// share child keys. Emits no node of its own.
+pub fn View(M: type).indexed(self: ^View(M), at: u64, body: (^View(M)) -> void) -> ViewErr {
+    const tok: IdScope = self.push_index(at);
+    body(self);
+    return self.pop_scope(tok);
+}

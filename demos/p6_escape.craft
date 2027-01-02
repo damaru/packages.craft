@@ -1,0 +1,170 @@
+// p6_escape.craft — P6.1 demo: terminal escape-sequence decoder.
+//
+// Feeds byte sequences through `escape.decode` / `escape.decode_all` and asserts
+// the decoded event + consumed length against hand-computed expectations: plain
+// text, C0/DEL control bytes, cursor/function keys (CSI + SS3), SGR 1006 and X10
+// mouse, bracketed-paste delimiters, OSC/DCS/APC control strings, Kitty keys,
+// focus, frames and resize. Mirrors the upstream terminal/input/escape.
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use text = include(std/str.craft);
+use vec = include(std/vec.craft);
+use esc = include(../terminal/src/escape.craft);
+
+// Build a byte buffer from a literal (const-generic so the length is checked).
+fn mkb(const N: usize, bs: [N]u8) -> text.String {
+    var out: text.String = text.String.new();
+    var i: usize = 0;
+    while i < N {
+        out.push_byte(bs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// One-event check with `final = true`.
+fn chk(label: str, bs: text.String, want: str, want_n: u64) -> u32 {
+    const p: esc.TiPiece = esc.decode(bs.as_str(), true, esc.input_form_base(), false, esc.options_base());
+    const desc: text.String = esc.describe(p.ev);
+    const got: str = desc.as_str();
+    if got != want || p.n != want_n {
+        io.println("FAIL:", label);
+        io.println("   got:", got, "n:", p.n);
+        io.println("  want:", want, "n:", want_n);
+        return 1;
+    }
+    return 0;
+}
+
+// Incomplete-input check with `final = false` (must yield Event.None, n = 0).
+fn chk_pending(label: str, bs: text.String) -> u32 {
+    const p: esc.TiPiece = esc.decode(bs.as_str(), false, esc.input_form_base(), false, esc.options_base());
+    const desc: text.String = esc.describe(p.ev);
+    const got: str = desc.as_str();
+    if got != "None" || p.n != 0 {
+        io.println("FAIL:", label);
+        io.println("   got:", got, "n:", p.n);
+        io.println("  want: None n: 0");
+        return 1;
+    }
+    return 0;
+}
+
+// Decode every event and compare the "|"-joined renderings.
+fn chk_all(label: str, bs: text.String, want: str) -> u32 {
+    var evs: vec.Vec(esc.Event) = vec.Vec(esc.Event).new();
+    esc.decode_all(bs.as_str(), true, esc.input_form_base(), esc.options_base(), ^evs);
+    var joined: text.String = text.String.new();
+    var i: usize = 0;
+    while i < evs.len {
+        if i > 0 {
+            joined.push_str("|");
+        }
+        const d: text.String = esc.describe(evs[i]);
+        joined.push_str(d.as_str());
+        i = i + 1;
+    }
+    if joined.as_str() != want {
+        io.println("FAIL:", label);
+        io.println("   got:", joined.as_str());
+        io.println("  want:", want);
+        return 1;
+    }
+    return 0;
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+
+    // ---- plain text ----------------------------------------------------------
+    fails = fails + chk("lower a", mkb(1, [0x61]), "Key(97,0,1,97,-)", 1);
+    fails = fails + chk("upper A (key->a)", mkb(1, [0x41]), "Key(65,0,1,97,-)", 1);
+    fails = fails + chk("UTF-8 e-acute", mkb(2, [0xc3, 0xa9]), "Key(233,0,1,233,-)", 2);
+
+    // ---- control bytes -------------------------------------------------------
+    fails = fails + chk("CR -> Enter", mkb(1, [0x0d]), "Key(13,0,1,13,-)", 1);
+    fails = fails + chk("LF -> Enter", mkb(1, [0x0a]), "Key(13,0,1,13,-)", 1);
+    fails = fails + chk("TAB", mkb(1, [0x09]), "Key(9,0,1,9,-)", 1);
+    fails = fails + chk("Ctrl+C", mkb(1, [0x03]), "Key(99,4,1,99,-)", 1);
+    fails = fails + chk("NUL -> Ctrl+Space", mkb(1, [0x00]), "Key(32,4,1,32,-)", 1);
+    fails = fails + chk("DEL -> Backspace", mkb(1, [0x7f]), "Key(127,0,1,127,-)", 1);
+
+    // ---- cursor / function keys (CSI letter finals) -------------------------
+    fails = fails + chk("CSI A up", mkb(3, [0x1b, 0x5b, 0x41]), "Key(57352,0,1,57352,-)", 3);
+    fails = fails + chk("CSI B down", mkb(3, [0x1b, 0x5b, 0x42]), "Key(57353,0,1,57353,-)", 3);
+    fails = fails + chk("CSI C right", mkb(3, [0x1b, 0x5b, 0x43]), "Key(57351,0,1,57351,-)", 3);
+    fails = fails + chk("CSI D left", mkb(3, [0x1b, 0x5b, 0x44]), "Key(57350,0,1,57350,-)", 3);
+
+    // ---- tilde keys ----------------------------------------------------------
+    fails = fails + chk("CSI 1~ Home", mkb(4, [0x1b, 0x5b, 0x31, 0x7e]), "Key(57356,0,1,57356,-)", 4);
+    fails = fails + chk("CSI 2~ Insert", mkb(4, [0x1b, 0x5b, 0x32, 0x7e]), "Key(57348,0,1,57348,-)", 4);
+    fails = fails + chk("CSI 11~ F1", mkb(5, [0x1b, 0x5b, 0x31, 0x31, 0x7e]), "Key(57364,0,1,57364,-)", 5);
+
+    // ---- SS3 -----------------------------------------------------------------
+    fails = fails + chk("SS3 A up", mkb(3, [0x1b, 0x4f, 0x41]), "Key(57352,0,1,57352,-)", 3);
+    fails = fails + chk("SS3 P F1", mkb(3, [0x1b, 0x4f, 0x50]), "Key(57364,0,1,57364,-)", 3);
+
+    // ---- SGR (unknown CSI) ---------------------------------------------------
+    fails = fails + chk("CSI 31m SGR", mkb(5, [0x1b, 0x5b, 0x33, 0x31, 0x6d]), "Unknown(0,5)", 5);
+
+    // ---- SGR 1006 mouse ------------------------------------------------------
+    fails = fails + chk("mouse press 10,20", mkb(11, [0x1b, 0x5b, 0x3c, 0x30, 0x3b, 0x31, 0x30, 0x3b, 0x32, 0x30, 0x4d]), "Mouse(0,0,9,19,0,128,128)", 11);
+    fails = fails + chk("mouse release", mkb(11, [0x1b, 0x5b, 0x3c, 0x30, 0x3b, 0x31, 0x30, 0x3b, 0x32, 0x30, 0x6d]), "Mouse(1,0,9,19,0,128,128)", 11);
+    fails = fails + chk("mouse wheel up", mkb(12, [0x1b, 0x5b, 0x3c, 0x36, 0x34, 0x3b, 0x31, 0x30, 0x3b, 0x32, 0x30, 0x4d]), "Mouse(4,0,9,19,0,128,128)", 12);
+
+    // ---- X10 mouse -----------------------------------------------------------
+    fails = fails + chk("X10 mouse col5 row3", mkb(6, [0x1b, 0x5b, 0x4d, 0x20, 0x25, 0x23]), "Mouse(0,0,4,2,0,128,128)", 6);
+
+    // ---- bracketed-paste delimiters -----------------------------------------
+    fails = fails + chk("CSI 200~ paste open", mkb(6, [0x1b, 0x5b, 0x32, 0x30, 0x30, 0x7e]), "Paste(6,0)", 6);
+    fails = fails + chk("CSI 201~ paste close", mkb(6, [0x1b, 0x5b, 0x32, 0x30, 0x31, 0x7e]), "Unknown(0,6)", 6);
+
+    // ---- OSC / DCS / APC control strings ------------------------------------
+    fails = fails + chk("OSC title BEL", mkb(7, [0x1b, 0x5d, 0x30, 0x3b, 0x68, 0x69, 0x07]), "Unknown(0,7)", 7);
+    fails = fails + chk("OSC title ST", mkb(8, [0x1b, 0x5d, 0x30, 0x3b, 0x68, 0x69, 0x1b, 0x5c]), "Unknown(0,8)", 8);
+    fails = fails + chk("DCS ST", mkb(5, [0x1b, 0x50, 0x78, 0x1b, 0x5c]), "Unknown(0,5)", 5);
+    fails = fails + chk("APC ST", mkb(5, [0x1b, 0x5f, 0x78, 0x1b, 0x5c]), "Unknown(0,5)", 5);
+
+    // ---- unterminated / truncated / Alt+Escape ------------------------------
+    fails = fails + chk("truncated CSI final", mkb(4, [0x1b, 0x5b, 0x33, 0x31]), "Unknown(0,4)", 4);
+    fails = fails + chk("lone ESC final", mkb(1, [0x1b]), "Key(27,0,1,27,-)", 1);
+    fails = fails + chk("ESC ESC -> Alt+Esc", mkb(2, [0x1b, 0x1b]), "Key(27,2,1,27,-)", 2);
+    fails = fails + chk("ESC [ incomplete -> Alt+[", mkb(2, [0x1b, 0x5b]), "Key(91,2,1,91,-)", 2);
+
+    // incomplete input (final = false) must wait
+    fails = fails + chk_pending("truncated CSI pending", mkb(4, [0x1b, 0x5b, 0x33, 0x31]));
+    fails = fails + chk_pending("lone ESC pending", mkb(1, [0x1b]));
+    fails = fails + chk_pending("OSC unterminated pending", mkb(4, [0x1b, 0x5d, 0x30, 0x3b]));
+
+    // ---- invalid bytes -------------------------------------------------------
+    fails = fails + chk("raw 0xff", mkb(1, [0xff]), "Unknown(0,1)", 1);
+
+    // ---- Kitty / replies / focus / frames / resize --------------------------
+    fails = fails + chk("Kitty CSI 97;5u", mkb(7, [0x1b, 0x5b, 0x39, 0x37, 0x3b, 0x35, 0x75]), "Key(97,4,1,97,-)", 7);
+    fails = fails + chk("DA1 CSI ?c", mkb(4, [0x1b, 0x5b, 0x3f, 0x63]), "DeviceAttrs", 4);
+    fails = fails + chk("KittyFlags CSI ?1u", mkb(5, [0x1b, 0x5b, 0x3f, 0x31, 0x75]), "KittyFlags(1)", 5);
+    fails = fails + chk("focus in CSI I", mkb(3, [0x1b, 0x5b, 0x49]), "Focus(1)", 3);
+    fails = fails + chk("focus out CSI O", mkb(3, [0x1b, 0x5b, 0x4f]), "Focus(0)", 3);
+    fails = fails + chk("frames CSI =5;0w", mkb(7, [0x1b, 0x5b, 0x3d, 0x35, 0x3b, 0x30, 0x77]), "Frames(5,0)", 7);
+    fails = fails + chk("resize CSI 48;24;80;0;0t", mkb(15, [0x1b, 0x5b, 0x34, 0x38, 0x3b, 0x32, 0x34, 0x3b, 0x38, 0x30, 0x3b, 0x30, 0x3b, 0x30, 0x74]), "Resize(80,24,0,0,1)", 15);
+
+    // ---- multi-event stream (decode_all) ------------------------------------
+    fails = fails + chk_all("a + up + b", mkb(5, [0x61, 0x1b, 0x5b, 0x41, 0x62]), "Key(97,0,1,97,-)|Key(57352,0,1,57352,-)|Key(98,0,1,98,-)");
+    fails = fails + chk_all("paste open + text", mkb(8, [0x1b, 0x5b, 0x32, 0x30, 0x30, 0x7e, 0x78, 0x79]), "Paste(6,0)|Key(120,0,1,120,-)|Key(121,0,1,121,-)");
+
+    // ---- Event.types matcher -------------------------------------------------
+    const q: text.String = mkb(1, [0x71]);
+    const qp: esc.TiPiece = esc.decode(q.as_str(), true, esc.input_form_base(), false, esc.options_base());
+    if !esc.ev_types(qp.ev, 113) || esc.ev_types(qp.ev, 105) {
+        io.println("FAIL: ev_types q");
+        fails = fails + 1;
+    }
+
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

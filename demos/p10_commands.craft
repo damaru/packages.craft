@@ -1,0 +1,313 @@
+// p10_commands.craft — P10.2 demo: key chords + command-palette fuzzy matching.
+//
+// Drives examples/tui/src/commands.craft (the port of upstream tui/
+// the upstream commands) headlessly:
+//   * chord resolution against hand-computed expectations from Upstream's
+//     `matches_chord` (unmodified case sensitivity, Kitty `Shift+K` vs legacy
+//     `'K'`, `Ctrl`/`Alt` fall back to the event's unshifted `key`, release
+//     events never match, lock bits ignored);
+//   * a fed key sequence resolved through a chord table;
+//   * command-palette fuzzy matching / ranking via `filter_commands` and
+//     `fuzzy_score` (empty query, no match, single match, stable group ties,
+//     and a title-beats-group ordering).
+//
+// Every expectation is hand-computed from the upstream tui/commands.
+// Prints PASS and exits 0, or the FAIL lines and a non-zero status.
+
+use cmd = include(../src/commands.craft);
+use esc = include(../terminal/src/escape.craft);
+use io = include(std/io.craft);
+use keys = include(../tokens/src/keys.craft);
+use vec = include(std/vec.craft);
+
+const PRESS: u8 = 1;
+const RELEASE: u8 = 3;
+
+// A very negative sentinel for "no score" so Option unwraps stay total.
+const NO_SCORE: i64 = -1000000000;
+
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn check_u64(got: u64, want: u64, label: str) -> u32 {
+    if got != want {
+        io.println("FAIL:", label, "(got", got, "want", want, ")");
+        return 1;
+    }
+    return 0;
+}
+
+/// Unwrap an `Option(i64)` score, substituting `d` for `None`.
+fn score_or(o: Option(i64), d: i64) -> i64 {
+    match o {
+        Option.Some(v) => {
+            return v;
+        },
+        Option.None => {
+            return d;
+        },
+    }
+}
+
+fn score_is_some(o: Option(i64)) -> bool {
+    match o {
+        Option.Some(_) => {
+            return true;
+        },
+        Option.None => {
+            return false;
+        },
+    }
+}
+
+// ---- 1. chord resolution ------------------------------------------------------------------
+
+fn case_chords() -> u32 {
+    var f: u32 = 0;
+    const K: u32 = 107; // 'k'
+    const KU: u32 = 75; // 'K'
+
+    // chord('k', 0): an unmodified lowercase letter matches only an exact,
+    // unmodified press (Upstream's case-sensitive rule for mods == 0).
+    const ck: cmd.KeyChord = cmd.chord(K, 0);
+    f = f + check(cmd.matches_chord_fields(ck, K, 0, 1, K), "chord: 'k' matches press 'k'");
+    f = f + check(!cmd.matches_chord_fields(ck, KU, 0, 1, KU), "chord: 'k' does not match press 'K'");
+    f = f + check(!cmd.matches_chord_fields(ck, K, 0, 3, K), "chord: 'k' does not match a release");
+
+    // chord('K', 0): matches a plain 'K', and also a Kitty Shift+K (the event
+    // carries the lowercase code with MOD_SHIFT).
+    const cku: cmd.KeyChord = cmd.chord(KU, 0);
+    f = f + check(cmd.matches_chord_fields(cku, KU, 0, 1, KU), "chord: 'K' matches press 'K'");
+    f = f + check(cmd.matches_chord_fields(cku, K, keys.MOD_SHIFT, 1, K), "chord: 'K' matches Shift+K");
+    f = f + check(!cmd.matches_chord_fields(cku, K, 0, 1, K), "chord: 'K' does not match plain 'k'");
+
+    // chord('k', MOD_SHIFT): matches a legacy unmodified 'K'.
+    const ckshift: cmd.KeyChord = cmd.chord(K, keys.MOD_SHIFT);
+    f = f + check(cmd.matches_chord_fields(ckshift, KU, 0, 1, KU), "chord: Shift+k matches legacy 'K'");
+    f = f + check(cmd.matches_chord_fields(ckshift, K, keys.MOD_SHIFT, 1, K), "chord: Shift+k matches Shift+k");
+    f = f + check(!cmd.matches_chord_fields(ckshift, K, 0, 1, K), "chord: Shift+k does not match plain 'K'");
+
+    // Ctrl chords: case-insensitive on the typed code, exact modifier match.
+    const cq: cmd.KeyChord = cmd.chord(113, keys.MOD_CTRL); // Ctrl+Q
+    f = f + check(cmd.matches_chord_fields(cq, 113, keys.MOD_CTRL, 1, 113), "chord: Ctrl+Q matches");
+    f = f + check(cmd.matches_chord_fields(cq, 81, keys.MOD_CTRL, 1, 81), "chord: Ctrl+Q matches Ctrl+Q");
+    f = f + check(!cmd.matches_chord_fields(cq, 113, 0, 1, 113), "chord: Ctrl+Q does not match plain q");
+    f = f + check(!cmd.matches_chord_fields(cq, 113, keys.MOD_CTRL | keys.MOD_SHIFT, 1, 113), "chord: Ctrl+Q does not match Ctrl+Shift+Q");
+
+    // Ctrl/Alt fall back to the event's unshifted `key` when `code` differs.
+    f = f + check(cmd.matches_chord_fields(cq, 0, keys.MOD_CTRL, 1, 113), "chord: Ctrl falls back to key");
+    f = f + check(!cmd.matches_chord_fields(cq, 0, 0, 1, 113), "chord: no fallback without Ctrl/Alt");
+
+    // Release events never match; a lock bit is ignored.
+    f = f + check(!cmd.matches_chord_fields(ck, K, 0, 3, K), "chord: release never matches");
+    const locked_mods: u8 = keys.MOD_CAPS_LOCK; // 64, masked out by KEY_MOD_MASK
+    f = f + check(cmd.matches_chord_fields(ck, K, locked_mods, 1, K), "chord: a lock bit is ignored");
+
+    // The esc.Event wrapper agrees with the field-level matcher, and a non-key
+    // event never matches.
+    const ev: esc.Event = esc.Event.Key(K, 0, esc.KEY_PRESS, K, Option.None);
+    f = f + check(cmd.matches_chord(ck, ev), "chord: matches_chord on a Key event");
+    const rel: esc.Event = esc.Event.Key(K, 0, esc.KEY_RELEASE, K, Option.None);
+    f = f + check(!cmd.matches_chord(ck, rel), "chord: matches_chord rejects a release");
+    f = f + check(!cmd.matches_chord(ck, esc.Event.None), "chord: a non-key event never matches");
+    return f;
+}
+
+// ---- 2. a fed key sequence resolved through a chord table --------------------------------
+
+/// One chord binding: a chord and the command id it fires.
+pub struct Binding {
+    pub c: cmd.KeyChord,
+    pub command: u32,
+}
+
+/// Resolves each event in `seq` to the command id of the first matching binding,
+/// or -1 when no binding matches (including release events).
+fn resolve(seq: ref(vec.Vec(esc.Event)), table: ref(vec.Vec(Binding))) -> vec.Vec(i64) {
+    var out: vec.Vec(i64) = vec.Vec(i64).new();
+    var e: usize = 0;
+    while e < seq.len() {
+        var hit: i64 = -1;
+        var b: usize = 0;
+        while b < table.len() {
+            if cmd.matches_chord(table.get(b).c, seq.get(e)) {
+                hit = table.get(b).command as i64;
+                break;
+            }
+            b = b + 1;
+        }
+        out.push(hit);
+        e = e + 1;
+    }
+    return out;
+}
+
+fn case_sequence() -> u32 {
+    var f: u32 = 0;
+    var table: vec.Vec(Binding) = vec.Vec(Binding).new();
+    table.push(Binding { c: cmd.chord(113, keys.MOD_CTRL), command: 100 }); // Ctrl+Q -> 100
+    table.push(Binding { c: cmd.chord(115, keys.MOD_CTRL), command: 101 }); // Ctrl+S -> 101
+    table.push(Binding { c: cmd.chord(110, keys.MOD_CTRL), command: 102 }); // Ctrl+N -> 102
+
+    var seq: vec.Vec(esc.Event) = vec.Vec(esc.Event).new();
+    seq.push(esc.Event.Key(110, keys.MOD_CTRL, esc.KEY_PRESS, 110, Option.None));   // Ctrl+N
+    seq.push(esc.Event.Key(120, 0, esc.KEY_PRESS, 120, Option.None));               // 'x'
+    seq.push(esc.Event.Key(113, keys.MOD_CTRL, esc.KEY_PRESS, 113, Option.None));   // Ctrl+Q
+    seq.push(esc.Event.Key(115, keys.MOD_CTRL, esc.KEY_PRESS, 115, Option.None));   // Ctrl+S
+    seq.push(esc.Event.Key(110, keys.MOD_CTRL, esc.KEY_RELEASE, 110, Option.None)); // Ctrl+N release
+
+    const got: vec.Vec(i64) = resolve(&seq, &table);
+    // Hand-computed: 102, no chord for 'x', 100, 101, release ignored -> -1.
+    var want: vec.Vec(i64) = vec.Vec(i64).new();
+    want.push(102);
+    want.push(-1);
+    want.push(100);
+    want.push(101);
+    want.push(-1);
+    var ok: bool = got.len() == want.len();
+    var i: usize = 0;
+    while ok && i < want.len() {
+        if got.get(i) != want.get(i) {
+            ok = false;
+        }
+        i = i + 1;
+    }
+    if !ok {
+        io.println("FAIL: sequence resolution");
+        return 1;
+    }
+    return 0;
+}
+
+// ---- 3. command-palette matching and ranking ------------------------------------------------
+
+fn make_palette() -> vec.Vec(cmd.CommandSpec) {
+    var cmds: vec.Vec(cmd.CommandSpec) = vec.Vec(cmd.CommandSpec).new();
+    cmds.push(cmd.CommandSpec { id: 0, title: "Save", hint: "write", shortcut: "^s", group: "File" });
+    cmds.push(cmd.CommandSpec { id: 1, title: "Open", hint: "read", shortcut: "^o", group: "File" });
+    cmds.push(cmd.CommandSpec { id: 2, title: "New", hint: "create", shortcut: "^n", group: "File" });
+    cmds.push(cmd.CommandSpec { id: 3, title: "Quit", hint: "exit", shortcut: "^q", group: "App" });
+    cmds.push(cmd.CommandSpec { id: 4, title: "Copy", hint: "clip", shortcut: "^c", group: "Edit" });
+    cmds.push(cmd.CommandSpec { id: 5, title: "Paste", hint: "clip", shortcut: "^v", group: "Edit" });
+    return cmds;
+}
+
+fn case_palette() -> u32 {
+    var f: u32 = 0;
+    const cmds: vec.Vec(cmd.CommandSpec) = make_palette();
+
+    // An empty query keeps every command in declaration order.
+    var out: vec.Vec(u64) = vec.Vec(u64).new();
+    cmd.filter_commands(&cmds, "", ^out);
+    var want_all: vec.Vec(u64) = vec.Vec(u64).new();
+    want_all.push(0);
+    want_all.push(1);
+    want_all.push(2);
+    want_all.push(3);
+    want_all.push(4);
+    want_all.push(5);
+    f = f + check_eq_u64(&out, &want_all, "palette: empty query keeps all in order");
+
+    // A query that matches nothing leaves the output empty.
+    var out2: vec.Vec(u64) = vec.Vec(u64).new();
+    cmd.filter_commands(&cmds, "zzz", ^out2);
+    f = f + check_u64(out2.len() as u64, 0, "palette: no-match query is empty");
+
+    // "sav" matches only "Save" (id 0): no other title or group holds that
+    // subsequence.
+    var out3: vec.Vec(u64) = vec.Vec(u64).new();
+    cmd.filter_commands(&cmds, "sav", ^out3);
+    var want3: vec.Vec(u64) = vec.Vec(u64).new();
+    want3.push(0);
+    f = f + check_eq_u64(&out3, &want3, "palette: single title match");
+
+    // "file" matches the three "File" groups (ids 0, 1, 2) with identical
+    // scores; the stable sort preserves declaration order.
+    var out4: vec.Vec(u64) = vec.Vec(u64).new();
+    cmd.filter_commands(&cmds, "file", ^out4);
+    var want4: vec.Vec(u64) = vec.Vec(u64).new();
+    want4.push(0);
+    want4.push(1);
+    want4.push(2);
+    f = f + check_eq_u64(&out4, &want4, "palette: stable group tie keeps order");
+
+    return f;
+}
+
+// A title match must outrank a group-only match (the group carries a -768
+// penalty), even though the group string is a better literal fit.
+fn case_title_beats_group() -> u32 {
+    var f: u32 = 0;
+    var cmds: vec.Vec(cmd.CommandSpec) = vec.Vec(cmd.CommandSpec).new();
+    cmds.push(cmd.CommandSpec { id: 0, title: "Alpha", hint: "", shortcut: "", group: "Beta" });
+    cmds.push(cmd.CommandSpec { id: 1, title: "Beta", hint: "", shortcut: "", group: "Alpha" });
+    var out: vec.Vec(u64) = vec.Vec(u64).new();
+    cmd.filter_commands(&cmds, "alpha", ^out);
+    // Command 0 matches via its title; command 1 only via its group (penalized).
+    var want: vec.Vec(u64) = vec.Vec(u64).new();
+    want.push(0);
+    want.push(1);
+    f = f + check_eq_u64(&out, &want, "palette: title ranks above group");
+    return f;
+}
+
+// ---- 4. fuzzy_score sanity ---------------------------------------------------------------
+
+fn case_fuzzy_score() -> u32 {
+    var f: u32 = 0;
+    // An empty query scores 0 against anything.
+    const empty: Option(i64) = cmd.fuzzy_score("", "whatever");
+    f = f + check(score_or(empty, -1) == 0, "fuzzy: empty query scores 0");
+    // A non-subsequence is None.
+    const no: Option(i64) = cmd.fuzzy_score("abc", "xyz");
+    f = f + check(!score_is_some(no), "fuzzy: non-subsequence is None");
+    const no2: Option(i64) = cmd.fuzzy_score("abc", "ac");
+    f = f + check(!score_is_some(no2), "fuzzy: missing scalar is None");
+    // Subsequences score Some.
+    const exact: Option(i64) = cmd.fuzzy_score("abc", "abc");
+    f = f + check(score_is_some(exact), "fuzzy: exact match scores Some");
+    const sub: Option(i64) = cmd.fuzzy_score("ace", "abcde");
+    f = f + check(score_is_some(sub), "fuzzy: subsequence scores Some");
+    // Case-insensitive: "ABC" matches "abc".
+    const ci: Option(i64) = cmd.fuzzy_score("ABC", "abc");
+    f = f + check(score_is_some(ci), "fuzzy: case-insensitive match");
+    return f;
+}
+
+// ---- shared check helpers -------------------------------------------------------------------
+
+fn check_eq_u64(got: ref(vec.Vec(u64)), want: ref(vec.Vec(u64)), label: str) -> u32 {
+    if got.len() != want.len() {
+        io.println("FAIL:", label, "(len", got.len(), "!=", want.len(), ")");
+        return 1;
+    }
+    var i: usize = 0;
+    while i < got.len() {
+        if got.get(i) != want.get(i) {
+            io.println("FAIL:", label, "(at", i, "got", got.get(i), "want", want.get(i), ")");
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+pub fn main() -> i32 {
+    var f: u32 = 0;
+    f = f + case_chords();
+    f = f + case_sequence();
+    f = f + case_palette();
+    f = f + case_title_beats_group();
+    f = f + case_fuzzy_score();
+    if f != 0 {
+        io.println("FAILURES:", f);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

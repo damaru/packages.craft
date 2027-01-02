@@ -1,0 +1,471 @@
+// p2_sanitize.craft — P2.4 demo: hostile-string sanitization.
+//
+// Feeds control characters, ESC/CSI sequences, OSC injections (BEL- and
+// ST-terminated), DCS/SOS/PM/APC strings, C1 controls, BiDi overrides, line
+// separators, NULs and invalid UTF-8 through `sanitize`, `sanitize_visible`,
+// `has_term_hazard` and the bounded core `tsan_push_sanitized_bounded`, then
+// asserts the output is neutralized byte-for-byte. Mirrors the key cases from
+// the upstream terminal/sanitize_tests. Prints PASS and exits 0, or
+// prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use text = include(std/str.craft);
+use san = include(../terminal/src/sanitize.craft);
+
+fn bytes_eq(a: str, b: str) -> bool {
+    if a.len != b.len {
+        return false;
+    }
+    var i: usize = 0;
+    while i < a.len {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Printable rendering of a byte string for failure diagnostics (escapes bytes
+// outside 0x20..=0x7E as \xNN so control payloads stay readable).
+fn vis(s: str) -> text.String {
+    var out: text.String = text.String.new();
+    var i: usize = 0;
+    while i < s.len {
+        const c: u8 = s[i];
+        if c >= 0x20 && c <= 0x7e {
+            out.push_byte(c);
+        } else {
+            out.push_str("\\x");
+            const hi: u8 = (c >> 4) as u8;
+            const lo: u8 = (c & 0xf) as u8;
+            const d1: u8 = if hi < 10 { 0x30 + hi } else { 0x57 + hi };
+            const d2: u8 = if lo < 10 { 0x30 + lo } else { 0x57 + lo };
+            out.push_byte(d1);
+            out.push_byte(d2);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn check_eq(got: str, want: str, label: str, fails: ^[1]u32) -> void {
+    if !bytes_eq(got, want) {
+        io.println("FAIL:", label);
+        io.println("   got: ", vis(got).as_str());
+        io.println("  want: ", vis(want).as_str());
+        fails[0] = fails[0] + 1;
+    }
+}
+fn check_true(cond: bool, label: str, fails: ^[1]u32) -> void {
+    if !cond {
+        io.println("FAIL:", label);
+        fails[0] = fails[0] + 1;
+    }
+}
+
+fn main() -> i32 {
+    var fails: [1]u32 = [0];
+    const F: ^[1]u32 = ^fails;
+
+    // ---- is_term_hazard coverage -------------------------------------------
+    check_true(san.is_term_hazard(0x00), "hazard NUL", F);
+    check_true(san.is_term_hazard(0x1b), "hazard ESC", F);
+    check_true(san.is_term_hazard(0x1f), "hazard US", F);
+    check_true(san.is_term_hazard(0x7f), "hazard DEL", F);
+    check_true(san.is_term_hazard(0x80), "hazard C1 0x80", F);
+    check_true(san.is_term_hazard(0x9b), "hazard C1 0x9B", F);
+    check_true(san.is_term_hazard(0x9f), "hazard C1 0x9F", F);
+    check_true(san.is_term_hazard(0x061c), "hazard ALM", F);
+    check_true(san.is_term_hazard(0x200e), "hazard LRM", F);
+    check_true(san.is_term_hazard(0x200f), "hazard RLM", F);
+    check_true(san.is_term_hazard(0x2028), "hazard LSEP", F);
+    check_true(san.is_term_hazard(0x2029), "hazard PSEP", F);
+    check_true(san.is_term_hazard(0x202a), "hazard LRE", F);
+    check_true(san.is_term_hazard(0x202e), "hazard RLO", F);
+    check_true(san.is_term_hazard(0x2066), "hazard LRI", F);
+    check_true(san.is_term_hazard(0x2069), "hazard PDI", F);
+    check_true(!san.is_term_hazard(0x20), "space not hazard", F);
+    check_true(!san.is_term_hazard(0x7e), "tilde not hazard", F);
+    check_true(!san.is_term_hazard(0xa0), "0xA0 not hazard", F);
+    check_true(!san.is_term_hazard(0x202f), "NARROW NBSP not hazard", F);
+    check_true(!san.is_term_hazard(0x2065), "0x2065 not hazard", F);
+    check_true(!san.is_term_hazard(0x41), "'A' not hazard", F);
+    check_true(!san.is_term_hazard(0x1f600), "emoji not hazard", F);
+
+    // ---- clean fast path ----------------------------------------------------
+    var clean: text.String = text.String.new();
+    clean.push_str("plain ASCII and caf");
+    clean.push_char('\u{e9}'); // é
+    clean.push_str(" ");
+    clean.push_char('\u{2500}'); // ─
+    clean.push_str(" ");
+    clean.push_char('\u{1f600}'); // 😀
+    check_true(!san.has_term_hazard(clean.as_str()), "clean has no hazard", F);
+    check_eq(san.sanitize(clean.as_str()).as_str(), clean.as_str(), "sanitize(clean)==clean", F);
+    check_eq(san.sanitize_visible(clean.as_str()).as_str(), clean.as_str(), "sanitize_visible(clean)==clean", F);
+    check_true(!san.has_term_hazard(""), "empty has no hazard", F);
+    check_eq(san.sanitize("").as_str(), "", "sanitize(empty)==empty", F);
+
+
+    // "\u{1b}[0m"
+    var esc0: text.String = text.String.new();
+    esc0.push_byte(0x1b);
+    esc0.push_str("[0m");
+    check_true(san.has_term_hazard(esc0.as_str()), "hazard ESC[0m", F);
+
+    // "\u{009b}2J" = C2 9B '2' 'J'
+    var c1csi: text.String = text.String.new();
+    c1csi.push_byte(0xc2);
+    c1csi.push_byte(0x9b);
+    c1csi.push_str("2J");
+    check_true(san.has_term_hazard(c1csi.as_str()), "hazard C1 CSI", F);
+
+    // "\u{202e}" = E2 80 AE
+    var rlo: text.String = text.String.new();
+    rlo.push_byte(0xe2);
+    rlo.push_byte(0x80);
+    rlo.push_byte(0xae);
+    check_true(san.has_term_hazard(rlo.as_str()), "hazard RLO", F);
+
+    // BEL, DEL, LINE SEP
+    var bel: text.String = text.String.new();
+    bel.push_byte(0x07);
+    check_true(san.has_term_hazard(bel.as_str()), "hazard BEL", F);
+    var del: text.String = text.String.new();
+    del.push_byte(0x7f);
+    check_true(san.has_term_hazard(del.as_str()), "hazard DEL", F);
+    var lsep: text.String = text.String.new();
+    lsep.push_byte(0xe2);
+    lsep.push_byte(0x80);
+    lsep.push_byte(0xa8);
+    check_true(san.has_term_hazard(lsep.as_str()), "hazard LINE SEP", F);
+
+    // ---- OSC 52 clipboard payload stripped (BEL / ST / C1) -----------------
+    // Build precisely: "a" ESC "]52;c;cHduZWQ=" BEL "b"
+    var o52: text.String = text.String.new();
+    o52.push_str("a");
+    o52.push_byte(0x1b);
+    o52.push_str("]52;c;cHduZWQ=");
+    o52.push_byte(0x07);
+    o52.push_str("b");
+    check_eq(san.sanitize(o52.as_str()).as_str(), "ab", "OSC52 BEL stripped", F);
+
+    var o52st: text.String = text.String.new();
+    o52st.push_str("a");
+    o52st.push_byte(0x1b);
+    o52st.push_str("]52;c;cHduZWQ=");
+    o52st.push_byte(0x1b);
+    o52st.push_byte(0x5c); // ST = ESC \
+    o52st.push_str("b");
+    check_eq(san.sanitize(o52st.as_str()).as_str(), "ab", "OSC52 ST stripped", F);
+
+    // C1 form: "a" U+009D "52;c;cHduZWQ=" U+009C "b"
+    var o52c1: text.String = text.String.new();
+    o52c1.push_str("a");
+    o52c1.push_byte(0xc2);
+    o52c1.push_byte(0x9d); // U+009D
+    o52c1.push_str("52;c;cHduZWQ=");
+    o52c1.push_byte(0xc2);
+    o52c1.push_byte(0x9c); // U+009C (ST)
+    o52c1.push_str("b");
+    check_eq(san.sanitize(o52c1.as_str()).as_str(), "ab", "OSC52 C1 stripped", F);
+
+    // ---- OSC 8 spoofed hyperlink -------------------------------------------
+    var osc8: text.String = text.String.new();
+    osc8.push_str("click ");
+    osc8.push_byte(0x1b);
+    osc8.push_str("]8;;https://evil.example");
+    osc8.push_byte(0x07);
+    osc8.push_str("here");
+    osc8.push_byte(0x1b);
+    osc8.push_str("]8;;");
+    osc8.push_byte(0x07);
+    osc8.push_str(" now");
+    check_eq(san.sanitize(osc8.as_str()).as_str(), "click here now", "OSC8 spoof stripped", F);
+
+    // ---- CSI SGR / clear screen --------------------------------------------
+    var csi: text.String = text.String.new();
+    csi.push_byte(0x1b);
+    csi.push_str("[31mhi");
+    csi.push_byte(0x1b);
+    csi.push_str("[0m");
+    check_eq(san.sanitize(csi.as_str()).as_str(), "hi", "CSI SGR stripped", F);
+
+    var csi2: text.String = text.String.new();
+    csi2.push_str("a");
+    csi2.push_byte(0x1b);
+    csi2.push_str("[2Jb");
+    check_eq(san.sanitize(csi2.as_str()).as_str(), "ab", "CSI clear stripped", F);
+
+    var csi3: text.String = text.String.new();
+    csi3.push_str("x");
+    csi3.push_byte(0x1b);
+    csi3.push_str("[1;2H");
+    csi3.push_byte(0x1b);
+    csi3.push_str("[?25ly");
+    check_eq(san.sanitize(csi3.as_str()).as_str(), "xy", "CSI cursor stripped", F);
+
+    // C1 CSI: U+009B '2' 'J' 'g' 'o' 'n' 'e'
+    var csiC1: text.String = text.String.new();
+    csiC1.push_byte(0xc2);
+    csiC1.push_byte(0x9b);
+    csiC1.push_str("2Jgone");
+    check_eq(san.sanitize(csiC1.as_str()).as_str(), "gone", "C1 CSI stripped", F);
+
+    // ---- DCS / SOS / PM / APC ----------------------------------------------
+    var dcs: text.String = text.String.new();
+    dcs.push_str("x");
+    dcs.push_byte(0x1b);
+    dcs.push_str("P1;2qpayload");
+    dcs.push_byte(0x1b);
+    dcs.push_byte(0x5c);
+    dcs.push_str("y");
+    check_eq(san.sanitize(dcs.as_str()).as_str(), "xy", "DCS stripped", F);
+
+    var sos: text.String = text.String.new();
+    sos.push_str("x");
+    sos.push_byte(0x1b);
+    sos.push_str("Xsos");
+    sos.push_byte(0x1b);
+    sos.push_byte(0x5c);
+    sos.push_str("y");
+    check_eq(san.sanitize(sos.as_str()).as_str(), "xy", "SOS stripped", F);
+
+    var pm: text.String = text.String.new();
+    pm.push_str("x");
+    pm.push_byte(0x1b);
+    pm.push_str("^pm");
+    pm.push_byte(0x1b);
+    pm.push_byte(0x5c);
+    pm.push_str("y");
+    check_eq(san.sanitize(pm.as_str()).as_str(), "xy", "PM stripped", F);
+
+    var apc: text.String = text.String.new();
+    apc.push_str("x");
+    apc.push_byte(0x1b);
+    apc.push_str("_apc");
+    apc.push_byte(0x1b);
+    apc.push_byte(0x5c);
+    apc.push_str("y");
+    check_eq(san.sanitize(apc.as_str()).as_str(), "xy", "APC stripped", F);
+
+    // C1 forms: U+0090 DCS ... U+009C ST, etc.
+    var dcsC1: text.String = text.String.new();
+    dcsC1.push_str("x");
+    dcsC1.push_byte(0xc2);
+    dcsC1.push_byte(0x90); // U+0090 DCS
+    dcsC1.push_str("dcs");
+    dcsC1.push_byte(0xc2);
+    dcsC1.push_byte(0x9c); // U+009C ST
+    dcsC1.push_str("y");
+    check_eq(san.sanitize(dcsC1.as_str()).as_str(), "xy", "C1 DCS stripped", F);
+
+    // ---- BiDi overrides / isolates / separators dropped --------------------
+    var bidi: text.String = text.String.new();
+    bidi.push_str("abc");
+    bidi.push_char('\u{202e}');
+    bidi.push_str("def");
+    check_eq(san.sanitize(bidi.as_str()).as_str(), "abcdef", "RLO dropped", F);
+
+    var iso: text.String = text.String.new();
+    iso.push_char('\u{2066}');
+    iso.push_str("a");
+    iso.push_char('\u{2069}');
+    check_eq(san.sanitize(iso.as_str()).as_str(), "a", "isolates dropped", F);
+
+    var mixed: text.String = text.String.new();
+    mixed.push_str("a");
+    mixed.push_char('\u{200f}');
+    mixed.push_str("b");
+    mixed.push_char('\u{200e}');
+    mixed.push_str("c");
+    mixed.push_char('\u{061c}');
+    mixed.push_str("d");
+    check_eq(san.sanitize(mixed.as_str()).as_str(), "abcd", "RLM/LRM/ALM dropped", F);
+
+    var seps: text.String = text.String.new();
+    seps.push_str("a");
+    seps.push_char('\u{2028}');
+    seps.push_str("b");
+    seps.push_char('\u{2029}');
+    seps.push_str("c");
+    check_eq(san.sanitize(seps.as_str()).as_str(), "abc", "line/para seps dropped", F);
+
+    var ctrl: text.String = text.String.new();
+    ctrl.push_str("a");
+    ctrl.push_byte(0x00);
+    ctrl.push_str("b");
+    ctrl.push_byte(0x01);
+    ctrl.push_str("c");
+    ctrl.push_byte(0x7f);
+    ctrl.push_str("d");
+    check_eq(san.sanitize(ctrl.as_str()).as_str(), "abcd", "NUL/SOH/DEL dropped", F);
+
+    // ---- allow_newlines true vs false: CR / LF / tab -----------------------
+    var nl: text.String = text.String.new();
+    nl.push_str("one\r\ntwo\tthree\n");
+    var flat_out: text.String = text.String.new();
+    san.push_sanitized(^flat_out, nl.as_str(), false);
+    check_eq(flat_out.as_str(), "one two three ", "push_sanitized(false) flattens", F);
+    check_eq(san.sanitize(nl.as_str()).as_str(), "one\ntwo three\n", "sanitize keeps LF", F);
+
+    var crlf: text.String = text.String.new();
+    crlf.push_str("a\rb");
+    check_eq(san.sanitize(crlf.as_str()).as_str(), "ab", "CR dropped", F);
+    var tabb: text.String = text.String.new();
+    tabb.push_str("a\tb");
+    check_eq(san.sanitize(tabb.as_str()).as_str(), "a b", "tab to space", F);
+    var lfon: text.String = text.String.new();
+    lfon.push_str("a\nb");
+    check_eq(san.sanitize(lfon.as_str()).as_str(), "a\nb", "LF kept by sanitize", F);
+
+    var nl_keep: text.String = text.String.new();
+    san.push_sanitized(^nl_keep, nl.as_str(), true);
+    check_eq(nl_keep.as_str(), "one\ntwo three\n", "push_sanitized(true) keeps LF", F);
+
+    // ---- push_visible escapes controls, backslash and hazards --------------
+    var pv_in: text.String = text.String.new();
+    pv_in.push_str("a");
+    pv_in.push_byte(0x5c); // backslash
+    pv_in.push_str("b");
+    pv_in.push_byte(0x0a); // LF
+    pv_in.push_byte(0x09); // TAB
+    pv_in.push_byte(0x0d); // CR
+    pv_in.push_byte(0x1b); // ESC
+    pv_in.push_byte(0x01); // SOH
+    pv_in.push_byte(0x7f); // DEL
+    pv_in.push_byte(0xc2); // U+009B
+    pv_in.push_byte(0x9b);
+    pv_in.push_byte(0xe2); // U+202E
+    pv_in.push_byte(0x80);
+    pv_in.push_byte(0xae);
+    // expected: a \\ b \n \t \r \e \x01 \x7f \u{009b} \u{202e}
+    var pv_want: text.String = text.String.new();
+    pv_want.push_str("a");
+    pv_want.push_str("\\\\"); // two backslashes
+    pv_want.push_str("b");
+    pv_want.push_str("\\n");
+    pv_want.push_str("\\t");
+    pv_want.push_str("\\r");
+    pv_want.push_str("\\e");
+    pv_want.push_str("\\x01");
+    pv_want.push_str("\\x7f");
+    pv_want.push_str("\\u{009b}");
+    pv_want.push_str("\\u{202e}");
+    check_eq(san.sanitize_visible(pv_in.as_str()).as_str(), pv_want.as_str(), "push_visible escapes", F);
+    check_eq(san.sanitize_visible("plain").as_str(), "plain", "sanitize_visible plain", F);
+
+    // sanitize_visible of a lone RLO
+    var rlo2: text.String = text.String.new();
+    rlo2.push_char('\u{202e}');
+    check_eq(san.sanitize_visible(rlo2.as_str()).as_str(), "\\u{202e}", "sanitize_visible RLO", F);
+
+    // ---- two-byte ESC sequences --------------------------------------------
+    var esc7: text.String = text.String.new();
+    esc7.push_str("a");
+    esc7.push_byte(0x1b);
+    esc7.push_byte(0x37); // '7'
+    esc7.push_str("b");
+    check_eq(san.sanitize(esc7.as_str()).as_str(), "ab", "ESC 7 stripped", F);
+
+    var escB: text.String = text.String.new();
+    escB.push_str("a");
+    escB.push_byte(0x1b);
+    escB.push_str("(B");
+    escB.push_str("b");
+    check_eq(san.sanitize(escB.as_str()).as_str(), "ab", "ESC ( B stripped", F);
+
+    // ---- unterminated sequences end cleanly -------------------------------
+    var un1: text.String = text.String.new();
+    un1.push_str("abc");
+    un1.push_byte(0x1b);
+    check_eq(san.sanitize(un1.as_str()).as_str(), "abc", "trailing ESC dropped", F);
+
+    var un2: text.String = text.String.new();
+    un2.push_str("abc");
+    un2.push_byte(0x1b);
+    un2.push_str("[31");
+    check_eq(san.sanitize(un2.as_str()).as_str(), "abc", "trailing CSI dropped", F);
+
+    var un3: text.String = text.String.new();
+    un3.push_str("abc");
+    un3.push_byte(0x1b);
+    un3.push_str("]52;c;abc");
+    check_eq(san.sanitize(un3.as_str()).as_str(), "abc", "trailing OSC dropped", F);
+
+    var un4: text.String = text.String.new();
+    un4.push_str("abc");
+    un4.push_byte(0x1b);
+    un4.push_str("Ppayload");
+    check_eq(san.sanitize(un4.as_str()).as_str(), "abc", "trailing DCS dropped", F);
+
+    var un5: text.String = text.String.new();
+    un5.push_byte(0x1b);
+    check_eq(san.sanitize(un5.as_str()).as_str(), "", "lone ESC -> empty", F);
+
+    // ---- invalid UTF-8 becomes U+FFFD under sanitize -----------------------
+    var inv: text.String = text.String.new();
+    inv.push_str("a");
+    inv.push_byte(0xff);
+    inv.push_str("b");
+    var inv_out: text.String = text.String.new();
+    inv_out.push_str("a");
+    inv_out.push_byte(0xef);
+    inv_out.push_byte(0xbf);
+    inv_out.push_byte(0xbd); // U+FFFD
+    inv_out.push_str("b");
+    check_eq(san.sanitize(inv.as_str()).as_str(), inv_out.as_str(), "invalid byte -> U+FFFD", F);
+
+    // ---- bounded core: Abort vs ReplaceChar (encode_parity_tests) ----------
+    // "keep:" prefix then a bounded sanitize of "a ESC ] 0 ; FF BEL b".
+    var bad_osc: text.String = text.String.new();
+    bad_osc.push_str("a");
+    bad_osc.push_byte(0x1b);
+    bad_osc.push_str("]0;");
+    bad_osc.push_byte(0xff);
+    bad_osc.push_byte(0x07);
+    bad_osc.push_str("b");
+
+    var bout: text.String = text.String.new();
+    bout.push_str("keep:");
+    const r1: san.TsanResult = san.tsan_push_sanitized_bounded(^bout, bad_osc.as_str(), false, 64, san.TsanInvalid.Abort);
+    check_true(r1 == san.TsanResult.InvalidUtf8, "Abort rejects invalid in OSC", F);
+    check_eq(bout.as_str(), "keep:", "Abort truncates to entry len", F);
+
+    // Valid UTF-8 inside the OSC (é = C3 A9) is Clean under Abort.
+    var good_osc: text.String = text.String.new();
+    good_osc.push_str("a");
+    good_osc.push_byte(0x1b);
+    good_osc.push_str("]0;");
+    good_osc.push_byte(0xc3);
+    good_osc.push_byte(0xa9);
+    good_osc.push_byte(0x07);
+    good_osc.push_str("b");
+    var gout: text.String = text.String.new();
+    gout.push_str("keep:");
+    const r2: san.TsanResult = san.tsan_push_sanitized_bounded(^gout, good_osc.as_str(), false, 64, san.TsanInvalid.Abort);
+    check_true(r2 == san.TsanResult.Clean, "Abort accepts valid UTF-8 in OSC", F);
+    check_eq(gout.as_str(), "keep:ab", "Abort keeps surrounding text", F);
+
+    // ReplaceChar: invalid byte inside OSC is replaced, result Clean, "ab".
+    var rout: text.String = text.String.new();
+    const r3: san.TsanResult = san.tsan_push_sanitized_bounded(^rout, bad_osc.as_str(), false, 64, san.TsanInvalid.ReplaceChar);
+    check_true(r3 == san.TsanResult.Clean, "ReplaceChar is Clean", F);
+    check_eq(rout.as_str(), "ab", "ReplaceChar strips OSC, keeps ab", F);
+
+    // Overflow: a small cap forces truncation back to entry length.
+    var oout: text.String = text.String.new();
+    oout.push_str("XX");
+    const long_in: str = "abcdefghijklmnopqrstuvwxyz";
+    const r4: san.TsanResult = san.tsan_push_sanitized_bounded(^oout, long_in, true, 4, san.TsanInvalid.ReplaceChar);
+    check_true(r4 == san.TsanResult.Overflow, "small cap overflows", F);
+    check_eq(oout.as_str(), "XX", "Overflow truncates to entry len", F);
+
+    if fails[0] != 0 {
+        io.println("FAIL count:", fails[0]);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

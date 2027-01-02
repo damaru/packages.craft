@@ -1,0 +1,354 @@
+// p3_metrics.craft — P3.6 demo: the bounded layout-probe cache and the
+// text/rich measurement helpers from src/engine/metrics.craft.
+//
+// Covers: probe_key packing + bounds, probe_get/probe_put hit/miss/overwrite,
+// generation invalidation and the 0xFFFF_FFFF wrap via Laid.clear, on-demand
+// table growth past PROBE_INIT_CAP, the PROBE_MAX_CAP half-capacity insert
+// drop, line_bounds CRLF/bare-CR handling, tui_is_printable_ascii,
+// range_metrics / range_wrapped_height over ASCII + CJK + multi-line text,
+// and the Decl-level text_metrics / wrapped_height / tui_rich_text_span /
+// rich_wrapped_height / layout_insets / row_has_* helpers. Prints PASS and
+// exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use metrics = include(../src/engine/metrics.craft);
+use slab = include(../src/engine/slab.craft);
+use packed = include(../src/engine/packed.craft);
+use nid = include(../src/id.craft);
+use sty = include(../src/style.craft);
+use meas = include(../tokens/src/measure.craft);
+
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn is_none(o: Option(u64)) -> bool {
+    match o {
+        None => { return true; }
+        Some(_) => { return false; }
+    }
+}
+
+fn val_of(o: Option(u64)) -> u64 {
+    match o {
+        Some(v) => { return v; }
+        None => { return 0xFFFF_FFFF_FFFF_FFFF; }
+    }
+}
+
+fn is_some(o: Option(u64)) -> bool {
+    match o {
+        Some(_) => { return true; }
+        None => { return false; }
+    }
+}
+
+fn u2_eq(t: (u64, u64), a: u64, b: u64) -> bool {
+    return t.0 == a && t.1 == b;
+}
+
+fn u3_eq(t: (bool, u64, u64), x: bool, y: u64, z: u64) -> bool {
+    return t.0 == x && t.1 == y && t.2 == z;
+}
+
+fn u4_eq(t: (u64, u64, u64, u64), a: u64, b: u64, c: u64, w: u64) -> bool {
+    return t.0 == a && t.1 == b && t.2 == c && t.3 == w;
+}
+
+fn lb_ok(lb: (u64, u64), ce: u64, nl: u64) -> bool {
+    return lb.0 == ce && lb.1 == nl;
+}
+
+fn style_of(border: u8, flags: u8) -> packed.TuiStyle {
+    return packed.TuiStyle {
+        fg: 0, bg: 0, attr: 0, border: border, gap: 0, align: 0, flags: flags,
+    };
+}
+
+fn push_node(
+    d: ^slab.Decl,
+    kind: slab.NodeKind,
+    st: packed.TuiStyle,
+    w: sty.Sizing,
+    h: sty.Sizing,
+    text_off: u32,
+    text_len: u32,
+    span_off: u32,
+    span_len: u32,
+    pad: u32,
+) -> void {
+    d.id.push(nid.Id.none());
+    d.kind.push(kind);
+    d.parent.push(slab.NO_NODE);
+    d.first_child.push(slab.NO_NODE);
+    d.last_child.push(slab.NO_NODE);
+    d.next_sibling.push(slab.NO_NODE);
+    d.style.push(st);
+    d.w.push(w);
+    d.h.push(h);
+    d.min_w.push(0);
+    d.max_w.push(65535);
+    d.min_h.push(0);
+    d.max_h.push(65535);
+    d.text_off.push(text_off);
+    d.text_len.push(text_len);
+    d.span_off.push(span_off);
+    d.span_len.push(span_len);
+    d.aux_color.push(0);
+    d.slot.push(0);
+    d.msg_idx.push(slab.NO_MSG);
+    d.hover_msg_idx.push(slab.NO_MSG);
+    d.pad_sides.push(pad);
+    d.focus_flags.push(0);
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+
+    // ---- probe_key packing + bounds -------------------------------------------
+    fails = fails + check(is_none(metrics.probe_key(false, 1 << 39, 0, 0)), "key: c >= 2^39 rejected");
+    fails = fails + check(is_some(metrics.probe_key(false, (1 << 39) - 1, 65535, 127)), "key: max fields accepted");
+    fails = fails + check(is_none(metrics.probe_key(false, 0, 65536, 0)), "key: alloc > 65535 rejected");
+    fails = fails + check(is_none(metrics.probe_key(false, 0, 0, 128)), "key: depth >= 128 rejected");
+    fails = fails
+        + check(
+            val_of(metrics.probe_key(true, 1, 2, 3)) == (1 << 63) | (3 << 56) | (1 << 16) | 2,
+            "key: wfh tag | depth<<56 | c<<16 | alloc",
+        );
+    fails = fails + check(val_of(metrics.probe_key(false, 0, 0, 0)) == 0, "key: zero tuple -> 0");
+
+    // ---- probe cache: hit / miss / overwrite ----------------------------------
+    var l: slab.Laid = slab.Laid.new(4);
+    fails = fails + check(is_none(metrics.probe_get(&l, 42)), "empty memo misses");
+    metrics.probe_put(^l, 100, 7);
+    metrics.probe_put(^l, 200, 9);
+    fails = fails + check(val_of(metrics.probe_get(&l, 100)) == 7, "put/get 100 -> 7");
+    fails = fails + check(val_of(metrics.probe_get(&l, 200)) == 9, "put/get 200 -> 9");
+    fails = fails + check(l.probe_len == 2, "probe_len counts inserts");
+    metrics.probe_put(^l, 100, 8);
+    fails = fails + check(val_of(metrics.probe_get(&l, 100)) == 8, "overwrite 100 -> 8");
+    fails = fails + check(l.probe_len == 2, "overwrite does not grow len");
+
+    // Generation bump invalidates every entry (stale gens read as misses).
+    l.probe_gen = l.probe_gen + 1;
+    fails = fails + check(is_none(metrics.probe_get(&l, 100)), "gen bump invalidates");
+
+    // Laid.clear() bumps the generation and keeps the backing tables
+    // (the zero-alloc warm path).
+    const cap_before: usize = l.probe_keys.capacity();
+    l.clear();
+    fails = fails + check(l.probe_gen == 3, "clear bumps gen");
+    fails = fails + check(l.probe_len == 0 && !l.probe_on, "clear resets memo state");
+    fails = fails + check(is_none(metrics.probe_get(&l, 100)), "clear invalidates");
+    fails = fails + check(l.probe_keys.capacity() == cap_before, "clear keeps probe backing");
+
+    // Generation wrap: at 0xFFFF_FFFF the next reset zeroes the table and
+    // restarts at generation 1.
+    l.probe_gen = 0xFFFF_FFFF;
+    metrics.probe_put(^l, 400, 5);
+    fails = fails + check(val_of(metrics.probe_get(&l, 400)) == 5, "put under gen 0xFFFFFFFF");
+    l.clear();
+    fails = fails + check(l.probe_gen == 1, "wrap restarts gen at 1");
+    fails = fails + check(is_none(metrics.probe_get(&l, 400)), "wrap invalidates old entries");
+    fails = fails + check(l.probe_keys.capacity() == cap_before, "wrap keeps backing");
+
+    // Growth past the initial capacity: 300 distinct keys, all retrievable.
+    var l3: slab.Laid = slab.Laid.new(0);
+    var i: u64 = 0;
+    while i < 300 {
+        metrics.probe_put(^l3, i * 7919 + 1, i);
+        i = i + 1;
+    }
+    var all_hit: bool = true;
+    i = 0;
+    while i < 300 {
+        if val_of(metrics.probe_get(&l3, i * 7919 + 1)) != i {
+            all_hit = false;
+        }
+        i = i + 1;
+    }
+    fails = fails + check(all_hit, "300-entry memo all hit");
+    fails = fails + check(l3.probe_len == 300, "probe_len tracks 300 inserts");
+    fails = fails + check(l3.probe_keys.len() > 256, "table grew past PROBE_INIT_CAP");
+
+    // Bounded behaviour: fill to half of PROBE_MAX_CAP, then one more insert
+    // must be dropped (the table stays capped and existing entries survive).
+    var l4: slab.Laid = slab.Laid.new(0);
+    var n: u64 = 0;
+    while n < 131072 {
+        metrics.probe_put(^l4, n + 1, n);
+        n = n + 1;
+    }
+    fails = fails + check(l4.probe_len == 131072, "filled to half of PROBE_MAX_CAP");
+    fails = fails + check(l4.probe_keys.len() == 262144, "table grew to PROBE_MAX_CAP");
+    metrics.probe_put(^l4, 999999, 12345);
+    fails = fails + check(is_none(metrics.probe_get(&l4, 999999)), "insert at cap + half full is dropped");
+    fails = fails + check(l4.probe_len == 131072, "dropped insert does not bump len");
+    fails = fails + check(val_of(metrics.probe_get(&l4, 42)) == 41, "existing entries survive at cap");    // ---- line_bounds -------------------------------------------------------------
+    fails = fails + check(lb_ok(metrics.line_bounds("hello\r\nworld", 0, 10), 5, 6), "line_bounds: CRLF strips CR");
+    fails = fails + check(lb_ok(metrics.line_bounds("a\rb", 0, 3), 3, 3), "line_bounds: bare CR kept");
+    fails = fails + check(lb_ok(metrics.line_bounds("ab\r", 0, 3), 3, 3), "line_bounds: trailing CR at EOF kept");
+    fails = fails + check(lb_ok(metrics.line_bounds("ab\n", 0, 3), 2, 2), "line_bounds: plain LF");
+    fails = fails + check(lb_ok(metrics.line_bounds("one\ntwo\n", 4, 8), 7, 7), "line_bounds: start mid-text");
+    fails = fails + check(lb_ok(metrics.line_bounds("ab\r\ncd", 0, 4), 2, 3), "line_bounds: CRLF inside limit");
+
+    // ---- tui_is_printable_ascii --------------------------------------------------
+    fails = fails + check(metrics.tui_is_printable_ascii("hello world", 0, 11), "printable: ASCII run");
+    fails = fails + check(!metrics.tui_is_printable_ascii("hello\tworld", 0, 11), "printable: tab rejected");
+    fails = fails + check(!metrics.tui_is_printable_ascii("a\nb", 0, 3), "printable: LF rejected");
+    fails = fails + check(metrics.tui_is_printable_ascii(" ~", 0, 2), "printable: 0x20/0x7e bounds");
+    fails = fails + check(metrics.tui_is_printable_ascii("", 0, 0), "printable: empty range");
+    fails = fails + check(!metrics.tui_is_printable_ascii("abc", 2, 1), "printable: from > to");
+    fails = fails + check(!metrics.tui_is_printable_ascii("abc", 0, 4), "printable: to > len");
+
+    // ---- range_metrics ----------------------------------------------------------
+    const wm: meas.WidthMethod = meas.WidthMethod.Unicode;
+    fails = fails + check(u2_eq(metrics.range_metrics("hello", 0, 5, wm), 5, 1), "metrics: ASCII single line");
+    fails = fails + check(u2_eq(metrics.range_metrics("ab\ncd", 0, 5, wm), 2, 2), "metrics: two ASCII lines");
+    fails = fails + check(u2_eq(metrics.range_metrics("世界\nab", 0, 9, wm), 4, 2), "metrics: CJK + ASCII");
+    fails = fails + check(u2_eq(metrics.range_metrics("a\nbb\nccc", 0, 8, wm), 3, 3), "metrics: three lines");
+    fails = fails + check(u2_eq(metrics.range_metrics("", 0, 0, wm), 0, 1), "metrics: empty range");
+    fails = fails + check(u2_eq(metrics.range_metrics("ab\n", 0, 3, wm), 2, 2), "metrics: trailing LF does not add a line");
+    fails = fails + check(u2_eq(metrics.range_metrics("hello", 0, 99, wm), 5, 1), "metrics: end clamped to len");
+
+    // ---- range_wrapped_height -----------------------------------------------------
+    fails = fails + check(metrics.range_wrapped_height("hello world", 0, 11, 0, wm) == 0, "wrapped: width 0 -> 0");
+    fails = fails + check(metrics.range_wrapped_height("hello world", 0, 11, 5, wm) == 2, "wrapped: two words at width 5");
+    fails = fails + check(metrics.range_wrapped_height("abcdef", 0, 6, 3, wm) == 2, "wrapped: over-wide word splits");
+    fails = fails + check(metrics.range_wrapped_height("ab\ncd", 0, 5, 10, wm) == 2, "wrapped: hard break counts");
+    fails = fails + check(metrics.range_wrapped_height("世界世界", 0, 12, 4, wm) == 2, "wrapped: CJK clusters atomic");
+    fails = fails + check(metrics.range_wrapped_height("hi", 0, 2, 10, wm) == 1, "wrapped: fits on one line");
+
+    // ---- Decl-level helpers ------------------------------------------------------
+    var d: slab.Decl = slab.Decl.new(16);
+    d.text.push_str("abcdef");
+    d.text.push_str("ab\ncd");
+    d.spans.push(slab.RichSpan { off: 0, len: 3, fg: 0, bg: 0 });
+    d.spans.push(slab.RichSpan { off: 3, len: 3, fg: 0, bg: 0 });
+    d.spans.push(slab.RichSpan { off: 0, len: 2, fg: 0, bg: 0 });
+    d.spans.push(slab.RichSpan { off: 4, len: 2, fg: 0, bg: 0 });
+    d.span_attr.push(0);
+    d.span_attr.push(0);
+    d.span_attr.push(0);
+    d.span_attr.push(0);
+
+    // node 0: Text "abcdef" (bytes 0..6)
+    push_node(^d, slab.NodeKind.Text, style_of(0, 0), sty.Sizing.fill(), sty.Sizing.hug(), 0, 6, 0, 0, 0);
+    // node 1: RichText over contiguous spans (0,3) + (3,3)
+    push_node(^d, slab.NodeKind.RichText, style_of(0, 0), sty.Sizing.fill(), sty.Sizing.hug(), 0, 6, 0, 2, 0);
+    // node 2: RichText over gapped spans (0,2) + (4,2)
+    push_node(^d, slab.NodeKind.RichText, style_of(0, 0), sty.Sizing.fill(), sty.Sizing.hug(), 0, 0, 2, 2, 0);
+    // node 3: Text "ab\ncd"
+    push_node(^d, slab.NodeKind.Text, style_of(0, 0), sty.Sizing.fill(), sty.Sizing.hug(), 6, 5, 0, 0, 0);
+    // node 4: Box, Single border + pad (top 2, right 1, bottom 3, left 4)
+    push_node(
+        ^d, slab.NodeKind.Box, style_of(packed.BORDER_SINGLE, 0),
+        sty.Sizing.fill(), sty.Sizing.hug(), 0, 0, 0, 0, (2 << 24) | (1 << 16) | (3 << 8) | 4,
+    );
+    // node 5: Divider, pad (1,1,1,1)
+    push_node(
+        ^d, slab.NodeKind.Divider, style_of(0, 0),
+        sty.Sizing.fill(), sty.Sizing.hug(), 0, 0, 0, 0, (1 << 24) | (1 << 16) | (1 << 8) | 1,
+    );
+    // node 6: Text, hug height + wrap flag (row_has_width_dependent_child: true)
+    push_node(
+        ^d, slab.NodeKind.Text, style_of(0, packed.SFLAG_WRAP),
+        sty.Sizing.fill(), sty.Sizing.hug(), 0, 0, 0, 0, 0,
+    );
+    // node 7: Text, hug height, no wrap (false)
+    push_node(
+        ^d, slab.NodeKind.Text, style_of(0, 0),
+        sty.Sizing.fill(), sty.Sizing.hug(), 0, 0, 0, 0, 0,
+    );
+    // node 8: Box, hug height (true)
+    push_node(
+        ^d, slab.NodeKind.Box, style_of(0, 0),
+        sty.Sizing.fill(), sty.Sizing.hug(), 0, 0, 0, 0, 0,
+    );
+    // node 9: Overlay, hug height (skipped: false)
+    push_node(
+        ^d, slab.NodeKind.Overlay, style_of(0, 0), sty.Sizing.fill(), sty.Sizing.hug(), 0, 0, 0, 0, 0,
+    );
+    // node 10/11: hug-width texts for row_has_w_dep (w_dep_h set on 10 only)
+    push_node(
+        ^d, slab.NodeKind.Text, style_of(0, 0), sty.Sizing.hug(), sty.Sizing.fill(), 0, 0, 0, 0, 0,
+    );
+    push_node(
+        ^d, slab.NodeKind.Text, style_of(0, 0), sty.Sizing.hug(), sty.Sizing.fill(), 0, 0, 0, 0, 0,
+    );
+
+    var lw: slab.Laid = slab.Laid.new(16);
+    var k: u64 = 0;
+    while k < 12 {
+        lw.w_dep_h.push(0);
+        k = k + 1;
+    }
+    lw.w_dep_h.set(10, 1);
+
+    // text_metrics / wrapped_height
+    fails = fails + check(u2_eq(metrics.text_metrics(&d, 0, wm), 6, 1), "text_metrics: 'abcdef' one line");
+    fails = fails + check(u2_eq(metrics.text_metrics(&d, 3, wm), 2, 2), "text_metrics: 'ab\\ncd' two lines");
+    fails = fails + check(metrics.wrapped_height(&d, 0, 3, wm) == 2, "wrapped_height: 'abcdef' at width 3");
+    fails = fails + check(metrics.wrapped_height(&d, 0, 0, wm) == 0, "wrapped_height: width 0 -> 0");
+
+    // tui_rich_text_span / rich_wrapped_height
+    fails = fails + check(u3_eq(metrics.tui_rich_text_span(&d, 1), true, 0, 6), "rich span: contiguous 0..6");
+    fails = fails + check(u3_eq(metrics.tui_rich_text_span(&d, 2), false, 0, 0), "rich span: gapped -> false");
+    fails = fails + check(metrics.rich_wrapped_height(&d, 1, 3, wm) == 2, "rich wrapped: contiguous at width 3");
+    fails = fails + check(metrics.rich_wrapped_height(&d, 2, 3, wm) == 1, "rich wrapped: gapped collapses to 1");
+    fails = fails + check(metrics.rich_wrapped_height(&d, 1, 0, wm) == 0, "rich wrapped: width 0 -> 0");
+
+    // layout_insets
+    fails = fails
+        + check(
+            u4_eq(metrics.layout_insets(&d, 4), 3, 2, 4, 5),
+            "insets: Single border + pad (2,1,3,4)",
+        );
+    fails = fails + check(u4_eq(metrics.layout_insets(&d, 5), 1, 1, 1, 1), "insets: Divider keeps pad only");
+
+    // clamp_axis / layout_to_u16
+    fails = fails + check(metrics.clamp_axis(5, 1, 3) == 3, "clamp: above max");
+    fails = fails + check(metrics.clamp_axis(0, 1, 3) == 1, "clamp: below min");
+    fails = fails + check(metrics.clamp_axis(5, 9, 2) == 9, "clamp: malformed bounds collapse");
+    fails = fails + check(metrics.clamp_axis(70000, 0, 100000) == 65535, "clamp: max saturates at 65535");
+    fails = fails + check(metrics.layout_to_u16(70000) == 65535, "to_u16: saturates");
+    fails = fails + check(metrics.layout_to_u16(42) == 42, "to_u16: passthrough");
+
+    // is_container
+    fails = fails
+        + check(
+            metrics.is_container(slab.NodeKind.Box)
+                && metrics.is_container(slab.NodeKind.Row)
+                && metrics.is_container(slab.NodeKind.Col)
+                && metrics.is_container(slab.NodeKind.Scroll),
+            "is_container: containers",
+        );
+    fails = fails
+        + check(
+            !metrics.is_container(slab.NodeKind.Text)
+                && !metrics.is_container(slab.NodeKind.Spacer)
+                && !metrics.is_container(slab.NodeKind.Overlay)
+                && !metrics.is_container(slab.NodeKind.Button),
+            "is_container: leaves",
+        );
+
+    // row_has_width_dependent_child / row_has_w_dep
+    fails = fails + check(metrics.row_has_width_dependent_child(&d, 6), "row wdep: wrap text");
+    fails = fails + check(!metrics.row_has_width_dependent_child(&d, 7), "row wdep: plain text");
+    fails = fails + check(metrics.row_has_width_dependent_child(&d, 8), "row wdep: hug box");
+    fails = fails + check(!metrics.row_has_width_dependent_child(&d, 9), "row wdep: overlay skipped");
+    fails = fails + check(metrics.row_has_w_dep(&d, &lw, 10), "row w_dep: flagged hug-width node");
+    fails = fails + check(!metrics.row_has_w_dep(&d, &lw, 11), "row w_dep: unflagged hug-width node");
+
+    // ---- verdict --------------------------------------------------------------------
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

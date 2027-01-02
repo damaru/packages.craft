@@ -1,0 +1,1094 @@
+// demo.craft — a working Craft TUI: the classic counter, now driven by the
+// retained P9 runtime + settle stack and carrying the phase-10 widget set.
+//
+// P13.1: the demo is now the full tui-library app. The two pieces the earlier
+// phases left as hand-rolled are replaced by the phase-11 kit layers they were
+// ported for:
+//
+//   * dialog (P11.2, src/kit/dialog.craft) — quitting asks first. The quit
+//     button and the palette's "Quit" command route through a
+//     `dialog.confirm_dialog` overlay instead of ending the run outright. Its
+//     OK / Cancel buttons are ordinary focused controls: Enter / Space on them
+//     dispatch `DemoMsg.ConfirmYes` / `DemoMsg.ConfirmNo` through the runtime,
+//     and `update` decides what a confirmation means (quit, or stay). Escape
+//     backs out of the dialog the same way it cancels any modal.
+//   * chrome (P11.1, src/kit/chrome.craft) — the card's key-hint line is a
+//     `chrome.key_hints` row (bold accent key + quiet label per hint) rather
+//     than three hand-laid text lines, so the hint styling comes from the same
+//     kit the palette / panel widgets use.
+//
+// Everything that already worked — the counter, the P10 input box, the command
+// palette, the P10.3 virtual list, the P9 runtime/settle cycle and the full
+// P12 host + per-cell diff encoder — is unchanged.
+//
+// P12.D: the frame path now runs on the full P12 terminal stack:
+//
+//   * host — the P12.6 `Host` (terminal/src/host.craft) owns the
+//     session: raw mode, the alternate screen, focus / bracketed-paste modes,
+//     the capability probe batch (replies are applied to `Host.caps` /
+//     `Host.ground` automatically as they arrive), the TIOCGWINSZ resize poll
+//     (surfaced as synthetic size reports) and the wake channel. `Host.close`
+//     writes the exact inverse of every entry sequence, so the alt screen and
+//     termios are restored on quit.
+//   * encoder — frames go through the P12.3/P12.7 per-cell diff encoder
+//     (`encode.craft`'s `diff`) instead of the demo's old full-frame repaint:
+//     only the cells that changed since the last frame are emitted, with the
+//     cursor-move search and run pricing inside, and the P12.2 scroll.craft
+//     band scroll (`scroll_if_cheaper`, called inside `diff`) picking the
+//     cheapest encoding. The demo's own `push_frame`/`push_color`/`push_attrs`
+//     full-frame encoder is gone. The one exception is the exit frame: when
+//     the app quits, one final full repaint is written so the alternate screen
+//     the session leaves behind is complete (see the quit path in `main`).
+//   * resize — a synthetic resize report re-sizes the runtime grid and forces
+//     a full repaint (`encode.redraw`).
+//   * scrollback — scroll.craft needs no separate wiring: the diff encoder
+//     calls its `scroll_if_cheaper` band-scroll path per frame, and the host
+//     exposes no scrollback surface of its own, so the demo's PageUp/PageDown
+//     keep scrolling the in-app log as before.
+//
+// P10.D: the three phase-10 widgets are wired into the interactive demo on top
+// of the unchanged P9 update cycle:
+//
+//   * input box (P10.1, src/input.craft) — a grapheme-aware single-line field
+//     over `doc.Document`. `e` enters edit mode; while editing, every keystroke
+//     goes through `TextInputState.handle_key` (caret moves, insert, backspace,
+//     the Ctrl-W/K/U/A/E word and kill operations, undo), Enter commits and
+//     Escape restores the text the edit started from. The field is declared as
+//     an `Input` leaf through the P8 builder, so it lays out, paints and clips
+//     like any other node.
+//   * command palette (P10.2, src/commands.craft) — Ctrl+P opens it; its query
+//     is another `TextInputState` and the command list is `filter_commands`
+//     over the fuzzy scorer (title first, group second). Up/Down move the
+//     selection, Enter runs it (reset / increment / decrement / clear field /
+//     clear log / quit), Escape or Ctrl+P closes it.
+//   * virtual list (P10.3, src/vlist.craft) — a log of recent count changes and
+//     command runs. Every entry pushes one 1-cell row into a Fenwick-backed
+//     `VList`; the visible window comes from `visible_range` (the O(log N)
+//     Fenwick seek) and PageUp/PageDown move it with `scroll_by`. Scrolling up
+//     disengages tail following, so new rows stop yanking the window back to
+//     the bottom until it is scrolled down again.
+//
+// The counter behavior, the key bindings and the headless (non-tty) path are
+// unchanged from the earlier phases; since P12.D the alternate screen and its
+// clean restore on exit are owned by the P12.6 host (`Host.close`), and the
+// run shape is the same: alternate screen, one frame loop, redraw on input. The
+// input box is deliberately kept OUT of the Tab cycle (its focusable flag is
+// cleared right after the leaf is emitted), so the three buttons keep the focus
+// order the P7/P8 focus tests assert — editing the field is a mode, not a focus
+// stop.
+//
+// P9.D: the demo's update cycle runs on the retained P9 runtime + settle stack
+// instead of a hand-rolled frame loop:
+//
+//   * host report — the raw stdin bytes are fed through the P9.1 host buffer
+//     (`Host.step_bytes` / `Host.drain_final`, src/engine/hostloop.craft),
+//     which buffers partial sequences with Rx provenance and decodes them into
+//     `Event`s (the P6 stream + the P9.1 host layer);
+//   * events — `settle.dispatch_events` (src/engine/settle.craft) routes each
+//     decoded event: `route_event` handles Tab / Shift-Tab (focus moves) and
+//     Enter / Space (activation of the focused control, dispatched as the
+//     control's `DemoMsg` through `update`); everything else reaches `on_event`
+//     (q / Q / Esc / Ctrl-C quit; the arrows and +/- steer the counter; the P10
+//     chords open the palette, `e` starts editing the field, PageUp/PageDown
+//     scroll the log);
+//   * update — `update` applies a `DemoMsg` to the app state and returns the
+//     `Action` (`Redraw` / `Quit`) the runtime acts on;
+//   * render pass — `settle.settle_view` runs the P9.3 settle loop (rebuild the
+//     frame, lay it out, sync focus/hover, up to `RENDER_PASSES` passes until
+//     the focus treatment settles) and `surface.paint_with_scratch` paints the
+//     settled frame into the runtime's grid.
+//
+// P12.D retired the demo's own full-frame ANSI encoder (push_frame and
+// friends): frames now go through the P12.3/P12.7 per-cell diff encoder —
+// `encode.craft`'s `diff` reads the same packed lanes the P5 paint stack
+// writes, so the PackedColor cells it paints render directly.
+//
+// History of the layers this demo still exercises:
+//
+// P12.D: frames ride the full terminal stack (host.craft session + caps sync
+//  + resize; encode.craft per-cell diff). P8.D: the card is declared with the
+//  phase-8 View builder (`src/view.craft` + the `src/leaves.craft` leaf
+//  emitters). P7.D: the controls row is focusable — since P9.D the focus state
+//  lives in the runtime and the settle router drives Tab / Shift-Tab / Enter /
+//  Space. P6.D: input goes through the P6 pipeline — since P9.D the decode runs
+//  inside the P9.1 host buffer. P5.D: drawing goes through the P5 render stack
+//  (surface/raster/text/widgets). P4.D: geometry comes from the layout engine
+//  (the settle loop's layout pass). P3.D: text is measured/painted through the
+//  tokens layer. P1.D: colors are resolved from the semantic `tui.Theme`
+//  (src/theme.craft).
+
+use text = include(std/str.craft);
+use vec = include(std/vec.craft);
+use cm = include(./terminal/src/cell.craft);
+// P12.D: the per-cell diff encoder (P12.3/P12.7) that turns the runtime's
+// grid into frame bytes; the demo no longer keeps its own frame encoder.
+use enc = include(./terminal/src/encode.craft);
+use host = include(./terminal/src/host.craft);
+// P5.D: the render stack. `surface` is the paint entry, `scratch` the retained
+// paint workspace (warm frames stay allocation-free), `packed` the node-style
+// packer (the card's side margins) and `slab` the node table the leaf emitters
+// write into (the demo reads its focus bits back off it).
+use scratch = include(./src/engine/scratch.craft);
+use surface = include(./src/engine/surface.craft);
+use packed = include(./src/engine/packed.craft);
+use slab = include(./src/engine/slab.craft);
+// P1.D: the semantic theme (pens) and the sizing enums the tree is described in.
+use sty = include(./src/style.craft);
+use th = include(./src/theme.craft);
+// P6.D: the input vocabulary. The P9 host buffer decodes raw bytes into the
+// P6 `Event` model (`esc`); `keys` carries the keycode/modifier vocabulary the
+// counter logic matches on.
+use esc = include(./terminal/src/escape.craft);
+use keys = include(./tokens/src/keys.craft);
+// P8.D: the view builder and the leaf emitters that sit on top of it.
+use view = include(./src/view.craft);
+use leaves = include(./src/leaves.craft);
+// P9.D: the retained runtime, the settle loop and the host layer.
+use rt = include(./src/runtime.craft);
+use settle = include(./src/engine/settle.craft);
+use hl = include(./src/engine/hostloop.craft);
+// P10.D: the three widgets the demo now drives in-app.
+use inp = include(./src/input.craft);
+use cmd = include(./src/commands.craft);
+use vlist = include(./src/vlist.craft);
+// P13.1: the kit layers the finished app uses — chrome (the key-hint row) and
+// dialog (the quit confirmation). Both compose the same `View(DemoMsg)` builder
+// and leaf emitters the demo already drives, so they drop straight in.
+use chrome = include(./src/kit/chrome.craft);
+use dlg = include(./src/kit/dialog.craft);
+// The terminal's theme enum the runtime is constructed with.
+use tok = include(./tokens/src/theme.craft);
+use sub = include(./terminal/src/subcell.craft);
+// ---- the message and the app state -------------------------------------------------
+
+/// The message a control's press dispatches. `leaves.button` stores each
+/// button's message in `View.msgs`; the settle router resolves Enter/Space
+/// against the focused control's message index, so the demo no longer compares
+/// control ids by hand — `update` applies whatever message a focused control
+/// dispatches, the way a Upstream app routes `Msg` values.
+pub enum DemoMsg {
+    Inc,
+    Dec,
+    Quit,
+    // P13.1: the confirm dialog's two outcomes. `confirm_dialog` stores each
+    // button's message like any other control, so Enter / Space on the dialog's
+    // OK / Cancel button dispatches one of these through the runtime, and
+    // `update` decides what it means (quit, or stay).
+    ConfirmYes,
+    ConfirmNo,
+}
+
+/// One row of the log the virtual list owns. `kind` picks how `value` reads:
+/// `LOG_COUNT` renders `value` as the new count, `LOG_CMD` as the title of the
+/// command `value` names, `LOG_NOTE` as note `value`. Kept a small value type
+/// so the row text can be formatted at draw time from the visible window only.
+pub struct LogEntry {
+    pub kind: u32,
+    pub value: u32,
+}
+
+/// The app state: the counter, the semantic theme the runtime resolved (the
+/// draw pass paints its pens from it, so the frame and the runtime never
+/// disagree about colors), and the three P10 widgets' state.
+struct App {
+    count: u32,
+    theme: th.Theme,
+    // P10.1 — the editable field, the edit-mode flag and the text the edit
+    // started from (Escape restores it).
+    field: inp.TextInputState,
+    editing: bool,
+    edit_seed: text.String,
+    // P10.2 — the palette: open flag, its query field, the filtered command
+    // indices in score order and the selected index into that list.
+    palette: bool,
+    query: inp.TextInputState,
+    matches: vec.Vec(u64),
+    sel: u32,
+    commands: vec.Vec(cmd.CommandSpec),
+    // P10.3 — the virtualized log: one 1-cell row per entry, the entry payload
+    // beside it (the two grow together, so row `r` is `entries[r]`).
+    log: vlist.VList,
+    entries: vec.Vec(LogEntry),
+    // P13.1 — the quit confirmation dialog (kit/dialog's confirm_dialog).
+    // While it is up, the quit button / palette "Quit" ask for confirmation
+    // instead of ending the run; its OK / Cancel buttons dispatch
+    // DemoMsg.ConfirmYes / DemoMsg.ConfirmNo back through `update`.
+    confirm: bool,
+    // P13.1 — the kit-chrome key-hint row (built once; `chrome.key_hints`
+    // renders it every frame, so the list is built once here).
+    hints: vec.Vec(chrome.KeyHint),
+}
+
+/// Width of one control in the controls row; three of them fit inside the card.
+const BTN_W: u32 = 11;
+
+// The panel is capped at this size and shrinks to the terminal when smaller.
+const PANEL_W: u32 = 46;
+const PANEL_H: u32 = 22;
+
+// How many log rows the scroll region shows, and how many palette rows the
+// list area lays out before it collapses into a "+N more" line.
+const LOG_ROWS: i64 = 5;
+const LIST_ROWS: u64 = 6;
+
+// The log entry kinds.
+const LOG_COUNT: u32 = 0;
+const LOG_CMD: u32 = 1;
+const LOG_NOTE: u32 = 2;
+
+// The notes a `LOG_NOTE` row can carry.
+const NOTE_EDIT: u32 = 0;
+const NOTE_CLEAR: u32 = 1;
+
+// The command ids the palette runs.
+const CMD_RESET: u32 = 0;
+const CMD_INC: u32 = 1;
+const CMD_DEC: u32 = 2;
+const CMD_CLEAR_FIELD: u32 = 3;
+const CMD_CLEAR_LOG: u32 = 4;
+const CMD_QUIT: u32 = 5;
+
+// The demo paints the dark theme at truecolor. The runtime resolves the same
+// theme from `(tok.Theme.Dark, caps.color)`; swapping DEMO_DEPTH for
+// `th.ColorDepth.C256` / `C16` / `Mono` re-resolves every pen the view builder
+// reads off the theme (`Theme.text` / `.title` / `.quiet` / `.faint` /
+// `.accent`); nothing else in the file changes.
+const DEMO_DEPTH: th.ColorDepth = th.ColorDepth.Truecolor;
+
+/// The readout's label, kept apart from the value span by its own pen.
+const LABEL: str = "Count: ";
+
+/// The field's placeholder, shown by the P10.1 builder while the text is empty.
+const FIELD_PLACEHOLDER: str = "type here after e";
+
+/// One column of breathing room inside the card frame, kept on the leaf rows so
+/// the title rule can still span the whole card and land its tees on the frame.
+fn margin() -> u32 {
+    return packed.pack_insets(sty.Insets { top: 0, right: 1, bottom: 0, left: 1 });
+}
+
+/// Clamps a terminal dimension into the `u16` viewport the runtime takes.
+fn viewport_dim(v: u32) -> u16 {
+    if v > 65535 {
+        return 65535;
+    }
+    return v as u16;
+}
+
+// ---- the counter ---------------------------------------------------------------------------------
+
+/// Moves the counter to `next` and records the change in the log.
+fn set_count(app: ^App, next: u32) {
+    app.count = next;
+    push_log(app, LOG_COUNT, next);
+}
+
+/// Increments the counter.
+fn inc(app: ^App) {
+    set_count(app, app.count + 1);
+}
+
+/// Decrements the counter, clamped at zero (the minus control and the down
+/// arrow both clamp here).
+fn dec(app: ^App) {
+    if app.count > 0 {
+        set_count(app, app.count - 1);
+    }
+}
+
+// ---- the P10.3 log ------------------------------------------------------------------------------
+
+/// Appends one row to the log: the Fenwick list models the row geometry (one
+/// cell per entry here) and `entries` carries the text, so row `r` is always
+/// `entries[r]`.
+fn push_log(app: ^App, kind: u32, value: u32) -> void {
+    app.entries.push(LogEntry { kind: kind, value: value });
+    const _ok: bool = app.log.push(1);
+}
+
+/// Scrolls the log region by one viewport (`up` picks the direction). Scrolling
+/// away from the bottom disengages the list's tail following; scrolling back to
+/// the bottom re-engages it.
+fn scroll_log(app: ^App, up: bool) -> void {
+    if up {
+        app.log.scroll_by(0 - LOG_ROWS, LOG_ROWS);
+    } else {
+        app.log.scroll_by(LOG_ROWS, LOG_ROWS);
+    }
+}
+
+/// Formats log row `r` into `out` (cleared first): the count readout, the
+/// command that ran, or the note.
+fn log_row(app: ^App, out: ^text.String, r: u64) -> void {
+    out.clear();
+    if r >= app.entries.len() as u64 {
+        out.push_str(" ");
+        return;
+    }
+    const e: LogEntry = app.entries.get(r as usize);
+    if e.kind == LOG_COUNT {
+        out.push_str("count -> ");
+        push_num(out, e.value);
+        return;
+    }
+    if e.kind == LOG_CMD {
+        out.push_str("ran: ");
+        if (e.value as usize) < app.commands.len() {
+            out.push_str(app.commands.get(e.value as usize).title);
+        }
+        return;
+    }
+    if e.value == NOTE_CLEAR {
+        out.push_str("note: field cleared");
+        return;
+    }
+    out.push_str("note: field committed");
+}
+
+// ---- the P10.2 command palette -----------------------------------------------------------------
+
+/// The palette's command table. Titles and groups are what `filter_commands`
+/// scores; `id` is what `run_command` dispatches on.
+fn command_table() -> vec.Vec(cmd.CommandSpec) {
+    var c: vec.Vec(cmd.CommandSpec) = vec.Vec(cmd.CommandSpec).new();
+    c.push(cmd.CommandSpec { id: CMD_RESET, title: "Reset count", hint: "back to zero", shortcut: "", group: "counter" });
+    c.push(cmd.CommandSpec { id: CMD_INC, title: "Increment count", hint: "same as plus", shortcut: "", group: "counter" });
+    c.push(cmd.CommandSpec { id: CMD_DEC, title: "Decrement count", hint: "clamped at zero", shortcut: "", group: "counter" });
+    c.push(cmd.CommandSpec { id: CMD_CLEAR_FIELD, title: "Clear input", hint: "empties the field", shortcut: "", group: "field" });
+    c.push(cmd.CommandSpec { id: CMD_CLEAR_LOG, title: "Clear log", hint: "drops every row", shortcut: "", group: "field" });
+    c.push(cmd.CommandSpec { id: CMD_QUIT, title: "Quit", hint: "leaves the demo", shortcut: "q", group: "app" });
+    return c;
+}
+
+/// Re-scores the palette query and keeps the selection inside the new list.
+fn refresh_matches(app: ^App) {
+    var q: text.String = app.query.text();
+    cmd.filter_commands(&app.commands, q.as_str(), ^app.matches);
+    if app.matches.len() == 0 {
+        app.sel = 0;
+        return;
+    }
+    const last: u32 = (app.matches.len() - 1) as u32;
+    if app.sel > last {
+        app.sel = last;
+    }
+}
+
+/// Opens the palette with an empty query (every command, in declaration order).
+fn open_palette(app: ^App) -> void {
+    app.query.clear();
+    app.palette = true;
+    app.sel = 0;
+    refresh_matches(app);
+}
+
+/// Runs the command under the selection. Returns the action the loop takes
+/// (`Quit` only for the quit command).
+fn run_selected(app: ^App) -> rt.Action {
+    if app.matches.len() == 0 {
+        app.palette = false;
+        return rt.Action.Redraw;
+    }
+    const ix: u64 = app.matches.get(app.sel as usize);
+    app.palette = false;
+    return run_command(app, ix as u32);
+}
+
+/// Opens the P13.1 quit confirmation. Instead of ending the run outright, the
+/// quit button and the palette's "Quit" command ask first: this raises the
+/// kit's confirm dialog, whose OK / Cancel buttons dispatch
+/// `DemoMsg.ConfirmYes` / `DemoMsg.ConfirmNo` back through `update`.
+/// Idempotent — raising it while it is already up just leaves it up.
+fn ask_quit(app: ^App) -> void {
+    app.confirm = true;
+}
+
+/// Applies one command by id.
+fn run_command(app: ^App, id: u32) -> rt.Action {
+    push_log(app, LOG_CMD, id);
+    if id == CMD_QUIT {
+        // P13.1: quitting from the palette asks first (see `ask_quit`).
+        ask_quit(app);
+        return rt.Action.Redraw;
+    }
+    if id == CMD_RESET {
+        app.count = 0;
+        return rt.Action.Redraw;
+    }
+    if id == CMD_INC {
+        inc(app);
+        return rt.Action.Redraw;
+    }
+    if id == CMD_DEC {
+        dec(app);
+        return rt.Action.Redraw;
+    }
+    if id == CMD_CLEAR_FIELD {
+        app.field.clear();
+        push_log(app, LOG_NOTE, NOTE_CLEAR);
+        return rt.Action.Redraw;
+    }
+    if id == CMD_CLEAR_LOG {
+        app.log.clear();
+        app.entries.clear();
+        return rt.Action.Redraw;
+    }
+    return rt.Action.Redraw;
+}
+
+// ---- the key routing ---------------------------------------------------------------------------
+
+/// Handles one key while the palette is open: the navigation chords, then
+/// anything else through the query field.
+fn palette_key(app: ^App, code: u32, mods: u8, kind: u8) -> rt.Action {
+    if code == keys.KEY_ESCAPE {
+        app.palette = false;
+        return rt.Action.Redraw;
+    }
+    if code == keys.KEY_UP && app.sel > 0 {
+        app.sel = app.sel - 1;
+        return rt.Action.Redraw;
+    }
+    if code == keys.KEY_DOWN && (app.sel + 1) < app.matches.len() as u32 {
+        app.sel = app.sel + 1;
+        return rt.Action.Redraw;
+    }
+    if code == keys.KEY_ENTER {
+        return run_selected(app);
+    }
+    if code == 117 && (mods & keys.MOD_CTRL) != 0 {
+        // Ctrl-U empties the query.
+        app.query.clear();
+        refresh_matches(app);
+        return rt.Action.Redraw;
+    }
+    const act: inp.InputAction = app.query.handle_key(inp.KeyEvent.key(code, mods, kind));
+    if act == inp.InputAction.Changed {
+        refresh_matches(app);
+    }
+    return rt.Action.Redraw;
+}
+
+/// Handles one key while the field's edit mode is on: Escape cancels back to
+/// the text the edit started from, Enter commits, everything else is a document
+/// edit (caret moves, insert, backspace, the Ctrl word/kill operations).
+fn edit_key(app: ^App, code: u32, mods: u8, kind: u8) -> rt.Action {
+    if code == keys.KEY_ESCAPE {
+        const seed: text.String = app.edit_seed.clone();
+        app.field.set_text(seed.as_str());
+        app.editing = false;
+        return rt.Action.Redraw;
+    }
+    const act: inp.InputAction = app.field.handle_key(inp.KeyEvent.key(code, mods, kind));
+    if act_is_commit(act) {
+        app.editing = false;
+        push_log(app, LOG_NOTE, NOTE_EDIT);
+    }
+    return rt.Action.Redraw;
+}
+
+/// Whether an `InputAction` ends the edit mode (Enter submitted, Escape
+/// cancelled). Written out because or-patterns are buggy in craft 0.1.0.
+fn act_is_commit(a: inp.InputAction) -> bool {
+    if a == inp.InputAction.Submit {
+        return true;
+    }
+    return a == inp.InputAction.Cancel;
+}
+
+// ---- the frame ----------------------------------------------------------------------------------
+
+// One fixed shape, re-declared every settle pass through the `View` builder.
+// The `Decl` slabs clear in place and keep their capacity, so a warm pass does
+// not reallocate:
+//
+//   root    Box      fill   x fill    the viewport
+//   +- panel Col     fixed  x fixed   the rounded card
+//      +- title Text       fill x hug   the card title
+//      +- rule   Divider  fill x hug   the rule under the title
+//      +- body                     the counter body, or the palette when open
+//
+// The counter body is the count readout, the focusable control strip (P7.D),
+// the P10.1 input field, the log header and the P10.3 scroll region, then the
+// hint block justified to the bottom of the card.
+
+/// Clears the focusable bit off one node. The input leaf emitter marks every
+/// `Input` node focusable; the demo edits its field through its own `e` mode
+/// rather than through the focus ring, so the field is taken out of the Tab
+/// cycle and the three buttons keep the focus order the P7/P8 tests assert.
+fn unfocusable(v: ^view.View(DemoMsg), node: u32) {
+    const mask: u8 = 255 - slab.FOCUS_CAN;
+    v.decl.focus_flags.set(node as usize, v.decl.focus_flags.get(node as usize) & mask);
+}
+
+/// Clears the focusable bit off every node declared so far. The demo drives its
+/// two modals (the palette, and the field's edit mode) itself, so while either
+/// is open the background tree has to be inert: with no focusable node the
+/// settle router leaves Enter / Space / Tab to `on_event` instead of activating
+/// a focused button. `FOCUS_CAN` is the focusable bit; the focus *ring* is
+/// `FOCUS_ACTIVE`, a different bit, so the highlight survives.
+fn make_inert(v: ^view.View(DemoMsg)) {
+    const mask: u8 = 255 - slab.FOCUS_CAN;
+    const n: usize = v.decl.focus_flags.len();
+    var i: usize = 0;
+    while i < n {
+        v.decl.focus_flags.set(i, v.decl.focus_flags.get(i) & mask);
+        i = i + 1;
+    }
+}
+
+/// Re-declares the frame's UI. This is the runtime's `draw` callback: the
+/// settle loop calls it on every pass, and per-frame data flows through
+/// arguments (`app`), never captured state.
+fn draw(app: ^App, v: ^view.View(DemoMsg)) {
+    // The viewport: a fill-sized box, so the card is resolved against the
+    // terminal rather than pinned to it.
+    const g_root: view.Group = v.open_box(sty.Box.fill());
+
+    // The card. Fixed sizing is what makes it shrink on a small terminal: the
+    // placement pass clamps a fixed child to the space it actually got. The
+    // border colour stays the theme default, which the rasterizer resolves to
+    // `theme.border`.
+    var card_b: sty.Box = sty.Box.fixed(PANEL_W as u16, PANEL_H as u16);
+    card_b.border = sty.Border.Rounded;
+    const g_card: view.Group = v.open_col(card_b);
+
+    // The title. `sty.TextOptions` carries no padding, so the one-column inset
+    // the hand-built tree kept on `Decl.pad_sides` is set on the node right
+    // after the leaf is emitted (the builder exposes it as `last_node`).
+    var title: str = "Craft TUI Counter";
+    if app.palette {
+        title = "Command palette";
+    }
+    var topt: sty.TextOptions = leaves.text_options();
+    topt.foreground = app.theme.title.foreground;
+    topt.attributes = app.theme.title.attributes;
+    topt.width = sty.Sizing.Fill;
+    leaves.text(DemoMsg, v, title, topt);
+    v.decl.pad_sides.set(v.last_node as usize, margin());
+
+    // The rule under the title. A packed-`Single` divider: the placement pass
+    // hands it the card's whole inner width and its tees land on the frame.
+    var dopt: sty.DividerOptions = leaves.divider_options();
+    dopt.foreground = app.theme.faint.foreground;
+    dopt.attributes = app.theme.faint.attributes;
+    leaves.divider(DemoMsg, v, dopt);
+
+    if app.palette {
+        palette_body(app, v);
+    } else {
+        main_body(app, v);
+    }
+    // While a modal owns the keyboard the background controls must not swallow
+    // Enter / Space, so the whole tree goes unfocusable for this frame. The P13.1
+    // confirm dialog is one of those modals: while it is up the background buttons
+    // drop out of the focus cycle and the dialog's own OK / Cancel buttons (declared
+    // below, after the root closes) are the only focusable controls.
+    if app.palette || app.editing || app.confirm {
+        make_inert(v);
+    }
+
+    const _e_card: view.ViewErr = v.end(g_card);
+    const _e_root: view.ViewErr = v.end(g_root);
+
+    // P13.1: the quit confirmation. `confirm_dialog` opens a focus-trapping backdrop
+    // overlay, and the placement pass only anchors overlays declared as view roots, so
+    // it goes here — after the card's root — rather than inside it. Its OK / Cancel
+    // buttons are ordinary focused controls: Enter / Space activate them and dispatch
+    // DemoMsg.ConfirmYes / DemoMsg.ConfirmNo into `update`, which quits or stays.
+    if app.confirm {
+        const _e_dlg: view.ViewErr = dlg.confirm_dialog(
+            DemoMsg, v, "confirm-quit", "Quit the demo?",
+            "Leaving restores the terminal and the count is lost.",
+            DemoMsg.ConfirmYes, DemoMsg.ConfirmNo, dlg.confirm_options(),
+        );
+    }
+}
+
+/// The counter body: the count readout, the focusable control strip, the P10.1
+/// input field, the P10.3 log region and the key hints.
+fn main_body(app: ^App, v: ^view.View(DemoMsg)) {
+    // The count readout: a label span and a value span, each with its own pen,
+    // over one contiguous text range so the demo's `Count: N` stays checkable.
+    var ropt: sty.TextOptions = leaves.text_options();
+    ropt.foreground = app.theme.text.foreground;
+    ropt.attributes = app.theme.text.attributes;
+    ropt.width = sty.Sizing.Fill;
+    const rg: view.RichGroup = v.open_rich(ropt);
+    leaves.span(DemoMsg, v, LABEL, sty.Style.from_pen(app.theme.text));
+    var digits: text.String = text.String.with_capacity(12);
+    push_num(^digits, app.count);
+    leaves.span(DemoMsg, v, digits.as_str(), sty.Style.from_pen(app.theme.accent));
+    const _re: view.ViewErr = v.end_rich(rg);
+    v.decl.pad_sides.set(rg.node_index() as usize, margin());
+
+    // The controls: a row of three focusable buttons. Tab order follows
+    // declaration order (the focus layer walks the tree in pre-order), so
+    // plus -> minus -> quit -> plus. The field below is deliberately kept out of
+    // that cycle, so three tabs still wrap back to `plus`.
+    var row_b: sty.Box = sty.Box.hug();
+    row_b.width = sty.Sizing.Fill;
+    const g_row: view.Group = v.open_row(row_b);
+    var bopt: sty.ButtonOptions = leaves.button_options();
+    bopt.foreground = app.theme.text.foreground;
+    bopt.attributes = app.theme.text.attributes;
+    bopt.width = sty.Sizing.fixed(BTN_W as u16);
+    leaves.button(DemoMsg, v, "plus", "plus", DemoMsg.Inc, bopt);
+    leaves.button(DemoMsg, v, "minus", "minus", DemoMsg.Dec, bopt);
+    leaves.button(DemoMsg, v, "quit", "quit", DemoMsg.Quit, bopt);
+    const _e_row: view.ViewErr = v.end(g_row);
+
+    // The P10.1 input box. `text_input_themed` re-declares the leaf every pass
+    // from the document's cached text, so the field's text, caret column and
+    // scroll offsets all come out of the `TextInputState`.
+    var iopt: inp.TextInputOptions = inp.TextInputOptions.default();
+    iopt.background = app.theme.sunken;
+    const field_node: u32 = inp.text_input_themed(
+        DemoMsg, v, "field", ^app.field, FIELD_PLACEHOLDER, iopt
+    );
+    // The field is edited through the demo's own `e` mode rather than through
+    // the focus ring, so it stays out of the Tab cycle: three tabs still wrap
+    // from `quit` back to `plus`, which is what the focus tests assert.
+    unfocusable(v, field_node);
+
+    // The log header: the row math the P10.3 list reports for this frame.
+    const vr: vlist.VisibleRange = app.log.visible_range(LOG_ROWS, 0);
+    var head: text.String = text.String.with_capacity(48);
+    head.push_str("log ");
+    push_num(^head, app.log.total_rows() as u32);
+    head.push_str(" rows, from #");
+    push_num(^head, vr.first as u32);
+    var hopt: sty.TextOptions = leaves.text_options();
+    hopt.foreground = app.theme.faint.foreground;
+    hopt.attributes = app.theme.faint.attributes;
+    hopt.width = sty.Sizing.Fill;
+    leaves.text(DemoMsg, v, head.as_str(), hopt);
+    v.decl.pad_sides.set(v.last_node as usize, margin());
+
+    // The scroll region: one Text leaf per visible row, straight out of the
+    // list's `visible_range` window (the O(log N) Fenwick seek).
+    var row: text.String = text.String.with_capacity(48);
+    var shown: u64 = 0;
+    var r: u64 = vr.first;
+    while r < vr.end && shown < LOG_ROWS as u64 {
+        log_row(app, ^row, r);
+        var lrow: sty.TextOptions = leaves.text_options();
+        lrow.foreground = app.theme.text.foreground;
+        lrow.attributes = app.theme.text.attributes;
+        lrow.width = sty.Sizing.Fill;
+        leaves.text(DemoMsg, v, row.as_str(), lrow);
+        v.decl.pad_sides.set(v.last_node as usize, margin());
+        r = r + 1;
+        shown = shown + 1;
+    }
+    // Pad the region out to a constant height so the hints below it do not jump.
+    while shown < LOG_ROWS as u64 {
+        var blank: sty.TextOptions = leaves.text_options();
+        blank.foreground = app.theme.faint.foreground;
+        blank.attributes = app.theme.faint.attributes;
+        blank.width = sty.Sizing.Fill;
+        leaves.text(DemoMsg, v, " ", blank);
+        shown = shown + 1;
+    }
+
+    // The hint line: the P11.1 kit chrome's `key_hints` row — a bold accent key
+    // plus a quiet label per hint — justified to the end of the card's main axis
+    // so it sits on the rows above the bottom border at any card height. Same
+    // placement the hand-laid hints used; the kit now owns the styling.
+    var hint_b: sty.Box = sty.Box.fill();
+    hint_b.justify = sty.Justify.End;
+    const g_hints: view.Group = v.open_col(hint_b);
+    const _kh: view.ViewErr = chrome.key_hints(DemoMsg, v, "hints", &app.hints);
+    const _e_hints: view.ViewErr = v.end(g_hints);
+}
+
+/// The palette body: the query line, the filtered commands with the selection
+/// highlighted, and the palette's own hint line.
+fn palette_body(app: ^App, v: ^view.View(DemoMsg)) {
+    var q: text.String = app.query.text();
+    var line: text.String = text.String.with_capacity(48);
+    line.push_str("> ");
+    if q.len() == 0 {
+        line.push_str("(type to filter)");
+    } else {
+        line.push_str(q.as_str());
+    }
+    var qopt: sty.TextOptions = leaves.text_options();
+    qopt.foreground = app.theme.accent.foreground;
+    qopt.attributes = app.theme.accent.attributes;
+    qopt.width = sty.Sizing.Fill;
+    leaves.text(DemoMsg, v, line.as_str(), qopt);
+    v.decl.pad_sides.set(v.last_node as usize, margin());
+
+    var shown: u64 = 0;
+    var i: usize = 0;
+    const total: usize = app.matches.len();
+    while i < total && shown < LIST_ROWS {
+        const ix: u64 = app.matches.get(i);
+        const selected: bool = (app.sel as u64) == ix;
+        var row: text.String = text.String.with_capacity(40);
+        if selected {
+            row.push_str("> ");
+        } else {
+            row.push_str("  ");
+        }
+        row.push_str(app.commands.get(ix as usize).title);
+        var ropt: sty.TextOptions = leaves.text_options();
+        if selected {
+            ropt.foreground = app.theme.accent.foreground;
+            ropt.attributes = app.theme.accent.attributes | cm.ATTR_BOLD.bits;
+        } else {
+            ropt.foreground = app.theme.text.foreground;
+            ropt.attributes = app.theme.text.attributes;
+        }
+        ropt.width = sty.Sizing.Fill;
+        leaves.text(DemoMsg, v, row.as_str(), ropt);
+        v.decl.pad_sides.set(v.last_node as usize, margin());
+        i = i + 1;
+        shown = shown + 1;
+    }
+    if total > i {
+        var more: text.String = text.String.with_capacity(16);
+        more.push_str("  +");
+        push_num(^more, ((total - i) as u32));
+        more.push_str(" more");
+        var mopt: sty.TextOptions = leaves.text_options();
+        mopt.foreground = app.theme.faint.foreground;
+        mopt.attributes = app.theme.faint.attributes;
+        mopt.width = sty.Sizing.Fill;
+        leaves.text(DemoMsg, v, more.as_str(), mopt);
+        v.decl.pad_sides.set(v.last_node as usize, margin());
+    }
+    var hopt: sty.TextOptions = leaves.text_options();
+    hopt.foreground = app.theme.quiet.foreground;
+    hopt.attributes = app.theme.quiet.attributes;
+    hopt.width = sty.Sizing.Fill;
+    leaves.text(DemoMsg, v, "up/down: pick  enter: run  esc: close", hopt);
+    v.decl.pad_sides.set(v.last_node as usize, margin());
+}
+
+// ---- number formatting --------------------------------------------------------------------------
+//
+// P12.D removed the demo's own frame encoder (push_frame / push_color /
+// push_attrs): frames now go through the P12 per-cell diff encoder
+// (`enc.diff`), which renders the grid's packed lanes itself. Only the
+// decimal helper the log and readout formatting need is kept.
+
+/// Appends the decimal digits of `v`.
+fn push_num(out: ^text.String, v: u32) -> void {
+    if v == 0 {
+        out.push_byte(48);
+        return;
+    }
+    var buf: [12]u8;
+    var n: usize = 0;
+    var x: u32 = v;
+    while x > 0 {
+        buf[n] = 48 + ((x % 10) as u8);
+        n = n + 1;
+        x = x / 10;
+    }
+    var i: usize = n;
+    while i > 0 {
+        i = i - 1;
+        out.push_byte(buf[i]);
+    }
+}
+
+// ---- the P10.D update cycle ----------------------------------------------------------------
+
+/// The runtime's `update` callback: applies one routed `DemoMsg` (what a
+/// focused control dispatches). `Quit` now raises the P13.1 confirm dialog
+/// (`ask_quit`) rather than ending the run; the dialog's own `ConfirmYes` /
+/// `ConfirmNo` messages decide whether the run really ends. Anything else
+/// asks for a redraw.
+fn update(app: ^App, m: DemoMsg) -> rt.Action {
+    if m == DemoMsg.Inc {
+        inc(app);
+    } else if m == DemoMsg.Dec {
+        dec(app);
+    } else if m == DemoMsg.Quit {
+        // P13.1: the quit button asks first (see `ask_quit`) instead of
+        // ending the run outright.
+        ask_quit(app);
+    } else if m == DemoMsg.ConfirmYes {
+        // The confirm dialog's OK: leave for real.
+        return rt.Action.Quit;
+    } else if m == DemoMsg.ConfirmNo {
+        // The confirm dialog's Cancel: stay, and drop the dialog.
+        app.confirm = false;
+    }
+    return rt.Action.Redraw;
+}
+
+/// The runtime's `on_event` callback: handles the decoded events the settle
+/// router did not turn into a node message. Ctrl-C, `q`/`Q` and Escape quit;
+/// Ctrl-P toggles the palette; `e` starts editing the field; PageUp/PageDown
+/// scroll the log; up/right and `+`/`=` increment, down/left and `-` decrement.
+/// Tab / Shift-Tab and Enter / Space are already handled by `route_key`.
+fn on_event(app: ^App, ev: esc.Event) -> rt.Action {
+    match ev {
+        esc.Event.Key(code, mods, kind, _key, _us) => {
+            // Only presses/repeats count (a Kitty-keyboard terminal can emit
+            // release events).
+            if kind != esc.KEY_PRESS && kind != esc.KEY_REPEAT {
+                return rt.Action.None;
+            }
+            // Ctrl-C quits (the decoder reports 'c' with the control modifier).
+            if code == 99 && (mods & keys.MOD_CTRL) != 0 {
+                return rt.Action.Quit;
+            }
+            // P13.1: while the quit confirmation is up it owns the keyboard —
+            // Escape backs out of it and every other key is swallowed (the
+            // dialog's OK / Cancel buttons are driven by Enter / Space through
+            // the focus router, not here). Ctrl-C above still force-quits.
+            if app.confirm {
+                if code == keys.KEY_ESCAPE {
+                    app.confirm = false;
+                    return rt.Action.Redraw;
+                }
+                return rt.Action.None;
+            }
+            // Ctrl-P toggles the command palette.
+            if code == 112 && (mods & keys.MOD_CTRL) != 0 {
+                if app.palette {
+                    app.palette = false;
+                } else {
+                    open_palette(app);
+                }
+                return rt.Action.Redraw;
+            }
+            // While the palette or the field owns the keyboard, nothing else
+            // reaches the counter bindings.
+            if app.palette {
+                return palette_key(app, code, mods, kind);
+            }
+            if app.editing {
+                return edit_key(app, code, mods, kind);
+            }
+            // Escape quits.
+            if code == keys.KEY_ESCAPE {
+                return rt.Action.Quit;
+            }
+            // q / Q quit.
+            if code == 113 || code == 81 {
+                return rt.Action.Quit;
+            }
+            // e starts editing the field.
+            if code == 101 {
+                app.edit_seed = app.field.text();
+                app.editing = true;
+                return rt.Action.Redraw;
+            }
+            // PageUp / PageDown scroll the log window.
+            if code == keys.KEY_PAGE_UP {
+                scroll_log(app, true);
+                return rt.Action.Redraw;
+            }
+            if code == keys.KEY_PAGE_DOWN {
+                scroll_log(app, false);
+                return rt.Action.Redraw;
+            }
+            // Up/right arrow, '+' and '=' increment.
+            if code == keys.KEY_UP || code == keys.KEY_RIGHT || code == 43 || code == 61 {
+                inc(app);
+                return rt.Action.Redraw;
+            }
+            // Down/left arrow and '-' decrement.
+            if code == keys.KEY_DOWN || code == keys.KEY_LEFT || code == 45 {
+                dec(app);
+                return rt.Action.Redraw;
+            }
+            return rt.Action.None;
+        }
+        _ => {
+            return rt.Action.None;
+        }
+    }
+}
+
+/// The kit-chrome key-hint row (P13.1): one bold-accent key plus a quiet
+/// label per hint. Built once at startup and rendered every frame by
+/// `chrome.key_hints`, so the list lives in the app state, not the draw path.
+fn demo_hints() -> vec.Vec(chrome.KeyHint) {
+    var h: vec.Vec(chrome.KeyHint) = vec.Vec(chrome.KeyHint).new();
+    h.push(chrome.KeyHint { key: "tab", label: "move" });
+    h.push(chrome.KeyHint { key: "ctrl-p", label: "palette" });
+    h.push(chrome.KeyHint { key: "q", label: "quit" });
+    return h;
+}
+
+// ---- runtime construction --------------------------------------------------------------------
+
+/// Builds the initial app state: the counter, the theme the runtime resolved,
+/// the two text fields, the palette table and an empty virtualized log pinned
+/// to its tail.
+fn new_app(theme: th.Theme) -> App {
+    var a: App = App {
+        count: 0,
+        theme: theme,
+        field: inp.TextInputState.single_line(),
+        editing: false,
+        edit_seed: text.String.new(),
+        palette: false,
+        query: inp.TextInputState.single_line(),
+        matches: vec.Vec(u64).new(),
+        sel: 0,
+        commands: command_table(),
+        log: vlist.VList.new(64),
+        entries: vec.Vec(LogEntry).new(),
+        // P13.1 — the quit confirmation flag and the kit-chrome hint row.
+        confirm: false,
+        hints: demo_hints(),
+    };
+    a.log.set_follow_tail(true, LOG_ROWS);
+    return a;
+}
+
+/// The caps the runtime is built from: truecolor, the grid's default octant
+/// glyph mode, no BCE/rep tricks, no kitty keyboard — matching the terminal
+/// setup the earlier phases used. The P12.6 host probes the terminal
+/// separately and keeps its own capability snapshot in sync; these stay fixed
+/// so the theme resolution is deterministic.
+fn demo_caps() -> hl.Caps {
+    return hl.Caps {
+        color: DEMO_DEPTH,
+        glyphs: sub.Glyphs.Octant,
+        bce: false,
+        rep: false,
+        explicit_cursor_pos: false,
+        kitty_keyboard: false,
+    };
+}
+
+/// Alt-screen run config with mouse tracking on (P13-6, matching the
+/// showcase: clicks / hovers reach the settle router) and kitty tracking off.
+fn demo_cfg() -> rt.RunConfig {
+    var c: rt.RunConfig = rt.RunConfig.new();
+    c.alt_screen = true;
+    c.mouse = true;
+    c.kitty = false;
+    return c;
+}
+
+fn main() -> i32 {
+    // Headless-safe: without a tty there is nothing to draw or read.
+    if !host.is_tty(0) {
+        host.write_str(1, "demo: stdin is not a tty; run inside a terminal\r\n");
+        return 0;
+    }
+    // P12.D: the full P12.6 host owns the session - raw mode, alternate
+    // screen, focus / bracketed-paste modes, the capability probe batch
+    // (replies are applied to `h.caps` / `h.ground` as they arrive), the
+    // resize poll and the wake channel. Mouse tracking is on (P13-6, matching
+    // the showcase: the host writes the DECSET / DECRST itself); kitty stays
+    // off, matching the earlier phases.
+    var opts: host.HostOptions = host.host_options_base();
+    opts.mouse = true;
+    opts.kitty = false;
+    var h: host.Host = host.Host.open_options(opts);
+    if !h.active {
+        host.write_str(1, "demo: could not open the terminal host\r\n");
+        return 1;
+    }
+
+    // P9.D: the retained runtime over the terminal size the host probed.
+    // `Runtime.new` builds the host (grid, caps, theme from (Dark,
+    // Truecolor)), the view, the layout slab and the focus state; the settle
+    // layer drives them from here.
+    var runtime: rt.Runtime(DemoMsg) = rt.Runtime(DemoMsg).new(
+        viewport_dim(h.last_size.cols as u32), viewport_dim(h.last_size.rows as u32),
+        tok.Theme.Dark, demo_caps(), demo_cfg(),
+    );
+    var app: App = new_app(runtime.theme());
+    // The retained paint scratch and frame buffer: warm frames stay
+    // allocation-free, as in the earlier phases.
+    var pscratch: scratch.PaintScratch = scratch.PaintScratch.new();
+    var frame: text.String = text.String.with_capacity(8192);
+    // P12.D: the per-cell diff encoder (P12.3/P12.7). It carries the pen,
+    // cursor and scroll state between frames, so each frame emits only what
+    // changed; `diff` runs the P12.2 scroll.craft band search
+    // (`scroll_if_cheaper`) itself. The demo paints at truecolor and its caps
+    // declare no BCE/REP/explicit-position tricks, so the encoder matches.
+    var encoder: enc.Encoder = enc.new_encoder(true);
+    encoder.depth = enc.ColorDepth.Truecolor;
+    encoder.bce = false;
+    // The decoded-event batch and the raw read buffer (P9.1 host input).
+    var events: vec.Vec(esc.Event) = vec.Vec(esc.Event).new();
+    var buf: [256]u8;
+    var quit: bool = false;
+
+    while !quit {
+        // Render pass (only when something changed): the settle loop rebuilds
+        // the frame until the focus treatment settles, the P5 stack paints it
+        // into the runtime's grid, and the P12 diff encoder appends only the
+        // changed cells to the frame buffer.
+        if runtime.is_dirty() {
+            const settled: bool = settle.settle_view(DemoMsg, App, ^runtime, ^app, 0, draw);
+            // Mirror the settle layer's paint_and_encode flag handling: a
+            // settled frame clears the dirty flags, an unsettled one keeps
+            // them for the next pass.
+            runtime.host.dirty = !settled;
+            runtime.host.layout_dirty = !settled;
+            surface.paint_with_scratch(&runtime.view.decl, &runtime.laid, runtime.host.theme, ^runtime.host.grid, ^pscratch);
+            frame.clear();
+            const _bytes: u64 = enc.diff(^runtime.host.grid, ^encoder, ^frame);
+            if frame.len() > 0 {
+                const _wrote: bool = h.write(frame.as_str());
+            }
+        }
+
+        // Input wait (one bounded read): keys, synthetic resize reports from
+        // the host's TIOCGWINSZ poll, or the timeout. The host has already
+        // applied any capability replies seen in the bytes, so only key bytes
+        // reach the P9.1 host buffer below.
+        const n: isize = h.read(^buf[0..256], 250);
+        if n < 0 {
+            // EOF or read error: the host tore itself down; nothing more to read.
+            break;
+        }
+        if n > 0 {
+            if h.last_read_was_report() {
+                // Synthetic resize report: refit the runtime. The resized
+                // grid's invalidated front plus the forgotten encoder state
+                // make the next frame a full repaint.
+                runtime.resize(h.last_size.cols, h.last_size.rows);
+                enc.redraw(^runtime.host.grid, ^encoder);
+                continue;
+            }
+            events.clear();
+            const chunk: text.String = text.String.from_bytes(buf[0..(n as usize)]);
+            runtime.host.step_bytes(chunk.as_str(), ^events);
+            if runtime.host.stream.pending() > 0 {
+                runtime.host.drain_final(^events);
+            }
+            // Route the decoded events: Tab/Shift-Tab move focus, Enter/Space
+            // activate the focused control (its `DemoMsg` lands in `update`),
+            // and the rest reach `on_event`. Returns true when the app asked
+            // to quit.
+            if events.len() > 0 {
+                if settle.dispatch_events(DemoMsg, App, ^runtime, ^app, &events, 0, draw, update, on_event) {
+                    // The app asked to quit. One last frame first: a full
+                    // repaint (the grid's front is invalidated and the
+                    // encoder's state forgotten) so the alternate screen the
+                    // session leaves behind is complete — terminals that keep
+                    // the alt buffer show the final UI, and the output stream
+                    // stays self-contained for the pty tests. Mid-run frames
+                    // are true per-cell diffs; only this exit frame repaints.
+                    enc.redraw(^runtime.host.grid, ^encoder);
+                    frame.clear();
+                    const _exit_bytes: u64 = enc.diff(^runtime.host.grid, ^encoder, ^frame);
+                    if frame.len() > 0 {
+                        const _exit_wrote: bool = h.write(frame.as_str());
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // Clean exit: the host writes the inverse of every entry sequence (alt
+    // screen out, cursor back, modes off) and restores termios.
+    const _close_status: i32 = h.close();
+    return 0;
+}

@@ -1,0 +1,585 @@
+// p5_widgets.craft — P5.3 demo: the engine's leaf-control rasterizers
+// (src/engine/widgets.craft, port of the upstream tui/engine/widgets).
+//
+// Composes a small screen out of Upstream's built-in widget nodes (divider,
+// button, badge, progress, input, scroll + scrollbar), runs the full
+// measure+place driver over it, asserts the composed rects against
+// hand-computed expectations, rasterizes every widget onto a terminal grid,
+// and asserts the glyphs / colour lanes / cursor / scrollbar geometry. Also
+// exercises the ASCII glyph fallbacks, the eighth-block progress maths, the
+// button focus states, the input placeholder/scroll/multiline paths, the
+// scrolled-span overlay paths, and `hit.tui_scroll_has_bar`.
+//
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use strb = include(std/str.craft);
+use widgets = include(../src/engine/widgets.craft);
+use scratch = include(../src/engine/scratch.craft);
+use etext = include(../src/engine/text.craft);
+use place = include(../src/engine/place.craft);
+use hit = include(../src/engine/hit.craft);
+use slab = include(../src/engine/slab.craft);
+use packed = include(../src/engine/packed.craft);
+use theme = include(../src/theme.craft);
+use sty = include(../src/style.craft);
+use nid = include(../src/id.craft);
+use cb = include(../tokens/src/cell_bits.craft);
+use sub = include(../terminal/src/subcell.craft);
+use cell = include(../terminal/src/cell.craft);
+use grid = include(../terminal/src/grid.craft);
+use area = include(../tokens/src/area.craft);
+
+// Labelled check: prints FAIL with the description when `ok` is false.
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+// ---- Decl helpers ----------------------------------------------------------------
+
+// Pushes one node with every per-node `Decl` column filled. Returns its index.
+fn push_node(
+    d: ^slab.Decl,
+    kind: slab.NodeKind,
+    w: sty.Sizing,
+    h: sty.Sizing,
+) -> u32 {
+    d.id.push(nid.Id.none());
+    d.kind.push(kind);
+    d.parent.push(slab.NO_NODE);
+    d.first_child.push(slab.NO_NODE);
+    d.last_child.push(slab.NO_NODE);
+    d.next_sibling.push(slab.NO_NODE);
+    d.style.push(packed.TuiStyle.zero());
+    d.w.push(w);
+    d.h.push(h);
+    d.min_w.push(0);
+    d.max_w.push(65535);
+    d.min_h.push(0);
+    d.max_h.push(65535);
+    d.text_off.push(0);
+    d.text_len.push(0);
+    d.span_off.push(0);
+    d.span_len.push(0);
+    d.aux_color.push(0);
+    d.slot.push(0);
+    d.msg_idx.push(slab.NO_MSG);
+    d.hover_msg_idx.push(slab.NO_MSG);
+    d.pad_sides.push(0);
+    d.focus_flags.push(0);
+    return d.kind.len() as u32 - 1;
+}
+
+// Appends a child after `root`, wiring parent/first/last/next.
+fn add_child(
+    d: ^slab.Decl,
+    root: u32,
+    kind: slab.NodeKind,
+    w: sty.Sizing,
+    h: sty.Sizing,
+) -> u32 {
+    const idx: u32 = push_node(d, kind, w, h);
+    d.parent.set(idx as usize, root);
+    if d.first_child.get(root as usize) == slab.NO_NODE {
+        d.first_child.set(root as usize, idx);
+    } else {
+        d.next_sibling.set(d.last_child.get(root as usize) as usize, idx);
+    }
+    d.last_child.set(root as usize, idx);
+    return idx;
+}
+
+// Appends `s` to the shared text buffer and points node `i` at it.
+fn set_text(d: ^slab.Decl, i: u32, s: str) {
+    const off: u32 = d.text.len() as u32;
+    d.text.push_str(s);
+    d.text_off.set(i as usize, off);
+    d.text_len.set(i as usize, s.len as u32);
+}
+
+// ---- assertions ----------------------------------------------------------------------
+
+// Whether node `i` landed at rect `(x, y, w, h)` with matching wide coords.
+fn rect_ok(l: &slab.Laid, i: u32, x: i64, y: i64, w: u16, h: u16) -> bool {
+    if l.pos_x.get(i as usize) != x || l.pos_y.get(i as usize) != y {
+        return false;
+    }
+    const r: area.Area = l.rect.get(i as usize);
+    return r.x == x as u16 && r.y == y as u16 && r.w == w && r.h == h;
+}
+
+// Whether node `i`'s inner rect equals `(x, y, w, h)`.
+fn inner_ok(l: &slab.Laid, i: u32, x: i64, y: i64, w: u16, h: u16) -> bool {
+    const r: area.Area = l.inner.get(i as usize);
+    return l.in_x.get(i as usize) == x && l.in_y.get(i as usize) == y && r.w == w && r.h == h;
+}
+
+// Whether the first `w` cells of `row` show exactly `expect` (a shorter
+// `expect` means the remaining cells must be blank).
+fn row_ok(g: ^grid.Grid, row: u32, expect: str, w: u32) -> bool {
+    var i: u32 = 0;
+    while i < w {
+        const c: grid.Cell = g.get(i, row);
+        const want: u32 = if i < expect.len as u32 { expect[i as usize] as u32 } else { 32 };
+        if c.ch != want {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// The codepoint at `(x, row)` (32 for a blank cell).
+fn ch_at(g: ^grid.Grid, x: u32, row: u32) -> u32 {
+    return g.get(x, row).ch;
+}
+
+// The packed fg lane written at `(x, row)` (0 for an untouched cell).
+fn fg_at(g: ^grid.Grid, x: u32, row: u32) -> u32 {
+    return g.get(x, row).fg;
+}
+
+// The attr bits written at `(x, row)`.
+fn attr_at(g: ^grid.Grid, x: u32, row: u32) -> u16 {
+    return g.get(x, row).attr;
+}
+
+// Whether the `len` cells of row `row` starting at column `x0` all show `cp`.
+fn row_span_ch(g: ^grid.Grid, row: u32, x0: u32, len: u32, cp: u32) -> bool {
+    var i: u32 = 0;
+    while i < len {
+        if g.get(x0 + i, row).ch != cp {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Whether the `len` cells of row `row` starting at column `x0` all carry fg `fg`.
+fn row_span_fg(g: ^grid.Grid, row: u32, x0: u32, len: u32, fg: u32) -> bool {
+    var i: u32 = 0;
+    while i < len {
+        if g.get(x0 + i, row).fg != fg {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Whether the `len` cells of column `col` starting at row `y0` all show `cp`.
+fn col_span_ch(g: ^grid.Grid, col: u32, y0: u32, len: u32, cp: u32) -> bool {
+    var i: u32 = 0;
+    while i < len {
+        if g.get(col, y0 + i).ch != cp {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Whether the `len` cells of column `col` starting at row `y0` all carry fg `fg`.
+fn col_span_fg(g: ^grid.Grid, col: u32, y0: u32, len: u32, fg: u32) -> bool {
+    var i: u32 = 0;
+    while i < len {
+        if g.get(col, y0 + i).fg != fg {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Whether the `len` cells of row `row` from column `x0` are all blank.
+fn row_blank(g: ^grid.Grid, row: u32, x0: u32, len: u32) -> bool {
+    var i: u32 = 0;
+    while i < len {
+        if g.get(x0 + i, row).ch != 32 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// The `WidgetPaint` for declared node `idx` at its placed inner rect.
+fn spec_at(d: &slab.Decl, l: &slab.Laid, idx: u32, eff_bg: u32) -> widgets.WidgetPaint {
+    const k: usize = idx as usize;
+    return widgets.WidgetPaint {
+        idx: idx as u64,
+        st: d.style.get(k),
+        ff: d.focus_flags.get(k),
+        eff_bg: eff_bg,
+        inner: widgets.RawRect {
+            x: l.in_x.get(k),
+            y: l.in_y.get(k),
+            w: l.inner.get(k).w as u64,
+            h: l.inner.get(k).h as u64,
+        },
+    };
+}
+
+// Appends the UTF-8 encoding of code point `cp` to `out`.
+fn push_cp(out: ^strb.String, cp: u32) -> void {
+    if cp < 0x80 {
+        out.push_byte(cp as u8);
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)) as u8);
+        out.push_byte((0x80 | (cp & 0x3F)) as u8);
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)) as u8);
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push_byte((0x80 | (cp & 0x3F)) as u8);
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)) as u8);
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)) as u8);
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push_byte((0x80 | (cp & 0x3F)) as u8);
+    }
+}
+
+// Dumps `g` as UTF-8 lines (wide-glyph continuation cells print as the head).
+fn dump_grid(g: ^grid.Grid) -> void {
+    var row: u32 = 0;
+    while row < g.h {
+        var line: strb.String = strb.String.new();
+        var col: u32 = 0;
+        while col < g.w {
+            const cp: u32 = g.get(col, row).ch;
+            if cp == 0 {
+                line.push_byte(32);
+            } else {
+                push_cp(^line, cp);
+            }
+            col = col + 1;
+        }
+        io.println(line.as_str());
+        row = row + 1;
+    }
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+    const th: theme.Theme = theme.Theme.dark(theme.ColorDepth.Truecolor);
+    const zero_st: packed.TuiStyle = packed.TuiStyle.zero();
+
+    // ---- the composed screen ------------------------------------------------------
+    // 40x20 viewport; a vertical Col stacks (gap 0):
+    //   divider (Fill x 1), button (10x3 "Save"), badge (5x1 "NEW"),
+    //   progress (12x1 @ 500/1000), input (8x2 "hello", focused),
+    //   scroll (Fill x 6, scrollbar on) holding five 2-row text lines.
+    var d: slab.Decl = slab.Decl.new(16);
+    const root: u32 = push_node(^d, slab.NodeKind.Col, sty.Sizing.Fill, sty.Sizing.Fill);
+    const n_div: u32 = add_child(^d, root, slab.NodeKind.Divider, sty.Sizing.Fill, sty.Sizing.Fixed(1));
+    const n_btn: u32 = add_child(^d, root, slab.NodeKind.Button, sty.Sizing.Fixed(10), sty.Sizing.Fixed(3));
+    const n_badge: u32 = add_child(^d, root, slab.NodeKind.Badge, sty.Sizing.Fixed(5), sty.Sizing.Fixed(1));
+    const n_prog: u32 = add_child(^d, root, slab.NodeKind.Progress, sty.Sizing.Fixed(12), sty.Sizing.Fixed(1));
+    const n_inp: u32 = add_child(^d, root, slab.NodeKind.Input, sty.Sizing.Fixed(8), sty.Sizing.Fixed(2));
+    const n_scr: u32 = add_child(^d, root, slab.NodeKind.Scroll, sty.Sizing.Fill, sty.Sizing.Fixed(6));
+    set_text(^d, n_btn, "Save");
+    set_text(^d, n_badge, "NEW");
+    set_text(^d, n_inp, "hello");
+    // Progress: 500 permille.
+    d.slot.set(n_prog as usize, 500);
+    // Input: focused, cursor at col 2 row 0, single line.
+    d.inputs.push(slab.InputSlot {
+        id: nid.Id.none(),
+        node: n_inp,
+        cursor_col: 2,
+        cursor_row: 0,
+        scroll_x: 0,
+        scroll_y: 0,
+        multiline: false,
+        is_placeholder: false,
+    });
+    d.slot.set(n_inp as usize, 0);
+    d.focus_flags.set(n_inp as usize, slab.FOCUS_ACTIVE);
+    // Scroll: scrollbar on, no offset yet.
+    d.scrolls.push(slab.ScrollSlot { id: nid.Id.none(), node: n_scr, offset_y: 0, offset_x: 0, scrollbar: true });
+    d.slot.set(n_scr as usize, 0);
+    // Scroll content: five 2-row lines (10 rows > the 6-row viewport).
+    var row_idx: u32 = 0;
+    while row_idx < 5 {
+        const rn: u32 = add_child(^d, n_scr, slab.NodeKind.Text, sty.Sizing.Fill, sty.Sizing.Fixed(2));
+        set_text(^d, rn, "line");
+        d.text.push_str(" ");
+        // digits are appended below to keep offsets simple
+        row_idx = row_idx + 1;
+    }
+    // (re-point each line's text at its own slice)
+    // lines were built as "line " + placeholder; rewrite cleanly instead:
+    // clear and rebuild the five line texts deterministically.
+    d.text.clear();
+    d.text_off.set(n_div as usize, 0);
+    d.text_len.set(n_div as usize, 0);
+    // divider has no text; reset all text columns then refill:
+    var ti: u32 = 0;
+    while ti < d.kind.len() as u32 {
+        d.text_off.set(ti as usize, 0);
+        d.text_len.set(ti as usize, 0);
+        ti = ti + 1;
+    }
+    // button "Save"
+    const btn_off: u32 = d.text.len() as u32;
+    d.text.push_str("Save");
+    d.text_off.set(n_btn as usize, btn_off);
+    d.text_len.set(n_btn as usize, 4);
+    // badge "NEW"
+    const badge_off: u32 = d.text.len() as u32;
+    d.text.push_str("NEW");
+    d.text_off.set(n_badge as usize, badge_off);
+    d.text_len.set(n_badge as usize, 3);
+    // input "hello"
+    const inp_off: u32 = d.text.len() as u32;
+    d.text.push_str("hello");
+    d.text_off.set(n_inp as usize, inp_off);
+    d.text_len.set(n_inp as usize, 5);
+    // scroll lines "line 0".."line 4"
+    var li: u32 = 0;
+    var line_nodes: [5]u32 = [0, 0, 0, 0, 0];
+    // collect the five Text children in declaration order
+    var c: u32 = d.first_child.get(n_scr as usize);
+    while c != slab.NO_NODE {
+        const cu: usize = c as usize;
+        if d.kind.get(cu) == slab.NodeKind.Text {
+            const off: u32 = d.text.len() as u32;
+            d.text.push_str("line ");
+            const digit: u32 = 48 + li;
+            d.text.push_byte(digit as u8);
+            d.text_off.set(cu, off);
+            d.text_len.set(cu, 6);
+            line_nodes[li as usize] = c;
+            li = li + 1;
+        }
+        c = d.next_sibling.get(cu);
+    }
+
+    var l: slab.Laid = slab.Laid.new(16);
+    place.layout(&d, 40, 20, ^l);
+
+    // ---- composed rects (hand-computed) ------------------------------------------
+    // Col stacks at gap 0 from y=0: divider 1, button 3, badge 1, progress 1,
+    // input 2, scroll 6. Cross axis: Fill children span 40, Fixed keep width.
+    fails = fails + check(rect_ok(&l, root, 0, 0, 40, 20), "root rect 40x20 at 0,0");
+    fails = fails + check(rect_ok(&l, n_div, 0, 0, 40, 1), "divider rect (0,0,40,1)");
+    fails = fails + check(rect_ok(&l, n_btn, 0, 1, 10, 3), "button rect (0,1,10,3)");
+    fails = fails + check(rect_ok(&l, n_badge, 0, 4, 5, 1), "badge rect (0,4,5,1)");
+    fails = fails + check(rect_ok(&l, n_prog, 0, 5, 12, 1), "progress rect (0,5,12,1)");
+    fails = fails + check(rect_ok(&l, n_inp, 0, 6, 8, 2), "input rect (0,6,8,2)");
+    fails = fails + check(rect_ok(&l, n_scr, 0, 8, 40, 6), "scroll rect (0,8,40,6)");
+    fails = fails + check(l.content_h.get(n_scr as usize) == 10, "scroll content_h is 10");
+    fails = fails + check(l.scroll_bar.get(n_scr as usize) == place.SCROLL_BAR_ON, "scroll bar decided ON");
+    // scroll content rows: 39 wide (bar reserved), 2 tall, stacked from y=8.
+    fails = fails + check(rect_ok(&l, line_nodes[0], 0, 8, 39, 2), "scroll row 0 rect");
+    fails = fails + check(rect_ok(&l, line_nodes[1], 0, 10, 39, 2), "scroll row 1 rect");
+    fails = fails + check(rect_ok(&l, line_nodes[2], 0, 12, 39, 2), "scroll row 2 rect");
+    fails = fails + check(rect_ok(&l, line_nodes[3], 0, 14, 39, 2), "scroll row 3 rect");
+    fails = fails + check(rect_ok(&l, line_nodes[4], 0, 16, 39, 2), "scroll row 4 rect");
+
+    // ---- paint the composed screen -------------------------------------------------
+    var g: grid.Grid = grid.Grid.new(40, 20);
+    var sc: scratch.PaintScratch = scratch.PaintScratch.new();
+    widgets.paint_divider(&d, th, ^g, spec_at(&d, &l, n_div, 0));
+    widgets.paint_button(&d, th, ^g, spec_at(&d, &l, n_btn, 0));
+    widgets.paint_badge(&d, th, ^g, spec_at(&d, &l, n_badge, 0));
+    widgets.paint_progress(&d, th, ^g, spec_at(&d, &l, n_prog, 0));
+    widgets.paint_input(&d, th, ^g, spec_at(&d, &l, n_inp, 0), ^sc);
+    widgets.paint_scrollbar(&d, ^g, th, &l, n_scr as u64, d.scrolls.get(0), 0, 0, l.in_x.get(n_scr as usize), l.in_y.get(n_scr as usize), 40, 6);
+    // the scroll content itself (P5.2 text rasterizer, for a readable dump)
+    var pi: usize = 0;
+    while pi < 5 {
+        const rn: u32 = line_nodes[pi];
+        etext.paint_text(&d, th, ^g, rn as u64, zero_st, 0, l.in_x.get(rn as usize), l.in_y.get(rn as usize), l.inner.get(rn as usize).w as u64, l.inner.get(rn as usize).h as u64);
+        pi = pi + 1;
+    }
+
+    // divider: a full-width single-line rule in the theme border colour
+    fails = fails + check(row_span_ch(^g, 0, 0, 40, 0x2500), "divider row 0 is U+2500 x40");
+    fails = fails + check(row_span_fg(^g, 0, 0, 40, th.border.raw), "divider fg is theme border");
+    // button: "Save" centred in 10x3 -> col (10-4)/2 = 3, row 1 + (3-1)/2 = 2
+    fails = fails + check(row_ok(^g, 2, "   Save", 10), "button row 2 centred Save");
+    fails = fails + check(row_blank(^g, 1, 0, 10) && row_blank(^g, 3, 0, 10), "button rows 1/3 blank");
+    fails = fails + check(fg_at(^g, 3, 2) == th.text.foreground.raw, "button fg is theme text");
+    // badge: "NEW" at the inner origin
+    fails = fails + check(row_ok(^g, 4, "NEW", 5), "badge row 4 NEW");
+    fails = fails + check(fg_at(^g, 0, 4) == th.text.foreground.raw, "badge fg is theme text");
+    // progress 500/1000 over 12 cells: 6 full blocks, 6 light shade
+    var px: u32 = 0;
+    var prog_ok: bool = true;
+    while px < 12 {
+        const want_ch: u32 = if px < 6 { 0x2588 } else { 0x2591 };
+        const want_fg: u32 = if px < 6 { th.accent.foreground.raw } else { th.faint.foreground.raw };
+        if g.get(px, 5).ch != want_ch || g.get(px, 5).fg != want_fg {
+            prog_ok = false;
+        }
+        px = px + 1;
+    }
+    fails = fails + check(prog_ok, "progress 50% blocks + shade");
+    // input: single line at the inner origin, theme text fg
+    fails = fails + check(row_ok(^g, 6, "hello", 8), "input row 6 hello");
+    fails = fails + check(fg_at(^g, 0, 6) == th.text.foreground.raw, "input fg is theme text");
+    fails = fails + check(row_blank(^g, 7, 0, 8), "input row 7 blank (single line)");
+    // focused input parks the hardware cursor at (inner.x + cursor_col - scroll_x, ...)
+    const cur: (u64, u64, bool) = g.cursor();
+    fails = fails + check(cur.0 == 2 && cur.1 == 6 && cur.2, "input cursor at (2,6) visible");
+    // scrollbar: thumb rows 8..10 (accent block), track rows 11..13 (border bar)
+    fails = fails + check(col_span_ch(^g, 39, 8, 3, 0x2588), "scrollbar thumb U+2588 x3");
+    fails = fails + check(col_span_fg(^g, 39, 8, 3, th.accent.foreground.raw), "scrollbar thumb fg accent");
+    fails = fails + check(col_span_ch(^g, 39, 11, 3, 0x2502), "scrollbar track U+2502 x3");
+    fails = fails + check(col_span_fg(^g, 39, 11, 3, th.border.raw), "scrollbar track fg border");
+    // scroll content lines
+    fails = fails + check(row_ok(^g, 8, "line 0", 39), "scroll line 0");
+    fails = fails + check(row_ok(^g, 10, "line 1", 39), "scroll line 1");
+    fails = fails + check(row_ok(^g, 12, "line 2", 39), "scroll line 2");
+
+    io.println("-- composed screen --");
+    dump_grid(^g);
+
+    // ---- scrollbar with a recorded offset ------------------------------------------
+    // offset 2 of max_scroll 4, span 3 -> thumb_top = (2*3)/4 = 1: rows 9..11.
+    const saved_slot: slab.ScrollSlot = d.scrolls.get(0);
+    d.scrolls.set(0, slab.ScrollSlot { id: nid.Id.none(), node: n_scr, offset_y: 2, offset_x: 0, scrollbar: true });
+    var g2: grid.Grid = grid.Grid.new(40, 20);
+    widgets.paint_scrollbar(&d, ^g2, th, &l, n_scr as u64, d.scrolls.get(0), 0, 0, l.in_x.get(n_scr as usize), l.in_y.get(n_scr as usize), 40, 6);
+    fails = fails + check(col_span_ch(^g2, 39, 9, 3, 0x2588), "offset scrollbar thumb at rows 9..11");
+    fails = fails + check(ch_at(^g2, 39, 8) == 0x2502 && ch_at(^g2, 39, 12) == 0x2502, "offset scrollbar track above/below");
+    d.scrolls.set(0, saved_slot);
+
+    // ---- ASCII glyph fallbacks -------------------------------------------------------
+    var g3: grid.Grid = grid.Grid.new(40, 20);
+    g3.set_glyph_mode(sub.Glyphs.Ascii);
+    widgets.paint_divider(&d, th, ^g3, spec_at(&d, &l, n_div, 0));
+    widgets.paint_progress(&d, th, ^g3, spec_at(&d, &l, n_prog, 0));
+    widgets.paint_scrollbar(&d, ^g3, th, &l, n_scr as u64, d.scrolls.get(0), 0, 0, l.in_x.get(n_scr as usize), l.in_y.get(n_scr as usize), 40, 6);
+    fails = fails + check(row_span_ch(^g3, 0, 0, 40, 45), "ascii divider '-' x40");
+    fails = fails + check(col_span_ch(^g3, 39, 8, 3, 35) && col_span_ch(^g3, 39, 11, 3, 124), "ascii scrollbar '#'/'|'");
+    // ascii progress: filled '#' up to full eighths, '-' beyond
+    fails = fails + check(row_span_ch(^g3, 5, 0, 6, 35) && row_span_ch(^g3, 5, 6, 6, 45), "ascii progress '#'/'-'");
+
+    // ---- eighth-block progress maths ------------------------------------------------
+    // 125/1000 over 4 cells: eighths = 4 -> one left-half block, rest shade.
+    var d4: slab.Decl = slab.Decl.new(4);
+    const n_p2: u32 = push_node(^d4, slab.NodeKind.Progress, sty.Sizing.Fill, sty.Sizing.Fill);
+    d4.slot.set(n_p2 as usize, 125);
+    var g4: grid.Grid = grid.Grid.new(6, 1);
+    widgets.paint_progress(&d4, th, ^g4, widgets.WidgetPaint {
+        idx: n_p2 as u64,
+        st: zero_st,
+        ff: 0,
+        eff_bg: 0,
+        inner: widgets.RawRect { x: 0, y: 0, w: 4, h: 1 },
+    });
+    fails = fails + check(ch_at(^g4, 0, 0) == 0x258c, "progress 125/1000 cell 0 is left-half block");
+    fails = fails + check(fg_at(^g4, 0, 0) == th.accent.foreground.raw, "progress partial cell takes the fill style");
+    fails = fails + check(ch_at(^g4, 1, 0) == 0x2591 && ch_at(^g4, 3, 0) == 0x2591, "progress remainder is light shade");
+    fails = fails + check(fg_at(^g4, 3, 0) == th.faint.foreground.raw, "progress shade takes the track style");
+
+    // ---- button states ----------------------------------------------------------------
+    // disabled: faint fg + DIM
+    var d5: slab.Decl = slab.Decl.new(4);
+    const b5: u32 = push_node(^d5, slab.NodeKind.Button, sty.Sizing.Fixed(6), sty.Sizing.Fixed(1));
+    set_text(^d5, b5, "go");
+    var g5: grid.Grid = grid.Grid.new(8, 1);
+    widgets.paint_button(&d5, th, ^g5, widgets.WidgetPaint { idx: b5 as u64, st: zero_st, ff: slab.FOCUS_DISABLED, eff_bg: 0, inner: widgets.RawRect { x: 0, y: 0, w: 6, h: 1 } });
+    fails = fails + check(fg_at(^g5, 2, 0) == th.faint.foreground.raw, "disabled button fg is faint");
+    fails = fails + check((attr_at(^g5, 2, 0) & cb.ATTR_DIM) != 0, "disabled button carries DIM");
+    // primary on an accent ground: contrasting fg (base under ground.follow)
+    const contrast: u32 = if !th.base.is_default() { th.base.raw } else { th.sunken.raw };
+    var g6: grid.Grid = grid.Grid.new(8, 1);
+    widgets.paint_button(&d5, th, ^g6, widgets.WidgetPaint { idx: b5 as u64, st: zero_st, ff: slab.FOCUS_PRIMARY, eff_bg: th.accent.foreground.raw, inner: widgets.RawRect { x: 0, y: 0, w: 6, h: 1 } });
+    fails = fails + check(fg_at(^g6, 2, 0) == contrast, "primary button takes the contrast fg");
+    fails = fails + check((attr_at(^g6, 2, 0) & cb.ATTR_BOLD) != 0, "primary button carries BOLD");
+    // active under a mono-ish theme: BOLD + UNDERLINE + REVERSE
+    const th_mono: theme.Theme = theme.Theme.dark(theme.ColorDepth.Mono);
+    var g7: grid.Grid = grid.Grid.new(6, 1);
+    widgets.paint_button(&d5, th_mono, ^g7, widgets.WidgetPaint { idx: b5 as u64, st: zero_st, ff: slab.FOCUS_ACTIVE, eff_bg: 0, inner: widgets.RawRect { x: 0, y: 0, w: 6, h: 1 } });
+    const act_attr: u16 = attr_at(^g7, 2, 0);
+    fails = fails + check((act_attr & cb.ATTR_BOLD) != 0 && (act_attr & cb.ATTR_UNDERLINE) != 0 && (act_attr & cb.ATTR_REVERSE) != 0, "active mono button bold+underline+reverse");
+
+    // ---- input states ------------------------------------------------------------------
+    // placeholder: faint fg + faint attributes
+    var d8: slab.Decl = slab.Decl.new(4);
+    const n_ih: u32 = push_node(^d8, slab.NodeKind.Input, sty.Sizing.Fixed(6), sty.Sizing.Fixed(1));
+    set_text(^d8, n_ih, "type here");
+    d8.inputs.push(slab.InputSlot { id: nid.Id.none(), node: n_ih, cursor_col: 0, cursor_row: 0, scroll_x: 0, scroll_y: 0, multiline: false, is_placeholder: true });
+    d8.slot.set(n_ih as usize, 0);
+    var g8: grid.Grid = grid.Grid.new(8, 1);
+    widgets.paint_input(&d8, th, ^g8, widgets.WidgetPaint { idx: n_ih as u64, st: zero_st, ff: 0, eff_bg: 0, inner: widgets.RawRect { x: 0, y: 0, w: 6, h: 1 } }, ^sc);
+    fails = fails + check(row_ok(^g8, 0, "type h", 6), "placeholder text drawn");
+    fails = fails + check(fg_at(^g8, 0, 0) == th.faint.foreground.raw, "placeholder fg is faint");
+    fails = fails + check(attr_at(^g8, 0, 0) == th.faint.attributes, "placeholder attr is the faint attributes");
+    // multiline with line scroll: scroll_y = 1 shows lines 1.. only
+    var d9: slab.Decl = slab.Decl.new(4);
+    const i9: u32 = push_node(^d9, slab.NodeKind.Input, sty.Sizing.Fixed(4), sty.Sizing.Fixed(2));
+    set_text(^d9, i9, "l1\nl2\nl3");
+    d9.inputs.push(slab.InputSlot { id: nid.Id.none(), node: i9, cursor_col: 0, cursor_row: 0, scroll_x: 0, scroll_y: 1, multiline: true, is_placeholder: false });
+    d9.slot.set(i9 as usize, 0);
+    var g9: grid.Grid = grid.Grid.new(6, 2);
+    widgets.paint_input(&d9, th, ^g9, widgets.WidgetPaint { idx: i9 as u64, st: zero_st, ff: 0, eff_bg: 0, inner: widgets.RawRect { x: 0, y: 0, w: 4, h: 2 } }, ^sc);
+    fails = fails + check(row_ok(^g9, 0, "l2", 4), "multiline scroll_y=1 row 0 is line 1");
+    fails = fails + check(row_ok(^g9, 1, "l3", 4), "multiline scroll_y=1 row 1 is line 2");
+    // rich spans over the input text: sorted-disjoint fast path
+    var d10: slab.Decl = slab.Decl.new(4);
+    const i10: u32 = push_node(^d10, slab.NodeKind.Input, sty.Sizing.Fixed(6), sty.Sizing.Fixed(1));
+    set_text(^d10, i10, "abcdef");
+    d10.span_off.set(i10 as usize, 0);
+    d10.span_len.set(i10 as usize, 2);
+    d10.spans.push(slab.RichSpan { off: 0, len: 3, fg: cb.PackedColor.ansi(1).raw, bg: 0 });
+    d10.spans.push(slab.RichSpan { off: 3, len: 3, fg: cb.PackedColor.ansi(4).raw, bg: 0 });
+    d10.span_attr.push(0);
+    d10.span_attr.push(0);
+    d10.inputs.push(slab.InputSlot { id: nid.Id.none(), node: i10, cursor_col: 0, cursor_row: 0, scroll_x: 0, scroll_y: 0, multiline: false, is_placeholder: false });
+    d10.slot.set(i10 as usize, 0);
+    var g10: grid.Grid = grid.Grid.new(8, 1);
+    widgets.paint_input(&d10, th, ^g10, widgets.WidgetPaint { idx: i10 as u64, st: zero_st, ff: 0, eff_bg: 0, inner: widgets.RawRect { x: 0, y: 0, w: 8, h: 1 } }, ^sc);
+    fails = fails + check(fg_at(^g10, 0, 0) == cb.PackedColor.ansi(1).raw && fg_at(^g10, 2, 0) == cb.PackedColor.ansi(1).raw, "sorted-disjoint span 0 fg");
+    fails = fails + check(fg_at(^g10, 3, 0) == cb.PackedColor.ansi(4).raw && fg_at(^g10, 5, 0) == cb.PackedColor.ansi(4).raw, "sorted-disjoint span 1 fg");
+    // overlapping spans take the sweep-line path
+    var d11: slab.Decl = slab.Decl.new(4);
+    const i11: u32 = push_node(^d11, slab.NodeKind.Input, sty.Sizing.Fixed(6), sty.Sizing.Fixed(1));
+    set_text(^d11, i11, "abcdef");
+    d11.span_off.set(i11 as usize, 0);
+    d11.span_len.set(i11 as usize, 2);
+    d11.spans.push(slab.RichSpan { off: 0, len: 3, fg: cb.PackedColor.ansi(1).raw, bg: 0 });
+    d11.spans.push(slab.RichSpan { off: 2, len: 4, fg: cb.PackedColor.ansi(4).raw, bg: 0 });
+    d11.span_attr.push(0);
+    d11.span_attr.push(0);
+    d11.inputs.push(slab.InputSlot { id: nid.Id.none(), node: i11, cursor_col: 0, cursor_row: 0, scroll_x: 0, scroll_y: 0, multiline: false, is_placeholder: false });
+    d11.slot.set(i11 as usize, 0);
+    var g11: grid.Grid = grid.Grid.new(8, 1);
+    widgets.paint_input(&d11, th, ^g11, widgets.WidgetPaint { idx: i11 as u64, st: zero_st, ff: 0, eff_bg: 0, inner: widgets.RawRect { x: 0, y: 0, w: 6, h: 1 } }, ^sc);
+    fails = fails + check(fg_at(^g11, 0, 0) == cb.PackedColor.ansi(1).raw, "overlap span 0 fg before the overlap");
+    fails = fails + check(fg_at(^g11, 2, 0) == cb.PackedColor.ansi(4).raw, "overlap: later span wins from its start");
+    fails = fails + check(fg_at(^g11, 5, 0) == cb.PackedColor.ansi(4).raw, "overlap: later span wins to the end");
+
+    // ---- horizontal scrolling (skip cols + wide-glyph lead pad) -------------------------
+    var g13: grid.Grid = grid.Grid.new(6, 1);
+    const wide_ts: cell.Style = cell.Style { fg: cell.Color.Default, bg: cell.Color.Default, attr: cell.Attr { bits: 0 } };
+    scratch.put_scrolled(^g13, 0, 0, 4, "abcdef", 0, 6, 2, wide_ts);
+    fails = fails + check(row_ok(^g13, 0, "cdef", 4), "put_scrolled skip 2 draws cdef");
+    var g14: grid.Grid = grid.Grid.new(4, 1);
+    // "界x": skipping 1 col lands mid-cluster; the wide glyph's width-2 means
+    // one leading blank pads the scroll edge, then "x".
+    scratch.put_scrolled(^g14, 0, 0, 3, "界x", 0, 4, 1, wide_ts);
+    fails = fails + check(ch_at(^g14, 0, 0) == 32 && ch_at(^g14, 1, 0) == 0x78, "put_scrolled wide-glyph lead pad");
+
+    // ---- tui_scroll_has_bar -----------------------------------------------------------------
+    fails = fails + check(hit.tui_scroll_has_bar(&d, &l, n_scr as u64, 40, 6), "has_bar true for the composed scroll");
+    fails = fails + check(!hit.tui_scroll_has_bar(&d, &l, n_btn as u64, 40, 6), "has_bar false for a non-scroll node");
+    fails = fails + check(!hit.tui_scroll_has_bar(&d, &l, n_scr as u64, 0, 6), "has_bar false at zero width");
+    d.scrolls.set(0, slab.ScrollSlot { id: nid.Id.none(), node: n_scr, offset_y: 0, offset_x: 0, scrollbar: false });
+    fails = fails + check(!hit.tui_scroll_has_bar(&d, &l, n_scr as u64, 40, 6), "has_bar false when the slot disables the bar");
+
+    if fails != 0 {
+        io.println("FAILURES:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

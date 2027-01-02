@@ -1,0 +1,887 @@
+// raster.craft — node and child rasterization for the tui engine: borders,
+// backgrounds, clipping, and dispatch.
+//
+// Port of the upstream tui/engine/raster (649 lines).
+//
+// `paint_node` is the engine's per-node raster pass. For one declared node it
+// resolves the effective background (clearing the visible surface when needed),
+// draws the border (full, partial, or clipped), pushes the child clip for
+// clipping containers (`clips_children`), and dispatches:
+//
+//   * leaf widgets (Text/RichText/Divider/DividerV/Button/Badge/Progress/
+//     Input) to the P5.2 text rasterizer (`text.craft`) and the P5.3 widget
+//     rasterizers (`widgets.craft`),
+//   * `Scroll` to child painting under the scroll offset plus its scrollbar,
+//   * `Box`/`Row`/`Col`/`Overlay` to `paint_children`, which carries Upstream's
+//     bg-clean fast path and the axis/disjointness bookkeeping that decides
+//     whether each child still needs its own background clear.
+//
+// Port notes (Upstream -> Craft):
+//   * Upstream's by-value `mut g: terminal.Grid` / `mut sc: PaintScratch` in-out
+//     params are `^grid.Grid` / `^scratch.PaintScratch` exclusive borrows;
+//     read-only `Decl`/`Laid` params are `&..` (Craft has no `mut` value
+//     params). `theme: tui.Theme` stays a value param.
+//   * Upstream's `terminal.Style` draw style is this port's `terminal.cell.Style`;
+//     the packed-lane bridge is `text.craft`'s `cell_style` (P5.2 precedent) —
+//     `packed.raw_to_term_style` returns the *public* `style.Style`, which the
+//     grid cannot consume.
+//   * `RawRect` / `WidgetPaint` already live in `widgets.craft` (P5.3 landed
+//     the widget rasterizers first); this module reuses them rather than
+//     re-declaring, per the P5.3 hand-off note.
+//   * Upstream's `g.cols`/`g.rows` are the ported grid's `g.w`/`g.h`; Upstream's
+//     `g.glyphs is .Ascii` reads go through `Grid.glyph_mode()`.
+//   * Upstream's `tui.Axis` is `style.craft`'s `Axis`; its private `PaintAxis`
+//     (Stack/Row/Col) stays module-private here.
+//   * `sat_add`/`add_ok` came `pub` in scratch.craft for this module (the
+//     P5.3 `sat_add_u64` precedent); `tui_scroll_content_w` was pulled forward
+//     into hit.craft (P4.2/P5.3 pull-forward precedent — P7.1 extends that
+//     file); `border_of`/`primary_contrast_fg` came `pub` in widgets.craft.
+//   * Upstream's priv fns stay module-private; Craft has no namespace-private, so
+//     `paint_node` + `NodePaint` are `pub` for the demo and the P5.5 surface
+//     entry (P3.6/P5.1 precedent). `@derive(Copy)`/`@inline` have no Craft
+//     counterpart (value structs are already Copy).
+//   * Upstream's or-patterns (`kind is .Divider | .DividerV`, the multi-variant
+//     match arms) are written as `||`/`||` chains — or-patterns are buggy in
+//     craft 0.1.0.
+
+use slab = include(./slab.craft);
+use packed = include(./packed.craft);
+use scratch = include(./scratch.craft);
+use widgets = include(./widgets.craft);
+use etext = include(./text.craft);
+use hit = include(./hit.craft);
+use theme = include(../theme.craft);
+use style = include(../style.craft);
+use cb = include(../../tokens/src/cell_bits.craft);
+use area = include(../../tokens/src/area.craft);
+use sub = include(../../terminal/src/subcell.craft);
+use cell = include(../../terminal/src/cell.craft);
+use grid = include(../../terminal/src/grid.craft);
+use draw = include(../../terminal/src/draw.craft);
+
+const I64_MAX: i64 = 0x7fff_ffff_ffff_ffff;
+
+fn imax(a: i64, b: i64) -> i64 {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+fn imin(a: i64, b: i64) -> i64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+fn umax(a: u64, b: u64) -> u64 {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+fn umin(a: u64, b: u64) -> u64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+// ---- paint request records ------------------------------------------------------
+
+/// Child-walk axis for the disjointness bookkeeping (Upstream: `PaintAxis`).
+enum PaintAxis {
+    Stack,
+    Row,
+    Col,
+}
+
+/// One node's paint request (Upstream: `NodePaint`). `pub` because the demo and
+/// the P5.5 surface entry construct it.
+pub struct NodePaint {
+    pub iu: u32,
+    pub ox: i64,
+    pub oy: i64,
+    pub parent_bg: u32,
+    pub depth: u64,
+    pub in_selected: bool,
+    pub bg_clean: bool,
+}
+
+/// One child-walk pass (Upstream: `ChildPaintPass`). Module-internal.
+struct ChildPaintPass {
+    parent_idx: u64,
+    ox: i64,
+    oy: i64,
+    bg: u32,
+    depth: u64,
+    in_selected: bool,
+    axis: PaintAxis,
+    parent_clips: bool,
+    inner_clean: bool,
+}
+
+/// Partial-border surface clear record (Upstream: `PartialBg`).
+struct PartialBg {
+    border: u8,
+    raw: widgets.RawRect,
+    clip: widgets.RawRect,
+    eff_bg: u32,
+    fill_attr: u16,
+}
+
+/// Surface-clear inputs (Upstream: `SurfaceSpec`).
+struct SurfaceSpec {
+    kind: slab.NodeKind,
+    st: packed.TuiStyle,
+    ff: u8,
+    parent_bg: u32,
+    bg_clean: bool,
+    partial_border: bool,
+    low_sel_attr: u16,
+    fill_attr: u16,
+    rect: widgets.RawRect,
+    vis: area.Area,
+}
+
+/// Border-draw inputs (Upstream: `BorderSpec`).
+struct BorderSpec {
+    border: u8,
+    border_fg: u32,
+    ff: u8,
+    parent_bg: u32,
+    eff_bg: u32,
+    fill_attr: u16,
+    is_ov: bool,
+    rect: widgets.RawRect,
+    vis: area.Area,
+    cols_i: i64,
+    rows_i: i64,
+}
+
+/// Leaf-dispatch inputs (Upstream: `LeafSpec`).
+struct LeafSpec {
+    ixu: u64,
+    kind: slab.NodeKind,
+    st_leaf: packed.TuiStyle,
+    ff: u8,
+    eff_bg: u32,
+    rect: widgets.RawRect,
+    cur_clip: area.Area,
+}
+
+// ---- child rasterization -----------------------------------------------------------
+
+/// Walks `pass.parent_idx`'s children, painting each non-`Overlay` child and
+/// tracking whether the run stayed contained/disjoint so children can skip
+/// their own background clears. Upstream: `paint_children`.
+fn paint_children(
+    d: &slab.Decl,
+    l: &slab.Laid,
+    t: theme.Theme,
+    g: ^grid.Grid,
+    pass: ChildPaintPass,
+    sc: ^scratch.PaintScratch,
+) -> bool {
+    const parent_idx: u64 = pass.parent_idx;
+    if pass.depth + 1 >= slab.MAX_TREE_DEPTH {
+        return true;
+    }
+    var ch: u32 = d.first_child.get(pass.parent_idx as usize);
+    var steps: u64 = 0;
+    const n: u64 = d.len();
+    if !pass.inner_clean && pass.parent_clips {
+        while ch != slab.NO_NODE && steps < n {
+            const ci: u64 = ch as u64;
+            if ci >= n {
+                break;
+            }
+            if d.kind.get(ci as usize) != slab.NodeKind.Overlay {
+                const _r: bool = paint_node(
+                    d,
+                    l,
+                    t,
+                    g,
+                    NodePaint {
+                        iu: ch,
+                        ox: pass.ox,
+                        oy: pass.oy,
+                        parent_bg: pass.bg,
+                        depth: pass.depth + 1,
+                        in_selected: pass.in_selected,
+                        bg_clean: false,
+                    },
+                    sc,
+                );
+            }
+            ch = d.next_sibling.get(ci as usize);
+            steps = steps + 1;
+        }
+        return true;
+    }
+    const in_ok: bool = parent_idx < l.in_x.len() as u64 && parent_idx < l.in_y.len() as u64 && parent_idx < l.inner.len() as u64;
+    const ix0: i64 = if in_ok { l.in_x.get(parent_idx as usize) } else { 0 };
+    const iy0: i64 = if in_ok { l.in_y.get(parent_idx as usize) } else { 0 };
+    const iw0: i64 = if in_ok { l.inner.get(parent_idx as usize).w as i64 } else { 0 };
+    const ih0: i64 = if in_ok { l.inner.get(parent_idx as usize).h as i64 } else { 0 };
+    const has_in: bool = in_ok && ix0 <= I64_MAX - iw0 && iy0 <= I64_MAX - ih0;
+    const ix1: i64 = if has_in { ix0 + iw0 } else { 0 };
+    const iy1: i64 = if has_in { iy0 + ih0 } else { 0 };
+    var has_prev: bool = false;
+    var prev_end: i64 = 0;
+    var prev_contained: bool = true;
+    var all_in_inner: bool = true;
+    while ch != slab.NO_NODE && steps < n {
+        const ci: u64 = ch as u64;
+        if ci >= n {
+            break;
+        }
+        if d.kind.get(ci as usize) != slab.NodeKind.Overlay {
+            const pos_ok: bool = ci < l.pos_x.len() as u64 && ci < l.pos_y.len() as u64 && ci < l.rect.len() as u64;
+            const cx0: i64 = if pos_ok { l.pos_x.get(ci as usize) } else { 0 };
+            const cy0: i64 = if pos_ok { l.pos_y.get(ci as usize) } else { 0 };
+            const cw0: i64 = if pos_ok { l.rect.get(ci as usize).w as i64 } else { 0 };
+            const chh: i64 = if pos_ok { l.rect.get(ci as usize).h as i64 } else { 0 };
+            const has_pos: bool = pos_ok && cx0 <= I64_MAX - cw0 && cy0 <= I64_MAX - chh;
+            const cx1: i64 = if has_pos { cx0 + cw0 } else { 0 };
+            const cy1: i64 = if has_pos { cy0 + chh } else { 0 };
+            const c_in_inner: bool = has_in && has_pos && cx0 >= ix0 && cy0 >= iy0 && cx1 <= ix1 && cy1 <= iy1;
+            const c_bounded: bool = pass.parent_clips || c_in_inner;
+            const disjoint: bool = !has_prev
+                || (prev_contained
+                    && has_pos
+                    && ((pass.axis == PaintAxis.Row && cx0 >= prev_end) || (pass.axis == PaintAxis.Col && cy0 >= prev_end)));
+            const c_clean: bool = pass.inner_clean && c_bounded && disjoint;
+            const c_ok: bool = paint_node(
+                d,
+                l,
+                t,
+                g,
+                NodePaint {
+                    iu: ch,
+                    ox: pass.ox,
+                    oy: pass.oy,
+                    parent_bg: pass.bg,
+                    depth: pass.depth + 1,
+                    in_selected: pass.in_selected,
+                    bg_clean: c_clean,
+                },
+                sc,
+            );
+            if !c_ok || !has_pos {
+                prev_contained = false;
+            }
+            if !c_in_inner {
+                all_in_inner = false;
+            }
+            if has_pos {
+                if pass.axis == PaintAxis.Row {
+                    if !has_prev || cx1 > prev_end {
+                        prev_end = cx1;
+                    }
+                } else if pass.axis == PaintAxis.Col {
+                    if !has_prev || cy1 > prev_end {
+                        prev_end = cy1;
+                    }
+                }
+            }
+            has_prev = true;
+        }
+        ch = d.next_sibling.get(ci as usize);
+        steps = steps + 1;
+    }
+    return pass.parent_clips || (prev_contained && all_in_inner);
+}
+
+/// Whether a node's children paint under a scissor clip: an explicit
+/// `SFLAG_CLIP`, or a `Scroll`/`Input`/`Overlay` kind. Upstream: `clips_children`.
+pub fn clips_children(st: packed.TuiStyle, kind: slab.NodeKind) -> bool {
+    return (st.flags & packed.SFLAG_CLIP) != 0
+        || kind == slab.NodeKind.Scroll
+        || kind == slab.NodeKind.Input
+        || kind == slab.NodeKind.Overlay;
+}
+
+/// The `ScrollSlot` recorded for `node`, or `None` when the node has no valid
+/// scroll slot (Upstream: `scroll_slot`).
+fn scroll_slot(d: &slab.Decl, node: u64) -> Option(slab.ScrollSlot) {
+    if node < d.slot.len() as u64 {
+        const sidx: u64 = d.slot.get(node as usize) as u64;
+        if sidx < d.scrolls.len() as u64 {
+            return Option.Some(d.scrolls.get(sidx as usize));
+        }
+    }
+    return Option.None;
+}
+
+/// Shifts a paint origin by the node's recorded scroll offset (Scroll kinds
+/// only). Upstream: `apply_scroll`.
+pub fn apply_scroll(d: &slab.Decl, node: u64, kind: slab.NodeKind, ox: i64, oy: i64) -> (i64, i64) {
+    if kind == slab.NodeKind.Scroll {
+        match scroll_slot(d, node) {
+            Some(sl) => {
+                return (ox - sl.offset_x as i64, oy - sl.offset_y as i64);
+            }
+            None => {}
+        }
+    }
+    return (ox, oy);
+}
+
+/// Paints a 1-cell overlay partial border along `axis` across `[v0, v1)` at
+/// `fixed` without heap allocations, preserving each cell's underlying
+/// background (including split wide-glyph continuations and uncovered neighbor
+/// cells) while honoring the grid's clip rect. Upstream: `ov_line`.
+fn ov_line(g: ^grid.Grid, axis: style.Axis, fixed: u64, v0: i64, v1: i64, cp: u32, bstyle: cell.Style) {
+    const clip: area.Area = g.clip_rect();
+    const horiz: bool = axis == style.Axis.Horizontal;
+    const f_lim: u64 = if horiz { g.h as u64 } else { g.w as u64 };
+    const f_lo: u64 = if horiz { clip.y as u64 } else { clip.x as u64 };
+    const f_hi: u64 = if horiz { area.Area.bottom(clip) } else { area.Area.right(clip) };
+    const s_lim: u64 = if horiz { g.w as u64 } else { g.h as u64 };
+    const s_lo: u64 = if horiz { clip.x as u64 } else { clip.y as u64 };
+    const s_hi: u64 = if horiz { area.Area.right(clip) } else { area.Area.bottom(clip) };
+    if area.Area.is_empty(clip) || fixed >= f_lim || fixed < f_lo || fixed >= f_hi {
+        return;
+    }
+    const lo_raw: u64 = if v0 < 0 { 0 } else { v0 as u64 };
+    const hi_raw: u64 = if v1 <= 0 { 0 } else { v1 as u64 };
+    const lo: u64 = umax(lo_raw, s_lo);
+    const hi: u64 = umin(hi_raw, umin(s_hi, s_lim));
+    if lo >= hi {
+        return;
+    }
+    // Write each width-1 border cell via `put_lanes` so split wide partners on
+    // either edge and remaining columns of the same wide cluster blank while
+    // keeping each cell's own bg.
+    const fg_raw: u64 = cell.pack_color(bstyle.fg) as u64;
+    var la: [1]u64 = [cell.pack_cell_a(cp, bstyle.attr, 1)];
+    var lb: [1]u64 = [0];
+    var pos: u64 = lo;
+    while pos < hi {
+        const cx: u64 = if horiz { pos } else { fixed };
+        const ry: u64 = if horiz { fixed } else { pos };
+        lb[0] = fg_raw | ((cell.unpack_bg_raw(g.cell(cx as u32, ry as u32).b) as u64) << 32);
+        const _n: u32 = draw.put_lanes(g, ry as u32, cx as u32, la[..], lb[..]);
+        pos = pos + 1;
+    }
+}
+
+/// Clears the interior of a node with a partial border (strictly inside its
+/// border strips). Upstream: `clear_partial_bg`.
+fn clear_partial_bg(g: ^grid.Grid, spec: PartialBg) {
+    const ins: (u8, u8, u8, u8) = packed.border_insets(spec.border);
+    const bt: i64 = ins.0 as i64;
+    const br: i64 = ins.1 as i64;
+    const bb: i64 = ins.2 as i64;
+    const bl: i64 = ins.3 as i64;
+    const fx0: i64 = imax(spec.raw.x + bl, spec.clip.x);
+    const fy0: i64 = imax(spec.raw.y + bt, spec.clip.y);
+    const fx1: i64 = imin(spec.raw.x + spec.raw.w as i64 - br as i64, spec.clip.x + spec.clip.w as i64);
+    const fy1: i64 = imin(spec.raw.y + spec.raw.h as i64 - bb as i64, spec.clip.y + spec.clip.h as i64);
+    if fx1 > fx0 && fy1 > fy0 {
+        const fill_a: area.Area = area.Area.new(fx0 as u16, fy0 as u16, (fx1 - fx0) as u16, (fy1 - fy0) as u16);
+        const fill_st: cell.Style = etext.cell_style(0, spec.eff_bg, spec.fill_attr);
+        draw.clear_rect(g, fill_a, fill_st);
+    }
+}
+
+/// Resolves a node's effective background color and clears its visible surface
+/// when needed. Returns `(eff_bg, need_bg)`. Upstream: `clear_surface`.
+fn clear_surface(g: ^grid.Grid, t: theme.Theme, spec: SurfaceSpec) -> (u32, bool) {
+    const eff_bg: u32 = if spec.st.bg != 0 {
+        spec.st.bg
+    } else if (spec.ff & slab.FOCUS_SELECTED) != 0 && !t.selected.is_default() {
+        t.selected.raw
+    } else if spec.kind == slab.NodeKind.Button
+        && (spec.ff & slab.FOCUS_DISABLED) == 0
+        && (spec.ff & slab.FOCUS_PRIMARY) != 0
+        && !t.accent.foreground.is_default()
+    {
+        t.accent.foreground.raw
+    } else if spec.kind == slab.NodeKind.Button
+        && (spec.ff & slab.FOCUS_DISABLED) == 0
+        && (spec.ff & slab.FOCUS_ACTIVE) != 0
+        && !t.selected.is_default()
+    {
+        t.selected.raw
+    } else if spec.kind == slab.NodeKind.Overlay && !t.overlay.is_default() {
+        t.overlay.raw
+    } else {
+        spec.parent_bg
+    };
+    const own_sel: bool = (spec.ff & slab.FOCUS_SELECTED) != 0;
+    const is_ov_node: bool = spec.kind == slab.NodeKind.Overlay;
+    const need_bg: bool = eff_bg != spec.parent_bg
+        || (spec.st.bg != 0 && !spec.bg_clean)
+        || (own_sel && spec.low_sel_attr != 0)
+        || is_ov_node
+        || spec.kind == slab.NodeKind.Input;
+    if need_bg {
+        if spec.partial_border {
+            const vx: i64 = spec.vis.x as i64;
+            const vy: i64 = spec.vis.y as i64;
+            const clip: widgets.RawRect = widgets.RawRect {
+                x: vx,
+                y: vy,
+                w: spec.vis.w as u64,
+                h: spec.vis.h as u64,
+            };
+            clear_partial_bg(
+                g,
+                PartialBg {
+                    border: spec.st.border,
+                    raw: spec.rect,
+                    clip,
+                    eff_bg,
+                    fill_attr: spec.fill_attr,
+                },
+            );
+        } else {
+            draw.clear_rect(g, spec.vis, etext.cell_style(0, eff_bg, spec.fill_attr));
+        }
+    }
+    return (eff_bg, need_bg);
+}
+
+/// Draws a full node border (for ASCII glyphs or bounds outside `u16` `Area`
+/// range), clipping edges and corners against `[0, cols_i) x [0, rows_i)`.
+/// Upstream: `draw_clipped_border`.
+fn draw_clipped_border(
+    g: ^grid.Grid,
+    border: u8,
+    bstyle: cell.Style,
+    raw_x: i64,
+    raw_y: i64,
+    raw_w: u64,
+    raw_h: u64,
+    vis: area.Area,
+    cols_i: i64,
+    rows_i: i64,
+) {
+    const x0: i64 = raw_x;
+    const y0: i64 = raw_y;
+    const x1: i64 = raw_x + raw_w as i64 - 1;
+    const y1: i64 = raw_y + raw_h as i64 - 1;
+    const is_ascii: bool = g.glyph_mode() == sub.Glyphs.Ascii;
+    const gl: cell.BorderGlyphs = cell.border_glyphs(widgets.border_of(packed.border_kind(border)));
+    const ch_h: u32 = if is_ascii { 45 } else { gl.horizontal };
+    const ch_v: u32 = if is_ascii { 124 } else { gl.vertical };
+    const ch_tl: u32 = if is_ascii { 43 } else { gl.top_left };
+    const ch_tr: u32 = if is_ascii { 43 } else { gl.top_right };
+    const ch_bl: u32 = if is_ascii { 43 } else { gl.bottom_left };
+    const ch_br: u32 = if is_ascii { 43 } else { gl.bottom_right };
+    if raw_h == 1 {
+        if y0 >= 0 && y0 < rows_i {
+            draw.fill_rect(g, area.Area.new(vis.x, y0 as u16, vis.w, 1), ch_h, bstyle);
+        }
+    } else if raw_w == 1 {
+        if x0 >= 0 && x0 < cols_i {
+            draw.fill_rect(g, area.Area.new(x0 as u16, vis.y, 1, vis.h), ch_v, bstyle);
+        }
+    } else {
+        const hx0: i64 = imax(x0 + 1, 0);
+        const hx1: i64 = imin(x1, cols_i);
+        if hx1 > hx0 {
+            if y0 >= 0 && y0 < rows_i {
+                draw.fill_rect(g, area.Area.new(hx0 as u16, y0 as u16, (hx1 - hx0) as u16, 1), ch_h, bstyle);
+            }
+            if y1 >= 0 && y1 < rows_i {
+                draw.fill_rect(g, area.Area.new(hx0 as u16, y1 as u16, (hx1 - hx0) as u16, 1), ch_h, bstyle);
+            }
+        }
+        const hy0: i64 = imax(y0 + 1, 0);
+        const hy1: i64 = imin(y1, rows_i);
+        if hy1 > hy0 {
+            if x0 >= 0 && x0 < cols_i {
+                draw.fill_rect(g, area.Area.new(x0 as u16, hy0 as u16, 1, (hy1 - hy0) as u16), ch_v, bstyle);
+            }
+            if x1 >= 0 && x1 < cols_i {
+                draw.fill_rect(g, area.Area.new(x1 as u16, hy0 as u16, 1, (hy1 - hy0) as u16), ch_v, bstyle);
+            }
+        }
+        if x0 >= 0 && x0 < cols_i && y0 >= 0 && y0 < rows_i {
+            draw.put_char(g, x0 as u32, y0 as u32, ch_tl, bstyle);
+        }
+        if x1 >= 0 && x1 < cols_i && y0 >= 0 && y0 < rows_i { draw.put_char(g, x1 as u32, y0 as u32, ch_tr, bstyle); }
+        if x0 >= 0 && x0 < cols_i && y1 >= 0 && y1 < rows_i { draw.put_char(g, x0 as u32, y1 as u32, ch_bl, bstyle); }
+        if x1 >= 0 && x1 < cols_i && y1 >= 0 && y1 < rows_i { draw.put_char(g, x1 as u32, y1 as u32, ch_br, bstyle); }
+    }
+}
+
+/// Resolves border foreground contrast and attributes, then paints partial,
+/// full, or clipped borders. Caller ensures `!is_divider && border !=
+/// BORDER_NONE` and a non-empty visible rectangle `vis`. Upstream: `draw_border`.
+fn draw_border(g: ^grid.Grid, t: theme.Theme, spec: BorderSpec) {
+    const partial_border: bool = packed.border_is_partial(spec.border);
+    const is_active: bool = (spec.ff & slab.FOCUS_ACTIVE) != 0;
+    const explicit_bfg: bool = partial_border && spec.border_fg != 0;
+    const from_focus: bool = !explicit_bfg && is_active && !t.border_focus.is_default();
+    const bfg_raw: u32 = if explicit_bfg {
+        spec.border_fg
+    } else if from_focus {
+        t.border_focus.raw
+    } else if spec.border_fg != 0 {
+        spec.border_fg
+    } else {
+        t.border.raw
+    };
+    const border_bg: u32 = if partial_border { spec.parent_bg } else { spec.eff_bg };
+    const bfg: u32 = if !partial_border && (from_focus || spec.border_fg == 0) && border_bg != 0 && bfg_raw == border_bg {
+        const alt: u32 = if border_bg == t.accent.foreground.raw { widgets.primary_contrast_fg(t) } else { 0 };
+        if alt != 0 && alt != border_bg {
+            alt
+        } else if t.text.foreground.raw != border_bg {
+            t.text.foreground.raw
+        } else {
+            bfg_raw
+        }
+    } else {
+        bfg_raw
+    };
+    const battr: u16 = (if is_active && !explicit_bfg { cb.ATTR_BOLD } else { 0 }) | spec.fill_attr;
+    const bstyle: cell.Style = etext.cell_style(bfg, border_bg, battr);
+    if partial_border {
+        const vx0: i64 = spec.vis.x as i64;
+        const vy0: i64 = spec.vis.y as i64;
+        const vx1: i64 = vx0 + spec.vis.w as i64;
+        const vy1: i64 = vy0 + spec.vis.h as i64;
+        const is_ascii: bool = g.glyph_mode() == sub.Glyphs.Ascii;
+        const ins: (u8, u8, u8, u8) = packed.border_insets(spec.border);
+        const bt: u8 = ins.0;
+        const br: u8 = ins.1;
+        const bl: u8 = ins.3;
+        if bt > 0 && spec.rect.y >= 0 && spec.rect.y < spec.rows_i {
+            const cp_h: u32 = if is_ascii { 45 } else { 0x2500 };
+            if spec.is_ov {
+                ov_line(g, style.Axis.Horizontal, spec.rect.y as u64, vx0, vx1, cp_h, bstyle);
+            } else {
+                draw.fill_rect(g, area.Area.new(spec.vis.x, spec.rect.y as u16, spec.vis.w, 1), cp_h, bstyle);
+            }
+        }
+        if bl > 0 && spec.rect.x >= 0 && spec.rect.x < spec.cols_i {
+            const cp_l: u32 = if is_ascii {
+                124
+            } else if spec.border == packed.BORDER_LEFT_THIN {
+                0x2502
+            } else {
+                0x2503
+            };
+            if spec.is_ov {
+                ov_line(g, style.Axis.Vertical, spec.rect.x as u64, vy0, vy1, cp_l, bstyle);
+            } else {
+                draw.fill_rect(g, area.Area.new(spec.rect.x as u16, spec.vis.y, 1, spec.vis.h), cp_l, bstyle);
+            }
+        }
+        if br > 0 {
+            const rx: i64 = spec.rect.x + spec.rect.w as i64 - 1;
+            if rx >= 0 && rx < spec.cols_i {
+                const cp_r: u32 = if is_ascii { 124 } else { 0x2503 };
+                if spec.is_ov {
+                    ov_line(g, style.Axis.Vertical, rx as u64, vy0, vy1, cp_r, bstyle);
+                } else {
+                    draw.fill_rect(g, area.Area.new(rx as u16, spec.vis.y, 1, spec.vis.h), cp_r, bstyle);
+                }
+            }
+        }
+    } else if g.glyph_mode() != sub.Glyphs.Ascii
+        && spec.rect.x >= 0
+        && spec.rect.y >= 0
+        && spec.rect.x + spec.rect.w as i64 <= 65535
+        && spec.rect.y + spec.rect.h as i64 <= 65535
+    {
+        const raw_area: area.Area = area.Area.new(
+            spec.rect.x as u16,
+            spec.rect.y as u16,
+            spec.rect.w as u16,
+            spec.rect.h as u16,
+        );
+        draw.draw_box(g, raw_area, widgets.border_of(packed.border_kind(spec.border)), bstyle);
+    } else {
+        draw_clipped_border(
+            g,
+            spec.border,
+            bstyle,
+            spec.rect.x,
+            spec.rect.y,
+            spec.rect.w,
+            spec.rect.h,
+            spec.vis,
+            spec.cols_i,
+            spec.rows_i,
+        );
+    }
+}
+
+/// Dispatches visible leaf-node widgets to their specialized paint routines.
+/// Upstream: `paint_leaf`.
+fn paint_leaf(d: &slab.Decl, t: theme.Theme, g: ^grid.Grid, sc: ^scratch.PaintScratch, spec: LeafSpec) {
+    const r: widgets.RawRect = spec.rect;
+    const vis_h: u64 = if spec.kind == slab.NodeKind.Badge || spec.kind == slab.NodeKind.Progress {
+        1
+    } else {
+        r.h
+    };
+    if !scratch.has_visible_area(r.x, r.y, r.w, vis_h, spec.cur_clip, g.w as u64, g.h as u64) {
+        return;
+    }
+    const wp: widgets.WidgetPaint = widgets.WidgetPaint {
+        idx: spec.ixu,
+        st: spec.st_leaf,
+        ff: spec.ff,
+        eff_bg: spec.eff_bg,
+        inner: r,
+    };
+    if spec.kind == slab.NodeKind.Text {
+        etext.paint_text(d, t, g, wp.idx, wp.st, wp.eff_bg, r.x, r.y, r.w, r.h);
+    } else if spec.kind == slab.NodeKind.RichText {
+        etext.paint_rich(d, t, g, wp.idx, wp.st, wp.eff_bg, r.x, r.y, r.w, r.h);
+    } else if spec.kind == slab.NodeKind.Divider || spec.kind == slab.NodeKind.DividerV {
+        widgets.paint_divider(d, t, g, wp);
+    } else if spec.kind == slab.NodeKind.Button {
+        widgets.paint_button(d, t, g, wp);
+    } else if spec.kind == slab.NodeKind.Badge {
+        widgets.paint_badge(d, t, g, wp);
+    } else if spec.kind == slab.NodeKind.Progress {
+        widgets.paint_progress(d, t, g, wp);
+    } else if spec.kind == slab.NodeKind.Input {
+        widgets.paint_input(d, t, g, wp, sc);
+    } else {
+        // Box/Row/Col/Scroll/Overlay/Spacer/Canvas: nothing.
+    }
+}
+
+/// Rasterizes one declared node: effective background, border, clip push, and
+/// child/leaf dispatch. Returns whether the node's content stayed contained
+/// (Upstream's `contained`, consumed by `paint_children`' bg-clean bookkeeping).
+/// Upstream: `paint_node`. `pub` for the demo and the P5.5 surface entry.
+pub fn paint_node(
+    d: &slab.Decl,
+    l: &slab.Laid,
+    t: theme.Theme,
+    g: ^grid.Grid,
+    node: NodePaint,
+    sc: ^scratch.PaintScratch,
+) -> bool {
+    const iu: u32 = node.iu;
+    const ox: i64 = node.ox;
+    const oy: i64 = node.oy;
+    const parent_bg: u32 = node.parent_bg;
+    const depth: u64 = node.depth;
+    const in_selected: bool = node.in_selected;
+    const bg_clean: bool = node.bg_clean;
+    const ixu: u64 = iu as u64;
+    if depth >= slab.MAX_TREE_DEPTH || ixu >= d.len() || ixu >= l.rect.len() as u64 || ixu >= l.inner.len() as u64 {
+        return true;
+    }
+    const kind: slab.NodeKind = d.kind.get(ixu as usize);
+    if kind == slab.NodeKind.Overlay && depth > 0 {
+        return true;
+    }
+    const rect: area.Area = l.rect.get(ixu as usize);
+    const inner: area.Area = l.inner.get(ixu as usize);
+    const raw_x: i64 = scratch.sat_add(ox, l.pos_x.get(ixu as usize));
+    const raw_y: i64 = scratch.sat_add(oy, l.pos_y.get(ixu as usize));
+    const raw_w: u64 = rect.w as u64;
+    const raw_h: u64 = rect.h as u64;
+    const raw_x_ok: bool = scratch.add_ok(ox, l.pos_x.get(ixu as usize)) && scratch.add_ok(raw_x, raw_w as i64);
+    const raw_y_ok: bool = scratch.add_ok(oy, l.pos_y.get(ixu as usize)) && scratch.add_ok(raw_y, raw_h as i64);
+    const raw_x1: i64 = scratch.sat_add(raw_x, raw_w as i64);
+    const raw_y1: i64 = scratch.sat_add(raw_y, raw_h as i64);
+    const cols_i: i64 = if g.w > 65535 { 65535 } else { g.w as i64 };
+    const rows_i: i64 = if g.h > 65535 { 65535 } else { g.h as i64 };
+    const vx0: i64 = imax(raw_x, 0);
+    const vy0: i64 = imax(raw_y, 0);
+    const vx1: i64 = imin(raw_x1, cols_i);
+    const vy1: i64 = imin(raw_y1, rows_i);
+    if raw_w == 0 || raw_h == 0 || vx1 <= vx0 || vy1 <= vy0 {
+        return true;
+    }
+    const vis: area.Area = area.Area.new(vx0 as u16, vy0 as u16, (vx1 - vx0) as u16, (vy1 - vy0) as u16);
+    const st: packed.TuiStyle = d.style.get(ixu as usize);
+    const ff: u8 = d.focus_flags.get(ixu as usize);
+    const is_divider: bool = kind == slab.NodeKind.Divider || kind == slab.NodeKind.DividerV;
+    const partial_border: bool = !is_divider && packed.border_is_partial(st.border);
+    const is_ov_node: bool = kind == slab.NodeKind.Overlay;
+    const child_sel: bool = if is_ov_node { false } else { in_selected || (ff & slab.FOCUS_SELECTED) != 0 };
+    const low_sel_attr: u16 = etext.text_low_sel_attr(t, child_sel);
+    const fill_attr: u16 = if low_sel_attr != 0 { cb.ATTR_REVERSE } else { 0 };
+    const cs: (u32, bool) = clear_surface(
+        g,
+        t,
+        SurfaceSpec {
+            kind,
+            st,
+            ff,
+            parent_bg,
+            bg_clean,
+            partial_border,
+            low_sel_attr,
+            fill_attr,
+            rect: widgets.RawRect { x: raw_x, y: raw_y, w: raw_w, h: raw_h },
+            vis,
+        },
+    );
+    const eff_bg: u32 = cs.0;
+    const need_bg: bool = cs.1;
+    if !is_divider && st.border != packed.BORDER_NONE {
+        draw_border(
+            g,
+            t,
+            BorderSpec {
+                border: st.border,
+                border_fg: d.aux_color.get(ixu as usize),
+                ff,
+                parent_bg,
+                eff_bg,
+                fill_attr,
+                is_ov: is_ov_node,
+                rect: widgets.RawRect { x: raw_x, y: raw_y, w: raw_w, h: raw_h },
+                vis,
+                cols_i,
+                rows_i,
+            },
+        );
+    }
+    const ix: i64 = scratch.sat_add(ox, l.in_x.get(ixu as usize));
+    const iy: i64 = scratch.sat_add(oy, l.in_y.get(ixu as usize));
+    const inner_w: u64 = inner.w as u64;
+    const inner_h: u64 = inner.h as u64;
+    const clip_a: area.Area = scratch.shifted_clip(ix, iy, inner_w, inner_h, vis);
+    const need_clip: bool = clips_children(st, kind);
+    if need_clip {
+        g.push_clip(clip_a);
+    }
+    var st_leaf: packed.TuiStyle = st;
+    st_leaf.attr = st.attr | low_sel_attr;
+    const ix_end_ok: bool = scratch.add_ok(ox, l.in_x.get(ixu as usize))
+        && scratch.add_ok(oy, l.in_y.get(ixu as usize))
+        && scratch.add_ok(ix, inner_w as i64)
+        && scratch.add_ok(iy, inner_h as i64);
+    const inner_in_rect: bool = raw_x_ok
+        && raw_y_ok
+        && ix_end_ok
+        && ix >= raw_x
+        && iy >= raw_y
+        && ix + inner_w as i64 <= raw_x1
+        && iy + inner_h as i64 <= raw_y1;
+    const bins: (u8, u8, u8, u8) = if !is_divider && st.border != packed.BORDER_NONE {
+        packed.border_insets(st.border)
+    } else {
+        (0, 0, 0, 0)
+    };
+    const cbt: u8 = bins.0;
+    const cbr: u8 = bins.1;
+    const cbb: u8 = bins.2;
+    const cbl: u8 = bins.3;
+    const inner_in_clear: bool = inner_in_rect
+        && raw_w >= cbl as u64 + cbr as u64
+        && raw_h >= cbt as u64 + cbb as u64
+        && ix >= raw_x + cbl as i64
+        && iy >= raw_y + cbt as i64
+        && ix + inner_w as i64 <= raw_x1 - cbr as i64
+        && iy + inner_h as i64 <= raw_y1 - cbb as i64;
+    const base_clean: bool = (need_bg || bg_clean) && inner_in_clear;
+    var contained: bool = need_clip
+        || (inner_in_rect && (kind != slab.NodeKind.Badge && kind != slab.NodeKind.Progress || iy < raw_y1));
+    const cur_clip: area.Area = g.clip_rect();
+    if kind == slab.NodeKind.Text
+        || kind == slab.NodeKind.RichText
+        || kind == slab.NodeKind.Divider
+        || kind == slab.NodeKind.DividerV
+        || kind == slab.NodeKind.Button
+        || kind == slab.NodeKind.Badge
+        || kind == slab.NodeKind.Progress
+        || kind == slab.NodeKind.Input
+    {
+        paint_leaf(
+            d,
+            t,
+            g,
+            sc,
+            LeafSpec {
+                ixu,
+                kind,
+                st_leaf,
+                ff,
+                eff_bg,
+                rect: widgets.RawRect { x: ix, y: iy, w: inner_w, h: inner_h },
+                cur_clip,
+            },
+        );
+    } else if kind == slab.NodeKind.Scroll {
+        if !area.Area.is_empty(clip_a) && !area.Area.is_empty(cur_clip) {
+            // Match tpnt_node_bounds and tlay_hit_node: a missing slot uses
+            // zero scroll offset and no scrollbar.
+            const child_off: (i64, i64) = apply_scroll(d, ixu, kind, ox, oy);
+            const content_w: u64 = hit.tui_scroll_content_w(d, l, ixu, inner_w, inner_h);
+            const narrow: bool = content_w < inner_w;
+            if narrow {
+                g.push_clip(scratch.shifted_clip(ix, iy, content_w, inner_h, vis));
+            }
+            const pass: ChildPaintPass = ChildPaintPass {
+                parent_idx: ixu,
+                ox: child_off.0,
+                oy: child_off.1,
+                bg: eff_bg,
+                depth,
+                in_selected: child_sel,
+                axis: PaintAxis.Col,
+                parent_clips: true,
+                inner_clean: base_clean,
+            };
+            const _kids: bool = paint_children(d, l, t, g, pass, sc);
+            if narrow {
+                g.pop_clip();
+            }
+            match scroll_slot(d, ixu) {
+                Some(slot) => {
+                    widgets.paint_scrollbar(d, g, t, l, ixu, slot, eff_bg, fill_attr, ix, iy, inner_w, inner_h);
+                }
+                None => {}
+            }
+        }
+    } else if kind == slab.NodeKind.Box || kind == slab.NodeKind.Row || kind == slab.NodeKind.Col {
+        const axis: PaintAxis = if kind == slab.NodeKind.Box {
+            PaintAxis.Stack
+        } else if kind == slab.NodeKind.Row {
+            PaintAxis.Row
+        } else {
+            PaintAxis.Col
+        };
+        const pass: ChildPaintPass = ChildPaintPass {
+            parent_idx: ixu,
+            ox,
+            oy,
+            bg: eff_bg,
+            depth,
+            in_selected: child_sel,
+            axis,
+            parent_clips: need_clip,
+            inner_clean: base_clean,
+        };
+        const ok: bool = paint_children(d, l, t, g, pass, sc);
+        contained = ok && (need_clip || inner_in_rect);
+    } else if kind == slab.NodeKind.Overlay {
+        const pass: ChildPaintPass = ChildPaintPass {
+            parent_idx: ixu,
+            ox,
+            oy,
+            bg: eff_bg,
+            depth,
+            in_selected: false,
+            axis: PaintAxis.Col,
+            parent_clips: true,
+            inner_clean: base_clean,
+        };
+        const _ok: bool = paint_children(d, l, t, g, pass, sc);
+    } else {
+        // Spacer | Canvas: nothing to paint.
+    }
+    if need_clip {
+        g.pop_clip();
+    }
+    return contained;
+}

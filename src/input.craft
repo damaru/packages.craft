@@ -1,0 +1,1257 @@
+// input.craft — Phase-10 grapheme-aware text input (task P10.1).
+//
+// Port of the upstream tui/input (806 lines): a committed UTF-8 text
+// buffer on top of the ported `ui.doc.Document` (packages/doc), a caret that is
+// always a document byte offset, a revision-synchronized text mirror so a frame
+// never rebuilds unchanged text, the caret / word / line / vertical movement
+// rules (with a remembered goal column so up/down keeps its cell column), the
+// kill / undo / redo chords, the viewport scroll follower, and the two `View`
+// builders (`text_input`, `text_input_themed`) that turn the state into an
+// `Input` leaf through the P8.3 `leaves.input_box` emitter.
+//
+// The public API mirrors Upstream's names and semantics; the deviations (in-place
+// `with_*`, owned text returns, the whole-cluster caret width, and the
+// free-function builders) are recorded in examples/tui/PORT-PLAN.md, P10.1.
+
+use color = include(../tokens/src/cell_bits.craft);
+use contract = include(../doc/src/contract.craft);
+use derive = include(std/derive.craft);
+use doc = include(../doc/src/doc.craft);
+use keys = include(../tokens/src/keys.craft);
+use leaf = include(./leaves.craft);
+use meas = include(../tokens/src/measure.craft);
+use met = include(./engine/metrics.craft);
+use nid = include(./id.craft);
+use packed = include(./engine/packed.craft);
+use san = include(../terminal/src/sanitize.craft);
+use sty = include(./style.craft);
+use text = include(std/str.craft);
+use view = include(./view.craft);
+
+// Upstream reads `terminal.KEY_PRESS` / `terminal.KEY_RELEASE`; in this port those
+// constants live in the P6.1 escape decoder (KEY_PRESS = 1, KEY_RELEASE = 3).
+const KIND_PRESS: u8 = 1;
+const KIND_RELEASE: u8 = 3;
+
+// `KEY_MOD_MASK & ~(SHIFT | ALT)` and `KEY_MOD_MASK & ~(ALT | CTRL)`, spelled
+// out so the enter and arrow modifier gates read the same as Upstream's.
+const ENTER_MOD_MASK: u8 = 0x3c;
+const ARROW_MOD_MASK: u8 = 0x39;
+
+// ---- key events and outcomes ----------------------------------------------------------
+
+/// Decoded terminal key event passed to `TextInputState.handle_key`. The field
+/// names and encodings match the P6 `Event.Key` payload (`code`, `mods`,
+/// `kind`), so a decoded event's fields copy straight across.
+pub struct KeyEvent {
+    pub code: u32,
+    pub mods: u8,
+    pub kind: u8,
+}
+derive.derive_eq(KeyEvent);
+
+/// A press of `code` with no modifiers — Upstream's `KeyEvent { code, .. }` default.
+pub fn KeyEvent.new(code: u32) -> KeyEvent {
+    return KeyEvent { code: code, mods: 0, kind: KIND_PRESS };
+}
+
+/// A key event with explicit modifiers and press/release kind.
+pub fn KeyEvent.key(code: u32, mods: u8, kind: u8) -> KeyEvent {
+    return KeyEvent { code: code, mods: mods, kind: kind };
+}
+
+/// Outcome of handling one terminal key event on a `TextInputState`.
+pub enum InputAction {
+    /// The key was consumed without changing the text.
+    None,
+    /// The document changed.
+    Changed,
+    /// Enter on a single-line input: the value is complete.
+    Submit,
+    /// Escape (or the app's cancel chord).
+    Cancel,
+}
+
+/// Direction of a committed document edit.
+pub enum EditKind {
+    Replace,
+    Undo,
+    Redo,
+}
+
+/// One committed edit: its kind plus the exact byte delta `ui.doc` recorded.
+pub struct InputEdit {
+    pub kind: EditKind,
+    pub delta: contract.EditDelta,
+}
+derive.derive_eq(InputEdit);
+
+// ---- the editable state --------------------------------------------------------------------
+
+/// Editable text input state: a committed UTF-8 document, the caret byte offset,
+/// the multi-line flag, the viewport scroll offsets, and the revision-synchronized
+/// text cache that keeps frame rendering allocation-free on unchanged text.
+///
+/// The fields are module-private (Upstream's are `priv` too) and reached through the
+/// accessors below; Craft has no field defaults, so the constructors spell every
+/// field out.
+pub struct TextInputState {
+    doc: doc.Document,
+    caret_pos: u64,
+    multiline_mode: bool,
+    scroll_x: u32,
+    scroll_y: u32,
+    last_view_w: u16,
+    last_view_h: u16,
+    cache: text.String,
+    cache_rev: u64,
+    cache_valid: bool,
+    width_method: meas.WidthMethod,
+    goal_col: Option(u64),
+    last_edit: Option(InputEdit),
+    history_limit: contract.HistoryLimit,
+}
+
+/// Creates an empty single-line input with the default `ui.doc` history limit.
+pub fn TextInputState.single_line() -> TextInputState {
+    return input_state_new(false, contract.HistoryLimit.new());
+}
+
+/// Creates an empty multi-line input with the default `ui.doc` history limit.
+pub fn TextInputState.multiline() -> TextInputState {
+    return input_state_new(true, contract.HistoryLimit.new());
+}
+
+fn input_state_new(multiline: bool, limit: contract.HistoryLimit) -> TextInputState {
+    return TextInputState {
+        doc: doc.Document.new(text.String.new(), limit),
+        caret_pos: 0,
+        multiline_mode: multiline,
+        scroll_x: 0,
+        scroll_y: 0,
+        last_view_w: 0,
+        last_view_h: 0,
+        cache: text.String.new(),
+        cache_rev: 0,
+        cache_valid: false,
+        width_method: meas.WidthMethod.Unicode,
+        goal_col: Option.None,
+        last_edit: Option.None,
+        history_limit: limit,
+    };
+}
+
+/// Sets the grapheme width method used for caret column, vertical movement and
+/// scroll calculations. Changing the method drops the remembered goal column.
+pub fn TextInputState.set_width_method(self: ^TextInputState, method: meas.WidthMethod) {
+    if self.width_method != method {
+        self.width_method = method;
+        self.goal_col = Option.None;
+    }
+}
+
+/// The grapheme width method currently in force.
+pub fn TextInputState.width_method_of(self: ref(TextInputState)) -> meas.WidthMethod {
+    return self.width_method;
+}
+
+/// Returns `self` with a custom `ui.doc` history limit, resetting the retained
+/// undo/redo history and the revision to 0 while keeping the current text and
+/// caret.
+///
+/// DEVIATION: Upstream's `with_history_limit` took the state by value and returned
+/// the moved-out copy. A Craft struct that owns heap buffers cannot round-trip by
+/// value (a passed `text.String` transfers its buffer), so this — like
+/// `set_history_limit` — mutates in place.
+pub fn TextInputState.with_history_limit(self: ^TextInputState, limit: contract.HistoryLimit) {
+    self.set_history_limit(limit);
+}
+
+/// Updates the `ui.doc` history limit (preserved across `set_text` and `clear`),
+/// resetting the retained undo/redo history and the revision to 0 while keeping
+/// the current text and caret.
+pub fn TextInputState.set_history_limit(self: ^TextInputState, limit: contract.HistoryLimit) {
+    const pos: u64 = self.caret_pos;
+    self.history_limit = limit;
+    self.doc = doc.Document.new(self.doc.to_str(), limit);
+    self.caret_pos = pos;
+    self.cache_valid = false;
+    self.last_edit = Option.None;
+}
+
+// ---- text normalization --------------------------------------------------------------------
+
+fn has_newline(s: str) -> bool {
+    const n: u64 = s.len as u64;
+    var i: u64 = 0;
+    while i < n {
+        const c: u8 = s[i as usize];
+        if c == 10 || c == 13 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Applies the single-line newline policy (matching `terminal.push_sanitized`:
+/// drop CR, map LF to a space).
+fn normalize_single_line(s: str) -> text.String {
+    const n: u64 = s.len as u64;
+    var out: text.String = text.String.with_capacity(s.len);
+    var i: u64 = 0;
+    while i < n {
+        var hit: u64 = i;
+        while hit < n && s[hit as usize] != 13 && s[hit as usize] != 10 {
+            hit = hit + 1;
+        }
+        if hit > i {
+            out.push_str(s[i as usize..hit as usize]);
+        }
+        if hit >= n {
+            break;
+        }
+        if s[hit as usize] == 10 {
+            out.push_str(" ");
+        }
+        i = hit + 1;
+    }
+    return out;
+}
+
+/// Normalizes CRLF and bare CR line breaks to LF for multi-line pastes, before
+/// sanitization.
+fn normalize_multiline_cr(s: str) -> text.String {
+    const n: u64 = s.len as u64;
+    var out: text.String = text.String.with_capacity(s.len);
+    var i: u64 = 0;
+    while i < n {
+        var hit: u64 = i;
+        while hit < n && s[hit as usize] != 13 {
+            hit = hit + 1;
+        }
+        if hit > i {
+            out.push_str(s[i as usize..hit as usize]);
+        }
+        if hit >= n {
+            break;
+        }
+        out.push_str("\n");
+        if hit + 1 < n && s[(hit + 1) as usize] == 10 {
+            i = hit + 2;
+        } else {
+            i = hit + 1;
+        }
+    }
+    return out;
+}
+
+// ---- small numeric and byte helpers -------------------------------------------------------
+
+fn u64_min(a: u64, b: u64) -> u64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+fn u64_max(a: u64, b: u64) -> u64 {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+fn is_cont_byte(b: u8) -> bool {
+    return (b & 192) == 128;
+}
+
+/// Saturates a `u64` to `u32`.
+/// `pub` for the same reason as `sync_scroll_at` (reached from generic bodies).
+pub fn saturate_u32(v: u64) -> u32 {
+    if v > 4294967295 {
+        return 4294967295;
+    }
+    return v as u32;
+}
+
+/// Clamps `at` into `t` and floors it to a scalar boundary.
+fn clamp_offset(t: str, at: u64) -> u64 {
+    const n: u64 = t.len as u64;
+    if at >= n {
+        return n;
+    }
+    var i: u64 = at;
+    while i > 0 && is_cont_byte(t[i as usize]) {
+        i = i - 1;
+    }
+    return i;
+}
+
+/// Number of `\n` bytes in `t[..to]` (Upstream: `std.bytes.count_byte`).
+fn count_newlines_to(t: str, to: u64) -> u64 {
+    const lim: u64 = if to > (t.len as u64) { t.len as u64 } else { to };
+    var count: u64 = 0;
+    var i: u64 = 0;
+    while i < lim {
+        if t[i as usize] == 10 {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+/// Index of the last `\n` before `to`, or `None` when there is none.
+fn rfind_newline(t: str, to: u64) -> Option(u64) {
+    const lim: u64 = if to > (t.len as u64) { t.len as u64 } else { to };
+    var i: u64 = lim;
+    while i > 0 {
+        i = i - 1;
+        if t[i as usize] == 10 {
+            return Option.Some(i);
+        }
+    }
+    return Option.None;
+}
+
+// ---- cache and caret ----------------------------------------------------------------------
+
+/// Refreshes `s.cache` from the document only when the revision or the validity
+/// changed. This is the cached mirror: every read path goes through it, so a
+/// frame over an unchanged document copies no text.
+fn sync_cache(s: ^TextInputState) {
+    const rev: u64 = s.doc.rev_of();
+    if !s.cache_valid || s.cache_rev != rev {
+        s.cache.clear();
+        s.doc.push_text(^s.cache);
+        s.cache_rev = rev;
+        s.cache_valid = true;
+    }
+}
+
+/// Refreshes `s.cache` and returns `s.caret_pos` clamped to a scalar boundary.
+fn sync_caret(s: ^TextInputState) -> u64 {
+    sync_cache(s);
+    return clamp_offset(s.cache.as_str(), s.caret_pos);
+}
+
+/// Converts an operation result to `Changed` or `None`.
+fn input_action(ok: bool) -> InputAction {
+    if ok {
+        return InputAction.Changed;
+    }
+    return InputAction.None;
+}
+
+/// Applies `edit` at the current revision, refreshes `s.cache`, and moves the
+/// caret to the end of the spliced range.
+fn apply_input_edit(s: ^TextInputState, kind: EditKind, edit: contract.Edit) -> bool {
+    s.last_edit = Option.None;
+    const rev: u64 = s.doc.rev_of();
+    const applied: Option(contract.EditDelta) = s.doc.apply(rev, edit);
+    match applied {
+        Some(delta) => {
+            s.cache_valid = false;
+            sync_cache(s);
+            const end: u64 = delta.at + delta.inserted_len;
+            s.caret_pos = doc.boundary(s.cache.as_str(), end, contract.Edge.After);
+            s.goal_col = Option.None;
+            s.last_edit = Option.Some(InputEdit { kind: kind, delta: delta });
+            return true;
+        },
+        None => {
+            return false;
+        },
+    }
+}
+
+/// Applies a replacement over `start..end`, then moves the caret to the end.
+fn input_replace(s: ^TextInputState, start: u64, end: u64, t: str) -> bool {
+    const sel: contract.Selection = contract.Selection { anchor: start, caret: end };
+    var stored: text.String = text.String.new();
+    if !s.multiline_mode && has_newline(t) {
+        stored = normalize_single_line(t);
+    } else {
+        stored = text.String.from_str(t);
+    }
+    return apply_input_edit(s, EditKind.Replace, contract.Edit.Replace(sel, stored));
+}
+
+/// Applies undo or redo and moves the caret to the replayed splice end.
+fn step_history(s: ^TextInputState, redo: bool) -> bool {
+    if redo {
+        return apply_input_edit(s, EditKind.Redo, contract.Edit.Redo);
+    }
+    return apply_input_edit(s, EditKind.Undo, contract.Edit.Undo);
+}
+
+// ---- word and class predicates ------------------------------------------------------------
+
+/// Matches a Ctrl+letter chord by typed scalar, uppercase, or C0 fallback byte.
+fn ctrl_key_matches(code: u32, letter: u32) -> bool {
+    const want: u32 = met.lower_ascii(letter);
+    if met.lower_ascii(code) == want {
+        return true;
+    }
+    if code >= 97 && code <= 122 && code == letter - 96 {
+        return true;
+    }
+    return false;
+}
+
+/// Whitespace scalar predicate (ASCII plus the common Unicode breaks).
+fn is_space_cp(c: u32) -> bool {
+    if c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 {
+        return true;
+    }
+    if c == 0x85 || c == 0xa0 || c == 0x1680 {
+        return true;
+    }
+    if c >= 0x2000 && c <= 0x200a {
+        return true;
+    }
+    return c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000;
+}
+
+/// Word scalar predicate: ASCII alphanumerics and underscore, plus non-space,
+/// non-symbol Unicode.
+fn is_word_cp(c: u32) -> bool {
+    if c >= 97 && c <= 122 {
+        return true;
+    }
+    if c >= 65 && c <= 90 {
+        return true;
+    }
+    if c >= 48 && c <= 57 {
+        return true;
+    }
+    if c == 95 {
+        return true;
+    }
+    if c < 128 {
+        return false;
+    }
+    if is_space_cp(c) {
+        return false;
+    }
+    if (c >= 0x2000 && c <= 0x206f) || (c >= 0x2190 && c <= 0x2bff) {
+        return false;
+    }
+    if (c >= 0x3000 && c <= 0x303f) || (c >= 0x1f000 && c <= 0x1faff) {
+        return false;
+    }
+    return true;
+}
+
+/// Character class at a scalar boundary: 1 space, 2 word, 3 symbol, 0 end.
+fn char_class_at(t: str, at: u64) -> u8 {
+    if at >= (t.len as u64) {
+        return 0;
+    }
+    const c: u32 = meas.decode_char_bounded(t, at, t.len as u64).0;
+    if is_space_cp(c) {
+        return 1;
+    }
+    if is_word_cp(c) {
+        return 2;
+    }
+    return 3;
+}
+
+/// Start of the word before `at` (skips trailing spaces first).
+fn prev_word(t: str, at: u64) -> u64 {
+    var p: u64 = clamp_offset(t, at);
+    while p > 0 {
+        const q: u64 = doc.prev_grapheme(t, p);
+        if char_class_at(t, q) != 1 {
+            break;
+        }
+        p = q;
+    }
+    if p == 0 {
+        return 0;
+    }
+    const cls: u8 = char_class_at(t, doc.prev_grapheme(t, p));
+    while p > 0 {
+        const q: u64 = doc.prev_grapheme(t, p);
+        if char_class_at(t, q) != cls {
+            break;
+        }
+        p = q;
+    }
+    return p;
+}
+
+/// End of the word after `at` (skips leading spaces first).
+fn next_word(t: str, at: u64) -> u64 {
+    const n: u64 = t.len as u64;
+    var p: u64 = clamp_offset(t, at);
+    while p < n {
+        if char_class_at(t, p) != 1 {
+            break;
+        }
+        p = doc.next_grapheme(t, p);
+    }
+    if p >= n {
+        return n;
+    }
+    const cls: u8 = char_class_at(t, p);
+    while p < n {
+        if char_class_at(t, p) != cls {
+            break;
+        }
+        p = doc.next_grapheme(t, p);
+    }
+    return p;
+}
+
+// ---- line geometry -------------------------------------------------------------------------
+
+/// Byte offset of the first byte on the line containing `at`.
+fn input_line_start(t: str, at: u64) -> u64 {
+    const hit: Option(u64) = rfind_newline(t, u64_min(at, t.len as u64));
+    match hit {
+        Some(idx) => {
+            return idx + 1;
+        },
+        None => {
+            return 0;
+        },
+    }
+}
+
+/// Returns `(content_end, newline_pos)` for the line containing `at`; the
+/// content end excludes the CR of a CRLF pair.
+fn input_line_bounds(t: str, at: u64) -> (u64, u64) {
+    return met.line_bounds(t, input_line_start(t, at), t.len as u64);
+}
+
+/// Maps a terminal cell column inside `start..end` to the nearest grapheme
+/// boundary.
+fn col_to_offset(t: str, start: u64, end: u64, target_col: u64, wm: meas.WidthMethod) -> u64 {
+    var pos: u64 = start;
+    var col: u64 = 0;
+    while pos < end {
+        if col >= target_col {
+            break;
+        }
+        const next: u64 = doc.next_grapheme(t, pos);
+        const stop: u64 = if next > end { end } else { next };
+        const w: u64 = meas.cluster_width_with(t, pos, stop, wm);
+        if col + w > target_col {
+            break;
+        }
+        col = col + w;
+        pos = stop;
+    }
+    return pos;
+}
+
+/// Computes the wide logical `(col, row)` in terminal cells for the byte offset
+/// `caret` within `text`.
+fn caret_coords(t: str, caret: u64, wm: meas.WidthMethod) -> (u64, u64) {
+    const p: u64 = clamp_offset(t, caret);
+    const row: u64 = count_newlines_to(t, p);
+    const line_start: u64 = if row == 0 { 0 } else { input_line_start(t, p) };
+    const col: u64 = meas.str_width_range_with(t, line_start, p, wm, 0);
+    return (col, row);
+}
+
+// ---- caret movement --------------------------------------------------------------------------
+
+/// Moves the caret left by one grapheme or word step.
+fn move_left(s: ^TextInputState, word: bool) {
+    const p: u64 = sync_caret(s);
+    if word {
+        s.caret_pos = prev_word(s.cache.as_str(), p);
+    } else if p == 0 {
+        s.caret_pos = 0;
+    } else {
+        s.caret_pos = doc.prev_grapheme(s.cache.as_str(), p);
+    }
+    s.goal_col = Option.None;
+}
+
+/// Moves the caret right by one grapheme or word step.
+fn move_right(s: ^TextInputState, word: bool) {
+    const p: u64 = sync_caret(s);
+    const n: u64 = s.cache.len() as u64;
+    if word {
+        s.caret_pos = next_word(s.cache.as_str(), p);
+    } else if p >= n {
+        s.caret_pos = n;
+    } else {
+        s.caret_pos = doc.next_grapheme(s.cache.as_str(), p);
+    }
+    s.goal_col = Option.None;
+}
+
+/// Moves the caret to the start of the current line (or of the document in
+/// single-line mode).
+fn move_home(s: ^TextInputState) {
+    const p: u64 = sync_caret(s);
+    if s.multiline_mode {
+        s.caret_pos = input_line_start(s.cache.as_str(), p);
+    } else {
+        s.caret_pos = 0;
+    }
+    s.goal_col = Option.None;
+}
+
+/// Moves the caret to the end of the current line content (before a CRLF or LF),
+/// or to the document end in single-line mode.
+fn move_end(s: ^TextInputState) {
+    const p: u64 = sync_caret(s);
+    if s.multiline_mode {
+        const lb: (u64, u64) = input_line_bounds(s.cache.as_str(), p);
+        s.caret_pos = lb.0;
+    } else {
+        s.caret_pos = s.cache.len() as u64;
+    }
+    s.goal_col = Option.None;
+}
+
+/// Moves the caret to the previous or next line while preserving the cell column
+/// and the CRLF boundaries.
+fn move_vertical(s: ^TextInputState, up: bool) -> bool {
+    const p: u64 = sync_caret(s);
+    const start: u64 = input_line_start(s.cache.as_str(), p);
+    const nl: u64 = met.line_bounds(s.cache.as_str(), start, s.cache.len() as u64).1;
+    if up && start == 0 {
+        return false;
+    }
+    if !up && nl >= (s.cache.len() as u64) {
+        return false;
+    }
+    var col: u64 = 0;
+    match s.goal_col {
+        Some(c) => {
+            col = c;
+        },
+        None => {
+            col = meas.str_width_range_with(s.cache.as_str(), start, p, s.width_method, 0);
+        },
+    }
+    const target_start: u64 = if up {
+        input_line_start(s.cache.as_str(), start - 1)
+    } else {
+        nl + 1
+    };
+    const tb: (u64, u64) = met.line_bounds(s.cache.as_str(), target_start, s.cache.len() as u64);
+    s.caret_pos = col_to_offset(s.cache.as_str(), target_start, tb.0, col, s.width_method);
+    s.goal_col = Option.Some(col);
+    return true;
+}
+
+/// Deletes the grapheme cluster before the caret.
+fn backspace(s: ^TextInputState) -> bool {
+    const p: u64 = sync_caret(s);
+    if p == 0 {
+        s.last_edit = Option.None;
+        return false;
+    }
+    const q: u64 = doc.prev_grapheme(s.cache.as_str(), p);
+    return input_replace(s, q, p, "");
+}
+
+/// Deletes the grapheme cluster after the caret.
+fn delete_forward(s: ^TextInputState) -> bool {
+    const p: u64 = sync_caret(s);
+    if p >= (s.cache.len() as u64) {
+        return input_replace(s, p, p, "");
+    }
+    const q: u64 = doc.next_grapheme(s.cache.as_str(), p);
+    return input_replace(s, p, q, "");
+}
+
+/// Kills from the caret to the end of the line content (preserving the CRLF/LF),
+/// or deletes the whole line terminator when already at the content end.
+fn kill_to_end(s: ^TextInputState) -> bool {
+    const p: u64 = sync_caret(s);
+    const lb: (u64, u64) = input_line_bounds(s.cache.as_str(), p);
+    const ce: u64 = lb.0;
+    const nl: u64 = lb.1;
+    var end: u64 = ce;
+    if p < ce {
+        end = ce;
+    } else if nl < (s.cache.len() as u64) {
+        end = nl + 1;
+    }
+    if end <= p {
+        s.last_edit = Option.None;
+        return false;
+    }
+    return input_replace(s, p, end, "");
+}
+
+/// Kills from the start of the current line to the caret.
+fn kill_to_start(s: ^TextInputState) -> bool {
+    const p: u64 = sync_caret(s);
+    const start: u64 = input_line_start(s.cache.as_str(), p);
+    if start >= p {
+        s.last_edit = Option.None;
+        return false;
+    }
+    return input_replace(s, start, p, "");
+}
+
+/// Deletes the previous word before the caret.
+fn kill_word(s: ^TextInputState) -> bool {
+    const p: u64 = sync_caret(s);
+    const target: u64 = prev_word(s.cache.as_str(), p);
+    if target >= p {
+        s.last_edit = Option.None;
+        return false;
+    }
+    return input_replace(s, target, p, "");
+}
+
+// ---- committed-document API ------------------------------------------------------------------
+
+/// Replaces the whole document and resets the caret, the scroll offsets, the
+/// undo/redo history and any pending edit delta. A single-line input folds
+/// line breaks through the newline policy.
+///
+/// DEVIATION: Upstream takes the text by value (a growable `str`); this port borrows
+/// it as a `str` and copies into the document, so the caller keeps its buffer.
+pub fn TextInputState.set_text(self: ^TextInputState, t: str) {
+    var stored: text.String = text.String.from_str(t);
+    if !self.multiline_mode && has_newline(t) {
+        stored = normalize_single_line(t);
+    }
+    self.doc = doc.Document.new(stored, self.history_limit);
+    self.caret_pos = self.doc.len();
+    self.goal_col = Option.None;
+    self.scroll_x = 0;
+    self.scroll_y = 0;
+    self.cache_valid = false;
+    self.last_edit = Option.None;
+}
+
+/// Returns `self` seeded with `t`, placing the caret at the end and resetting the
+/// scroll offsets, the undo/redo history, the revision and any pending edit delta
+/// while preserving the single/multi-line mode, the `width_method` and the
+/// `history_limit`.
+///
+/// DEVIATION: Upstream's functional `with_text(move s, text) -> TextInputState`
+/// becomes an in-place call, because a by-value round trip would move the
+/// document's heap buffers out of the caller's copy.
+pub fn TextInputState.with_text(self: ^TextInputState, t: str) {
+    self.set_text(t);
+}
+
+/// Current committed document revision (0 for the initial text, incremented on
+/// every edit).
+pub fn TextInputState.rev(self: ref(TextInputState)) -> u64 {
+    return self.doc.rev_of();
+}
+
+/// Number of undo entries currently retained by the underlying document.
+pub fn TextInputState.undo_len(self: ref(TextInputState)) -> u64 {
+    return self.doc.undo_len();
+}
+
+/// Number of redo entries currently retained by the underlying document.
+pub fn TextInputState.redo_len(self: ref(TextInputState)) -> u64 {
+    return self.doc.redo_len();
+}
+
+/// Consumes and returns the most recent committed edit since the last call,
+/// `set_text`, or edit attempt.
+pub fn TextInputState.take_last_edit(self: ^TextInputState) -> Option(InputEdit) {
+    const ev: Option(InputEdit) = self.last_edit;
+    self.last_edit = Option.None;
+    return ev;
+}
+
+/// Replaces byte range `start..end` (snapped to grapheme clusters by the
+/// document) as one undoable edit.
+pub fn TextInputState.replace_range(self: ^TextInputState, start: u64, end: u64, s: str) -> bool {
+    return input_replace(self, start, end, s);
+}
+
+/// A cloned copy of the committed document text.
+pub fn TextInputState.text(self: ref(TextInputState)) -> text.String {
+    return self.doc.to_str();
+}
+
+/// Whether the document has no bytes.
+pub fn TextInputState.is_empty(self: ref(TextInputState)) -> bool {
+    return self.doc.len() == 0;
+}
+
+/// Number of newline-delimited lines in the document (at least 1), without cloning.
+pub fn TextInputState.line_count(self: ref(TextInputState)) -> u64 {
+    return self.doc.line_count();
+}
+
+/// Current caret byte offset in the document.
+pub fn TextInputState.caret(self: ref(TextInputState)) -> u64 {
+    return self.caret_pos;
+}
+
+/// Whether this input accepts line breaks.
+pub fn TextInputState.is_multiline(self: ref(TextInputState)) -> bool {
+    return self.multiline_mode;
+}
+
+/// Clears the input and resets the caret to zero.
+pub fn TextInputState.clear(self: ^TextInputState) {
+    self.set_text("");
+}
+
+/// Inserts `t` at the caret and returns whether the document changed.
+pub fn TextInputState.insert(self: ^TextInputState, t: str) -> bool {
+    const p: u64 = self.caret_pos;
+    return input_replace(self, p, p, t);
+}
+
+/// Sanitizes untrusted clipboard text and inserts it in one document edit.
+/// Multi-line inputs normalize CR and CRLF line breaks to LF first.
+pub fn TextInputState.paste(self: ^TextInputState, raw: str) -> bool {
+    if !san.has_term_hazard(raw) {
+        return self.insert(raw);
+    }
+    var clean: text.String = text.String.with_capacity(raw.len);
+    if self.multiline_mode && raw_has_cr(raw) {
+        const norm: text.String = normalize_multiline_cr(raw);
+        san.push_sanitized(^clean, norm.as_str(), true);
+    } else {
+        san.push_sanitized(^clean, raw, self.multiline_mode);
+    }
+    return self.insert(clean.as_str());
+}
+
+fn raw_has_cr(s: str) -> bool {
+    const n: u64 = s.len as u64;
+    var i: u64 = 0;
+    while i < n {
+        if s[i as usize] == 13 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Returns the caret position as a wide logical `(col, row)` in terminal cells.
+pub fn TextInputState.cursor_coords(self: ^TextInputState) -> (u64, u64) {
+    sync_cache(self);
+    return caret_coords(self.cache.as_str(), self.caret_pos, self.width_method);
+}
+
+// ---- key handling ----------------------------------------------------------------------------
+
+/// Handles one decoded terminal key event (`press`, `repeat`, or `release`).
+pub fn TextInputState.handle_key(self: ^TextInputState, key: KeyEvent) -> InputAction {
+    const code: u32 = key.code;
+    const mods: u8 = key.mods;
+    if key.kind == KIND_RELEASE {
+        return InputAction.None;
+    }
+    if code == keys.KEY_ESCAPE {
+        if (mods & packed.KEY_MOD_MASK) != 0 {
+            return InputAction.None;
+        }
+        return InputAction.Cancel;
+    }
+    // Note: the P6 decoder normalizes a legacy LF (0x0A) to `KEY_ENTER` with
+    // `mods == 0`, so only a direct numeric 10 (here) and a decoded Kitty
+    // Ctrl-J (below) tell the two apart.
+    const extra_mods: u8 = packed.KEY_EXTRA_MODS;
+    if code == 10 {
+        if (mods & (keys.MOD_SHIFT | extra_mods)) != 0 {
+            return InputAction.None;
+        }
+        if (mods & keys.MOD_CTRL) != 0 {
+            if self.multiline_mode {
+                return input_action(self.insert("\n"));
+            }
+            return InputAction.None;
+        }
+        if !self.multiline_mode {
+            return InputAction.Submit;
+        }
+        return input_action(self.insert("\n"));
+    }
+    if code == keys.KEY_ENTER {
+        if (mods & ENTER_MOD_MASK) != 0 {
+            return InputAction.None;
+        }
+        if !self.multiline_mode {
+            return InputAction.Submit;
+        }
+        if (mods & (keys.MOD_SHIFT | keys.MOD_ALT)) != 0 {
+            return input_action(self.insert("\n"));
+        }
+        return InputAction.Submit;
+    }
+    const ctrl: bool = (mods & keys.MOD_CTRL) != 0;
+    if ctrl && (mods & packed.KEY_EXTRA_MODS) == 0 {
+        const shift: bool = (mods & keys.MOD_SHIFT) != 0;
+        if ctrl_key_matches(code, 122) {
+            return input_action(step_history(self, shift));
+        }
+        if !shift {
+            if ctrl_key_matches(code, 106) {
+                if self.multiline_mode {
+                    return input_action(self.insert("\n"));
+                }
+                return InputAction.None;
+            }
+            if ctrl_key_matches(code, 97) {
+                move_home(self);
+                return InputAction.None;
+            }
+            if ctrl_key_matches(code, 101) {
+                move_end(self);
+                return InputAction.None;
+            }
+            if ctrl_key_matches(code, 107) {
+                return input_action(kill_to_end(self));
+            }
+            if ctrl_key_matches(code, 117) {
+                return input_action(kill_to_start(self));
+            }
+            if ctrl_key_matches(code, 119) {
+                return input_action(kill_word(self));
+            }
+            if ctrl_key_matches(code, 121) {
+                return input_action(step_history(self, true));
+            }
+        }
+    }
+    const word_mods: u8 = keys.MOD_ALT | keys.MOD_CTRL;
+    if code == keys.KEY_LEFT || code == keys.KEY_RIGHT {
+        if (mods & ARROW_MOD_MASK) == 0 {
+            const word_step: bool = (mods & word_mods) != 0;
+            if code == keys.KEY_LEFT {
+                move_left(self, word_step);
+            } else {
+                move_right(self, word_step);
+            }
+        }
+        return InputAction.None;
+    }
+    const plain: bool = (mods & packed.KEY_MOD_MASK) == 0;
+    if code == keys.KEY_UP || code == keys.KEY_DOWN {
+        if plain && self.multiline_mode {
+            move_vertical(self, code == keys.KEY_UP);
+        }
+        return InputAction.None;
+    }
+    if code == keys.KEY_HOME || code == keys.KEY_END {
+        if plain {
+            if code == keys.KEY_HOME {
+                move_home(self);
+            } else {
+                move_end(self);
+            }
+        }
+        return InputAction.None;
+    }
+    if code == keys.KEY_BACKSPACE {
+        if plain {
+            return input_action(backspace(self));
+        }
+        return InputAction.None;
+    }
+    if code == keys.KEY_DELETE {
+        if plain {
+            return input_action(delete_forward(self));
+        }
+        return InputAction.None;
+    }
+    if code >= 32
+        && code != 127
+        && code <= 0x10ffff
+        && !(code >= 0x80 && code <= 0x9f)
+        && !(code >= 0xd800 && code <= 0xdfff)
+        && !(code >= 0xe000 && code <= 0xf8ff)
+        && !san.is_term_hazard(code)
+        // Reject every non-shift, non-lock Kitty modifier bit (Hyper = 16, Meta = 32).
+        && (mods & (keys.MOD_CTRL | packed.KEY_EXTRA_MODS)) == 0
+    {
+        var ch: text.String = text.String.new();
+        ch.push_char(code as char);
+        return input_action(self.insert(ch.as_str()));
+    }
+    return InputAction.None;
+}
+
+// ---- scrolling --------------------------------------------------------------------------------
+
+/// Adjusts `scroll_x` / `scroll_y` so the caret stays inside a `view_w` by
+/// `view_h` cell viewport, following the caret with as little motion as possible.
+/// `pub` (the P3.4/P8.1 precedent): the generic `text_input` builder below calls
+/// it, and Craft gives a generic instantiation the caller's unit, so a
+/// unit-private helper reached from a generic body will not link.
+pub fn sync_scroll_at(self: ^TextInputState, view_w: u16, view_h: u16, x: u64, y: u64) {
+    const p: u64 = sync_caret(self);
+    self.last_view_w = view_w;
+    self.last_view_h = view_h;
+    const w: u64 = if view_w == 0 { 1 } else { view_w as u64 };
+    const h: u64 = if view_h == 0 { 1 } else { view_h as u64 };
+    const ls: u64 = input_line_start(self.cache.as_str(), p);
+    const lb: (u64, u64) = met.line_bounds(self.cache.as_str(), ls, self.cache.len() as u64);
+    const ce: u64 = lb.0;
+    // Upstream parks the caret cluster width behind `terminal.next_cluster_piece`;
+    // that piece splitter is not ported (P2.2 fixes cluster segmentation to
+    // `Unicode`), so the width comes straight from the cluster bound instead.
+    var caret_w: u64 = 1;
+    if p < ce {
+        const follow: u64 = meas.cluster_width_with(self.cache.as_str(), p, ce, self.width_method);
+        caret_w = u64_max(1, u64_min(follow, w));
+    }
+    const sx: u64 = self.scroll_x as u64;
+    const sy: u64 = self.scroll_y as u64;
+    const right_span: u64 = w - caret_w;
+    var nx0: u64 = sx;
+    if x < sx {
+        nx0 = x;
+    } else if x - sx > right_span {
+        nx0 = x - right_span;
+    }
+    var ny0: u64 = sy;
+    if y < sy {
+        ny0 = y;
+    } else if y >= sy + h {
+        ny0 = y - h + 1;
+    }
+    var line_cols0: u64 = x;
+    if p < ce {
+        line_cols0 = meas.str_width_range_with(self.cache.as_str(), ls, ce, self.width_method, 0);
+    }
+    const line_cols: u64 = if line_cols0 > x { line_cols0 } else { x };
+    const max_sx: u64 = if line_cols + 1 > w { line_cols + 1 - w } else { 0 };
+    const nx: u64 = if nx0 > max_sx { max_sx } else { nx0 };
+    const doc_lines: u64 = self.line_count();
+    const num_lines: u64 = if doc_lines > y + 1 { doc_lines } else { y + 1 };
+    const max_sy: u64 = if num_lines > h { num_lines - h } else { 0 };
+    const ny: u64 = if ny0 > max_sy { max_sy } else { ny0 };
+    self.scroll_x = saturate_u32(nx);
+    self.scroll_y = saturate_u32(ny);
+}
+
+/// Adjusts `scroll_x` / `scroll_y` so the caret stays inside a `view_w` by
+/// `view_h` cell viewport.
+pub fn TextInputState.sync_scroll(self: ^TextInputState, view_w: u16, view_h: u16) {
+    const cc: (u64, u64) = self.cursor_coords();
+    sync_scroll_at(self, view_w, view_h, cc.0, cc.1);
+}
+
+/// Sets the width `method` and adjusts `scroll_x` / `scroll_y` so the caret stays
+/// inside `view_w` by `view_h` cells.
+pub fn TextInputState.sync_scroll_with(
+    self: ^TextInputState,
+    view_w: u16,
+    view_h: u16,
+    method: meas.WidthMethod,
+) {
+    self.set_width_method(method);
+    self.sync_scroll(view_w, view_h)
+}
+
+/// Current horizontal scroll offset in cells (read by the builder and the tests).
+pub fn TextInputState.scroll_offset_x(self: ref(TextInputState)) -> u32 {
+    return self.scroll_x;
+}
+
+/// Current vertical scroll offset in lines (the builder and the tests read it).
+pub fn TextInputState.scroll_offset_y(self: ref(TextInputState)) -> u32 {
+    return self.scroll_y;
+}
+
+// ---- options and the `View.input_box` builders ------------------------------------------------
+
+/// Flat visual and sizing options for `text_input` / `text_input_themed`.
+pub struct TextInputOptions {
+    pub foreground: color.PackedColor,
+    pub background: color.PackedColor,
+    pub border_color: color.PackedColor,
+    pub placeholder_color: color.PackedColor,
+    pub padding: sty.Insets,
+    pub width: sty.Sizing,
+    pub height: sty.Sizing,
+    pub attributes: u16,
+    pub border: sty.Border,
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub reverse: bool,
+    pub strike: bool,
+    pub disabled: bool,
+}
+
+/// Default options: default ink, fill width, hug height, no border, no emphasis.
+pub fn TextInputOptions.default() -> TextInputOptions {
+    return TextInputOptions {
+        foreground: color.PackedColor.default(),
+        background: color.PackedColor.default(),
+        border_color: color.PackedColor.default(),
+        placeholder_color: color.PackedColor.default(),
+        padding: sty.Insets.zero(),
+        width: sty.Sizing.Fill,
+        height: sty.Sizing.Hug,
+        attributes: 0,
+        border: sty.Border.None,
+        bold: false,
+        dim: false,
+        italic: false,
+        underline: false,
+        reverse: false,
+        strike: false,
+        disabled: false,
+    };
+}
+
+/// The emphasis flags folded into one SGR mask, the way Upstream's
+/// `TextInputOptions.resolved_attributes` goes through `Style`.
+pub fn TextInputOptions.resolved_attributes(o: TextInputOptions) -> u16 {
+    var attrs: u16 = o.attributes;
+    if o.bold {
+        attrs = attrs | color.ATTR_BOLD;
+    }
+    if o.dim {
+        attrs = attrs | color.ATTR_DIM;
+    }
+    if o.italic {
+        attrs = attrs | color.ATTR_ITALIC;
+    }
+    if o.underline {
+        attrs = attrs | color.ATTR_UNDERLINE;
+    }
+    if o.reverse {
+        attrs = attrs | color.ATTR_REVERSE;
+    }
+    if o.strike {
+        attrs = attrs | color.ATTR_STRIKE;
+    }
+    return attrs;
+}
+
+/// Field-by-field equality, matching Upstream's `impl std.Eq for TextInputOptions`
+/// (the emphasis flags compare through their resolved mask).
+pub fn TextInputOptions.equal(a: TextInputOptions, b: TextInputOptions) -> bool {
+    return a.foreground.raw == b.foreground.raw
+        && a.background.raw == b.background.raw
+        && a.border_color.raw == b.border_color.raw
+        && a.placeholder_color.raw == b.placeholder_color.raw
+        && a.padding == b.padding
+        && a.width == b.width
+        && a.height == b.height
+        && TextInputOptions.resolved_attributes(a) == TextInputOptions.resolved_attributes(b)
+        && a.border == b.border
+        && a.disabled == b.disabled;
+}
+
+// ---- the `View.input_box` builders -------------------------------------------------------------
+
+/// Declares a text input box styled and sized by `options`. When the state is
+/// empty the `placeholder` is shown instead, in the placeholder colour.
+///
+/// If `v.width_method` differs from `state.width_method` and `sync_scroll` ran
+/// before, the scroll offsets are recomputed once under `v.width_method` so
+/// scroll and caret agree on the first frame.
+///
+/// Returns the `Input` node index (Upstream returns `void`; the P8.3 `input_box`
+/// leaf emitter already hands back the node index).
+pub fn text_input(
+    M: type,
+    v: ^view.View(M),
+    key: str,
+    state: ^TextInputState,
+    placeholder: str,
+    options: TextInputOptions,
+) -> u32 {
+    const method_changed: bool = state.width_method != v.width_method;
+    state.set_width_method(v.width_method);
+    const cc: (u64, u64) = state.cursor_coords();
+    if method_changed && (state.last_view_w > 0 || state.last_view_h > 0) {
+        sync_scroll_at(state, state.last_view_w, state.last_view_h, cc.0, cc.1);
+    }
+    const empty: bool = state.is_empty();
+    var opts: sty.InputOptions = sty.InputOptions {
+        foreground: options.foreground,
+        background: options.background,
+        border_color: options.border_color,
+        placeholder_color: options.placeholder_color,
+        padding: options.padding,
+        cursor_col: saturate_u32(cc.0),
+        cursor_row: saturate_u32(cc.1),
+        scroll_x: state.scroll_x,
+        scroll_y: state.scroll_y,
+        width: options.width,
+        height: options.height,
+        attributes: TextInputOptions.resolved_attributes(options),
+        border: options.border,
+        bold: options.bold,
+        dim: options.dim,
+        italic: options.italic,
+        underline: options.underline,
+        reverse: options.reverse,
+        strike: options.strike,
+        multiline: state.multiline_mode,
+        is_placeholder: empty,
+        disabled: options.disabled,
+    };
+    if empty {
+        return leaf.input_box(M, v, key, placeholder, opts);
+    }
+    return leaf.input_box(M, v, key, state.cache.as_str(), opts);
+}
+
+/// Declares a themed text input box for `state`, showing `placeholder` when it is
+/// empty. Unset colours fall back to the active `v.theme`.
+pub fn text_input_themed(
+    M: type,
+    v: ^view.View(M),
+    key: str,
+    state: ^TextInputState,
+    placeholder: str,
+    options: TextInputOptions,
+) -> u32 {
+    var fg: color.PackedColor = options.foreground;
+    if fg.is_default() {
+        fg = v.theme.text.foreground;
+    }
+    var bg: color.PackedColor = options.background;
+    if bg.is_default() {
+        bg = v.theme.sunken;
+    }
+    var bc: color.PackedColor = options.border_color;
+    if bc.is_default() {
+        // Hoisted: `child_id` takes `v` exclusively, `is_focused` shares it.
+        const kid: nid.Id = v.child_id(key);
+        if v.is_focused(kid) {
+            bc = v.theme.border_focus;
+        } else {
+            bc = v.theme.border;
+        }
+    }
+    var pc: color.PackedColor = options.placeholder_color;
+    if pc.is_default() {
+        pc = v.theme.faint.foreground;
+    }
+    var resolved: TextInputOptions = TextInputOptions {
+        foreground: fg,
+        background: bg,
+        border_color: bc,
+        placeholder_color: pc,
+        padding: options.padding,
+        width: options.width,
+        height: options.height,
+        attributes: options.attributes,
+        border: options.border,
+        bold: options.bold,
+        dim: options.dim,
+        italic: options.italic,
+        underline: options.underline,
+        reverse: options.reverse,
+        strike: options.strike,
+        disabled: options.disabled,
+    };
+    return text_input(M, v, key, state, placeholder, resolved);
+}

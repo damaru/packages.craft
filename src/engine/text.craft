@@ -1,0 +1,905 @@
+// text.craft — plain and rich text line rasterization for the tui engine.
+//
+// Port of the upstream tui/engine/text (540 lines).
+//
+// This is the engine's text drawing/measurement layer that sits between the
+// tokens text model (`packages/tokens`: `measure.craft` widths and trims,
+// `text.craft` word wrap) and the two-lane terminal grid
+// (`packages/terminal`: `grid.craft` + `draw.craft`). It turns one declared
+// `Text` / `RichText` node (`slab.Decl` + `packed.TuiStyle`) into glyphs at a
+// signed origin inside a given inner rect, honouring:
+//
+//   * horizontal alignment insets (`SFLAG_TEXT_CENTER` / `SFLAG_TEXT_RIGHT`),
+//   * single-line trimming with `…` (`TuiStyle.cut` -> `tokens` trim rules),
+//   * word wrapping (`SFLAG_WRAP` -> `tokens.wrap_break_with`) and hard
+//     paragraph/newline splitting (`metrics.line_bounds`),
+//   * the printable-ASCII fast path (`ascii_run_end`) that keeps combining
+//     marks attached across span boundaries,
+//   * per-span colour/attribute resolution for `RichText`
+//     (`rich_span_style` / `rich_style_at`), and
+//   * OSC 8 hyperlinks stamped from `Decl.span_links` / `Decl.link_text`
+//     through a single-entry link cache (`RichLinkCache`).
+//
+// Grid writes go through P5.1's `scratch.put_range` (the deferred grid-drawing
+// entry point Upstream keeps in `scratch` (upstream)), so negative origins, the
+// cluster-stepping skip and the `u32` draw API are handled in one place.
+// Visibility clipping is the grid's own scissor rect (`Grid.clip_rect`), which
+// is what Upstream reads here too; P5.1's `has_visible_area` / `shifted_clip`
+// clip maths is used directly by `stamp_rich_link`.
+//
+// Port notes (Upstream -> Craft):
+//   * Upstream reads `g.width_method` off the grid for every wrap/width query.
+//     The ported two-lane grid carries no `width_method` and fixes cluster
+//     segmentation to Upstream's `Unicode` behaviour (P2.2/P2.3), so every such
+//     query here resolves `scratch.grid_width_method()` once per entry point —
+//     the same value `scratch.put_range` draws with. A later task that gives
+//     the terminal a real per-grid method (P12) can thread that instead.
+//   * Upstream's `terminal.Style` (the draw-side style) is this port's
+//     `terminal.cell.Style` (`fg`/`bg`/`attr`). `packed.raw_to_term_style`
+//     returns the *public* `style.Style`, which the grid cannot consume, so
+//     the packed-lane -> cell-style bridge is `cell_style` below (the
+//     `cm.unpack_color` lane decode plus the `Attr` wrapper). This is the only
+//     style type `paint_*`/`put_rich_range` pass around.
+//   * Upstream's by-value `mut g: terminal.Grid` / `mut cache: RichLinkCache`
+//     in-out params are `^grid.Grid` / `^RichLinkCache` exclusive borrows
+//     (Craft has no `mut` value params); read-only `Decl`/`Theme` params are
+//     `&..`. `d.text` (a growable `str` in Upstream) is `slab`'s
+//     `std/str.String`, read through `.as_str()`.
+//   * `TuiStyle.cut` yields the public `style.Cut`; the tokens trim wants
+//     `measure.Cut`, so `cut_of` maps between the two mirrors.
+//   * `std.text.Char(0x2026)` is the bare `u32` codepoint `0x2026`;
+//     `std.u64.MAX` is `0xffff_ffff_ffff_ffff`; `std.num.min<i64>` is `imin_i64`.
+//   * `@derive(Copy)` / `@inline` have no Craft counterpart (value structs are
+//     already `Copy`); `RichLinkCache`/`RichSpanRun`/`RichLineRect` fields are
+//     `pub` because Craft visibility is per-module with no package-internal
+//     tier (P3.4/P3.6/P5.1 precedent) — engine-internal by convention.
+//   * Craft has no namespace-private, so the helpers Upstream kept `priv` are
+//     `pub` where the P5.2 demo asserts on them and module-private otherwise.
+
+use slab = include(./slab.craft);
+use packed = include(./packed.craft);
+use metrics = include(./metrics.craft);
+use scratch = include(./scratch.craft);
+use style = include(../style.craft);
+use theme = include(../theme.craft);
+use meas = include(../../tokens/src/measure.craft);
+use wrap = include(../../tokens/src/text.craft);
+use area = include(../../tokens/src/area.craft);
+use cb = include(../../tokens/src/cell_bits.craft);
+use cell = include(../../terminal/src/cell.craft);
+use grid = include(../../terminal/src/grid.craft);
+use draw = include(../../terminal/src/draw.craft);
+
+/// U+2026 HORIZONTAL ELLIPSIS, the trim marker Upstream writes as
+/// `std.text.Char(0x2026)`.
+pub const ELLIPSIS: u32 = 0x2026;
+
+// ---- small helpers ----------------------------------------------------------------
+
+/// Saturating `a - b` for unsigned cell counts (Craft arithmetic wraps).
+fn sat_sub(a: u64, b: u64) -> u64 {
+    if a > b {
+        return a - b;
+    }
+    return 0;
+}
+
+fn imin_i64(a: i64, b: i64) -> i64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+/// Maps the public `style.Cut` (what `TuiStyle.cut` returns) onto the tokens
+/// `measure.Cut` the trim rules take. Upstream's `TuiStyle.cut` already returned
+/// `ui.tokens.Cut`, so this only bridges the port's two mirrors of the enum.
+fn cut_of(st: packed.TuiStyle) -> meas.Cut {
+    const c: style.Cut = packed.TuiStyle.cut(st);
+    if c == style.Cut.Left {
+        return meas.Cut.Left;
+    }
+    if c == style.Cut.Middle {
+        return meas.Cut.Middle;
+    }
+    return meas.Cut.Right;
+}
+
+/// Bridges a packed 32-bit fg/bg lane pair plus an SGR mask onto the grid's
+/// cell style (Upstream's `raw_to_term_style` returning `terminal.Style`).
+/// `raw == 0` decodes to `cell.Color.Default`.
+pub fn cell_style(fg: u32, bg: u32, attr: u16) -> cell.Style {
+    return cell.Style {
+        fg: cell.unpack_color(fg),
+        bg: cell.unpack_color(bg),
+        attr: cell.Attr { bits: attr },
+    };
+}
+
+// ---- alignment and the ASCII fast path --------------------------------------------
+
+/// Horizontal alignment inset for `drawn_w` cells inside `inner_w` cells.
+pub fn align_offset(st: packed.TuiStyle, inner_w: u64, drawn_w: u64) -> u64 {
+    if (st.flags & packed.SFLAG_TEXT_CENTER) != 0 {
+        if inner_w > drawn_w {
+            return (inner_w - drawn_w) / 2;
+        }
+        return 0;
+    }
+    if (st.flags & packed.SFLAG_TEXT_RIGHT) != 0 {
+        return sat_sub(inner_w, drawn_w);
+    }
+    return 0;
+}
+
+/// Whether either text-alignment flag is set.
+pub fn needs_align(st: packed.TuiStyle) -> bool {
+    return (st.flags & (packed.SFLAG_TEXT_CENTER | packed.SFLAG_TEXT_RIGHT)) != 0;
+}
+
+/// Scans printable ASCII bytes (`0x20..=0x7e`) in `s[pos..se]` (clamped to
+/// `lim`). Leaves a trailing printable ASCII byte right before a non-ASCII byte
+/// (`>= 0x80`) inside `lim` to `cluster_bounded` so combining marks (e.g.
+/// `a` + U+0301) stay attached across or within spans.
+///
+/// Upstream's `std.simd.u8x32` lane scan is a scalar loop here with identical
+/// semantics: it stops at the first non-printable byte, then the tail loop
+/// finishes the short remainder.
+pub fn ascii_run_end(s: str, pos: u64, se: u64, lim: u64) -> u64 {
+    const n: u64 = s.len as u64;
+    const cap: u64 = if lim > n { n } else { lim };
+    const end: u64 = if se > cap { cap } else { se };
+    var i: u64 = pos;
+    if end >= 32 {
+        const lim32: u64 = end - 32;
+        while i <= lim32 {
+            var bad_at: u64 = 32;
+            var j: u64 = 0;
+            while j < 32 {
+                const b: u8 = s[(i + j) as usize];
+                if b < 0x20 || b > 0x7e {
+                    bad_at = j;
+                    break;
+                }
+                j = j + 1;
+            }
+            if bad_at < 32 {
+                i = i + bad_at;
+                break;
+            }
+            i = i + 32;
+        }
+    }
+    while i < end {
+        const b: u8 = s[i as usize];
+        if b < 0x20 || b > 0x7e {
+            break;
+        }
+        i = i + 1;
+    }
+    if i > pos && i < cap && s[i as usize] >= 0x80 {
+        i = i - 1;
+    }
+    return i;
+}
+
+// ---- trimming ----------------------------------------------------------------------
+
+/// The `(trim, ascii_fit)` pair `paint_line`/`paint_rich_line` share: when the
+/// whole range already fits `inner_w` cells and is printable ASCII, the byte
+/// count *is* the cell count and no trim rule can fire, so the fast path
+/// returns the untrimmed range. Otherwise the tokens trim rules decide.
+pub fn trim_line(
+    s: str,
+    from_raw: u64,
+    to_raw: u64,
+    inner_w: u64,
+    cut: meas.Cut,
+    wm: meas.WidthMethod,
+) -> (meas.Trim, bool) {
+    const n: u64 = s.len as u64;
+    const to: u64 = if to_raw > n { n } else { to_raw };
+    const from: u64 = if from_raw > to { to } else { from_raw };
+    if to - from <= inner_w && metrics.tui_is_printable_ascii(s, from, to) {
+        return (meas.Trim { head: to, tail: to, dots: false }, true);
+    }
+    return (meas.trim_with(s, from, to, inner_w, cut, wm), false);
+}
+
+/// Paints a single unwrapped line `s[from..to]` trimmed with `st.cut()` and
+/// aligned by `SFLAG_TEXT_CENTER` / `SFLAG_TEXT_RIGHT` inside `inner_w` cells.
+pub fn paint_line(
+    g: ^grid.Grid,
+    s: str,
+    from: u64,
+    to: u64,
+    st: packed.TuiStyle,
+    ts: cell.Style,
+    ix: i64,
+    ry: i64,
+    inner_w: u64,
+) {
+    if ry < 0 || inner_w == 0 {
+        return;
+    }
+    const trimmed: (meas.Trim, bool) = trim_line(s, from, to, inner_w, cut_of(st), scratch.grid_width_method());
+    const tr: meas.Trim = trimmed.0;
+    const ascii_fit: bool = trimmed.1;
+    var off_x: u64 = 0;
+    if needs_align(st) {
+        const head_w: u64 = if ascii_fit {
+            tr.head - from
+        } else {
+            meas.str_width_range_with(s, from, tr.head, scratch.grid_width_method(), 0)
+        };
+        const dots_w: u64 = if tr.dots { 1 } else { 0 };
+        const tail_w: u64 = if tr.dots {
+            meas.str_width_range_with(s, tr.tail, to, scratch.grid_width_method(), 0)
+        } else {
+            0
+        };
+        off_x = align_offset(st, inner_w, head_w + dots_w + tail_w);
+    }
+    const x0: i64 = ix + off_x as i64;
+    const rem: u64 = sat_sub(inner_w, off_x);
+    const right_edge: i64 = x0 + rem as i64;
+    const x1: i64 = scratch.put_range(g, x0, ry, rem, s, from, tr.head, ts);
+    if tr.dots {
+        if x1 >= 0 && x1 < right_edge {
+            draw.put_char(g, x1 as u32, ry as u32, ELLIPSIS, ts);
+        }
+        const tail_x: i64 = x1 + 1;
+        if tr.tail < to && tail_x < right_edge {
+            const avail: u64 = (right_edge - tail_x) as u64;
+            const _tail_end: i64 = scratch.put_range(g, tail_x, ry, avail, s, tr.tail, to, ts);
+        }
+    }
+}
+
+// ---- theme fallbacks ----------------------------------------------------------------
+
+/// The attribute bits a selected row falls back to when the theme's `selected`
+/// colour cannot be expressed at this depth (Upstream: `text_low_sel_attr`; the
+/// P5.4 rasterizer consumes it for low-contrast `Mono`/`C16` grounds).
+pub fn text_low_sel_attr(t: theme.Theme, selected: bool) -> u16 {
+    if selected && t.selected.is_default() && (t.depth == theme.ColorDepth.Mono || t.depth == theme.ColorDepth.C16) {
+        return cb.ATTR_BOLD | cb.ATTR_REVERSE;
+    }
+    return 0;
+}
+
+// ---- plain Text node -------------------------------------------------------------------
+
+/// Rasterizes declared `Text` node `idx` into `g` at the signed inner origin
+/// `(ix, iy)` inside `inner_w x inner_h` cells. With `SFLAG_WRAP` the text is
+/// word-wrapped by `tokens.wrap_break_with`; otherwise each hard-broken line
+/// (`metrics.line_bounds`) is trimmed and aligned by `paint_line`. Rows past
+/// the grid's scissor rect are skipped; rows past `inner_h` stop the walk.
+pub fn paint_text(
+    d: &slab.Decl,
+    t: theme.Theme,
+    g: ^grid.Grid,
+    idx: u64,
+    st: packed.TuiStyle,
+    eff_bg: u32,
+    ix: i64,
+    iy: i64,
+    inner_w: u64,
+    inner_h: u64,
+) {
+    const off: u64 = d.text_off.get(idx as usize) as u64;
+    const end0: u64 = off + (d.text_len.get(idx as usize) as u64);
+    const buf_len: u64 = d.text.len() as u64;
+    const end: u64 = if end0 > buf_len { buf_len } else { end0 };
+    if off >= end || inner_w == 0 || inner_h == 0 {
+        return;
+    }
+    const clip: area.Area = g.clip_rect();
+    if area.Area.is_empty(clip) {
+        return;
+    }
+    const clip_top: i64 = clip.y as i64;
+    const rows_i: i64 = g.h as i64;
+    const clip_bot: i64 = imin_i64(area.Area.bottom(clip) as i64, rows_i);
+    const fg: u32 = if st.fg != 0 { st.fg } else { t.text.foreground.raw };
+    const ts: cell.Style = cell_style(fg, eff_bg, st.attr);
+    const body: str = d.text.as_str();
+    const wm: meas.WidthMethod = scratch.grid_width_method();
+    if (st.flags & packed.SFLAG_WRAP) != 0 {
+        var pos: u64 = off;
+        var row_i: u64 = 0;
+        while pos < end && row_i < inner_h && iy + row_i as i64 < clip_bot {
+            const bounds: (u64, u64) = metrics.line_bounds(body, pos, end);
+            const content_end: u64 = bounds.0;
+            const para_end: u64 = bounds.1;
+            var cursor: u64 = pos;
+            var more: bool = true;
+            while more && row_i < inner_h && iy + row_i as i64 < clip_bot {
+                const ry: i64 = iy + row_i as i64;
+                if cursor == content_end {
+                    row_i = row_i + 1;
+                    more = false;
+                } else {
+                    const lb: wrap.LineBreak = wrap.wrap_break_with(body, cursor, content_end, inner_w, wm);
+                    if ry >= clip_top {
+                        var off_x: u64 = 0;
+                        if needs_align(st) {
+                            const drawn_w: u64 = if metrics.tui_is_printable_ascii(body, cursor, lb.end) {
+                                lb.end - cursor
+                            } else {
+                                meas.str_width_range_with(body, cursor, lb.end, wm, 0)
+                            };
+                            off_x = align_offset(st, inner_w, drawn_w);
+                        }
+                        const rem_w: u64 = sat_sub(inner_w, off_x);
+                        const _end_col: i64 = scratch.put_range(g, ix + off_x as i64, ry, rem_w, body, cursor, lb.end, ts);
+                    }
+                    row_i = row_i + 1;
+                    if lb.next >= content_end || lb.next <= cursor {
+                        more = false;
+                    } else {
+                        cursor = lb.next;
+                    }
+                }
+            }
+            if para_end < end {
+                pos = para_end + 1;
+            } else {
+                pos = end;
+            }
+        }
+    } else {
+        var cur: u64 = off;
+        var row_i2: u64 = 0;
+        while cur <= end && row_i2 < inner_h && iy + row_i2 as i64 < clip_bot {
+            const bounds: (u64, u64) = metrics.line_bounds(body, cur, end);
+            const ry: i64 = iy + row_i2 as i64;
+            if ry >= clip_top {
+                paint_line(g, body, cur, bounds.0, st, ts, ix, ry, inner_w);
+            }
+            row_i2 = row_i2 + 1;
+            if bounds.1 < end {
+                cur = bounds.1 + 1;
+            } else {
+                cur = end + 1;
+            }
+        }
+    }
+}
+
+// ---- rich text span resolution ----------------------------------------------------------
+
+/// The cell style of rich span `k`: the span's own lanes where non-zero, else
+/// the node's effective lanes, with the per-span SGR bits OR'd on top.
+pub fn rich_span_style(d: &slab.Decl, k: u64, base_fg: u32, eff_bg: u32, base_attr: u16) -> cell.Style {
+    const sp: slab.RichSpan = d.spans.get(k as usize);
+    const sfg: u32 = if sp.fg != 0 { sp.fg } else { base_fg };
+    const sbg: u32 = if sp.bg != 0 { sp.bg } else { eff_bg };
+    const attr_len: u64 = d.span_attr.len() as u64;
+    const sat: u16 = if k < attr_len { base_attr | d.span_attr.get(k as usize) } else { base_attr };
+    return cell_style(sfg, sbg, sat);
+}
+
+/// The cell style covering byte offset `pos` within `spans[sk0..span_end]`,
+/// plus the span index that owns it. Falls back to the last span that ends at
+/// or before `pos` (so a gap keeps the preceding run's style).
+pub fn rich_style_at(
+    d: &slab.Decl,
+    sk0: u64,
+    span_end: u64,
+    base_fg: u32,
+    eff_bg: u32,
+    base_attr: u16,
+    pos: u64,
+) -> (cell.Style, u64) {
+    const start_k: u64 = if sk0 < span_end { sk0 } else { span_end - 1 };
+    var last_k: u64 = start_k;
+    var k: u64 = start_k;
+    while k < span_end {
+        const sp: slab.RichSpan = d.spans.get(k as usize);
+        const so: u64 = sp.off as u64;
+        const se: u64 = so + (sp.len as u64);
+        if pos >= so && pos < se {
+            return (rich_span_style(d, k, base_fg, eff_bg, base_attr), k);
+        }
+        if se <= pos {
+            last_k = k;
+        }
+        k = k + 1;
+    }
+    return (rich_span_style(d, last_k, base_fg, eff_bg, base_attr), last_k);
+}
+
+/// The `Decl.link_text` byte range attached to span `k` (binary search over
+/// `Decl.span_links`, which is ascending by span), or `(0, 0)` when unlinked.
+pub fn rich_span_link_range(d: &slab.Decl, k: u64) -> (u64, u64) {
+    var lo: u64 = 0;
+    var hi: u64 = d.span_links.len() as u64;
+    while lo < hi {
+        const mid: u64 = lo + (hi - lo) / 2;
+        const entry: slab.SpanLink = d.span_links.get(mid as usize);
+        const es: u64 = entry.span as u64;
+        if es < k {
+            lo = mid + 1;
+        } else if es > k {
+            hi = mid;
+        } else {
+            const total: u64 = d.link_text.len() as u64;
+            const off: u64 = entry.off as u64;
+            const off_cl: u64 = if off > total { total } else { off };
+            const len: u64 = entry.len as u64;
+            const end_cl: u64 = if len > total - off_cl { total } else { off_cl + len };
+            return (off_cl, end_cl);
+        }
+    }
+    return (0, 0);
+}
+
+// ---- OSC 8 link stamping ---------------------------------------------------------------
+
+/// Single-entry cache of the resolved OSC 8 slot for the current span within
+/// one `paint_rich` call (`span == U64_MAX` when empty). Tracks `link_gen` so a
+/// `Grid.links` rollover invalidates the cached slot; `slot == 0` also caches
+/// unlinked or sanitized-empty spans.
+pub struct RichLinkCache {
+    pub span: u64,
+    pub slot: u64,
+    pub link_gen: u64,
+}
+
+/// The empty sentinel state (Upstream builds this literal inline).
+pub fn RichLinkCache.empty() -> RichLinkCache {
+    return RichLinkCache { span: 0xffff_ffff_ffff_ffff, slot: 0, link_gen: 0 };
+}
+
+/// Stamps the OSC 8 hyperlink of span `k` over the visible part of
+/// `[x0, x1) x {ry}`. No-op when the node carries no links, the run is empty,
+/// or nothing is visible.
+pub fn stamp_rich_link(
+    d: &slab.Decl,
+    g: ^grid.Grid,
+    cache: ^RichLinkCache,
+    k: u64,
+    x0: i64,
+    x1: i64,
+    ry: i64,
+) {
+    if d.span_links.len() == 0 || x1 <= x0 || x1 <= 0 {
+        return;
+    }
+    const w: u64 = (x1 - x0) as u64;
+    const clip: area.Area = g.clip_rect();
+    if !scratch.has_visible_area(x0, ry, w, 1, clip, g.w as u64, g.h as u64) {
+        return;
+    }
+    const vis: area.Area = scratch.shifted_clip(x0, ry, w, 1, clip);
+    if area.Area.is_empty(vis) {
+        return;
+    }
+    const gen: u64 = g.link_generation();
+    var slot: u64 = 0;
+    if cache.span == k && cache.link_gen == gen {
+        slot = cache.slot;
+    } else {
+        const lr: (u64, u64) = rich_span_link_range(d, k);
+        const lo: u64 = lr.0;
+        const hi: u64 = lr.1;
+        var resolved: u64 = 0;
+        if lo < hi {
+            const url: str = d.link_text.as_str()[lo as usize..hi as usize];
+            resolved = g.link_slot(url);
+        }
+        cache.span = k;
+        cache.slot = resolved;
+        cache.link_gen = gen;
+        slot = resolved;
+    }
+    if slot != 0 {
+        g.set_link(vis.x as u32, vis.y as u32, vis.w as u32, slot);
+    }
+}
+
+// ---- rich run painting --------------------------------------------------------------------
+
+/// The rich-span window a line is painted from: the span index range plus the
+/// node's base lanes (resolved per span by `rich_span_style`).
+pub struct RichSpanRun {
+    pub sk0: u64,
+    pub span_end: u64,
+    pub base_fg: u32,
+    pub eff_bg: u32,
+    pub base_attr: u16,
+}
+
+/// One rich line's destination: signed origin `x` on row `ry`, `w` cells wide,
+/// covering `text[lo..hi)`.
+pub struct RichLineRect {
+    pub x: i64,
+    pub ry: i64,
+    pub w: u64,
+    pub lo: u64,
+    pub hi: u64,
+}
+
+/// Draws `text[lo..hi)` across the rich spans `run`, returning the end column
+/// and the span index reached. Walks spans in order, advancing past spans that
+/// end at or before the cursor, and emits one `put_range` per styled run:
+/// printable-ASCII runs take the byte-exact fast path, anything else is broken
+/// at grapheme clusters (batched while whole clusters stay inside the span, so
+/// a cluster straddling a span boundary keeps its starting byte's style).
+pub fn put_rich_range(
+    d: &slab.Decl,
+    g: ^grid.Grid,
+    cache: ^RichLinkCache,
+    run: RichSpanRun,
+    rect: RichLineRect,
+    wm: meas.WidthMethod,
+) -> (i64, u64) {
+    if rect.lo >= rect.hi || rect.w == 0 {
+        return (rect.x, run.sk0);
+    }
+    const buf_len: u64 = d.text.len() as u64;
+    const lim: u64 = if rect.hi > buf_len { buf_len } else { rect.hi };
+    const body: str = d.text.as_str();
+    const right_limit: i64 = rect.x + rect.w as i64;
+    var x: i64 = rect.x;
+    var pos: u64 = rect.lo;
+    var sk: u64 = run.sk0;
+    while pos < lim && x < right_limit {
+        while sk < run.span_end {
+            const sp0: slab.RichSpan = d.spans.get(sk as usize);
+            const so0_raw: u64 = sp0.off as u64;
+            const so0: u64 = if so0_raw > buf_len { buf_len } else { so0_raw };
+            const sl0: u64 = sp0.len as u64;
+            const se0: u64 = if sl0 > buf_len - so0 { buf_len } else { so0 + sl0 };
+            if se0 > pos {
+                break;
+            }
+            sk = sk + 1;
+        }
+        if sk >= run.span_end {
+            break;
+        }
+        const sp: slab.RichSpan = d.spans.get(sk as usize);
+        const so_raw: u64 = sp.off as u64;
+        const so_cl: u64 = if so_raw > buf_len { buf_len } else { so_raw };
+        if so_cl >= lim {
+            break;
+        }
+        if pos < so_cl {
+            pos = so_cl;
+            continue;
+        }
+        const sl: u64 = sp.len as u64;
+        const se_raw: u64 = if sl > buf_len - so_cl { buf_len } else { so_cl + sl };
+        const se: u64 = if se_raw > lim { lim } else { se_raw };
+        var run_end: u64 = ascii_run_end(body, pos, se, lim);
+        const ascii_run: bool = run_end > pos;
+        if !ascii_run {
+            const c0: u64 = meas.cluster_bounded(body, pos, lim);
+            if c0 <= pos {
+                break;
+            }
+            run_end = c0;
+            // Batch whole clusters staying inside `se`; if a cluster crosses a
+            // span boundary, keep it intact under the style of its starting
+            // byte `pos`.
+            while run_end < se {
+                const rb: u8 = body[run_end as usize];
+                if rb >= 0x20 && rb <= 0x7e && (run_end + 1 >= lim || body[(run_end + 1) as usize] < 0x80) {
+                    break;
+                }
+                const cn: u64 = meas.cluster_bounded(body, run_end, lim);
+                if cn <= run_end || cn > se {
+                    break;
+                }
+                run_end = cn;
+            }
+        }
+        const sts: cell.Style = rich_span_style(d, sk, run.base_fg, run.eff_bg, run.base_attr);
+        const avail: u64 = (right_limit - x) as u64;
+        const draw_end: u64 = if ascii_run && run_end - pos > avail { pos + avail } else { run_end };
+        const nx: i64 = scratch.put_range(g, x, rect.ry, avail, body, pos, draw_end, sts);
+        if nx > x {
+            stamp_rich_link(d, g, cache, sk, x, nx, rect.ry);
+        }
+        const want_w: u64 = if ascii_run {
+            run_end - pos
+        } else {
+            meas.str_width_range_with(body, pos, run_end, wm, 0)
+        };
+        const drew_w: u64 = if nx > x { (nx - x) as u64 } else { 0 };
+        if nx > x {
+            x = nx;
+        }
+        pos = run_end;
+        if want_w > drew_w {
+            break;
+        }
+    }
+    return (x, sk);
+}
+
+/// Paints one rich line: trims `text[lo..hi)` to `rect.w` cells (unless
+/// `do_trim` is false, i.e. the wrap path already broke it), applies the
+/// alignment inset, and delegates the runs to `put_rich_range` — including the
+/// ellipsis cell and the trimmed tail when the trim inserted a `…`. Returns the
+/// span index the cursor stopped at.
+pub fn paint_rich_line(
+    d: &slab.Decl,
+    g: ^grid.Grid,
+    cache: ^RichLinkCache,
+    run: RichSpanRun,
+    st: packed.TuiStyle,
+    rect: RichLineRect,
+    do_trim: bool,
+    wm: meas.WidthMethod,
+) -> u64 {
+    if rect.ry < 0 || rect.w == 0 || rect.lo >= rect.hi {
+        return run.sk0;
+    }
+    const buf_len: u64 = d.text.len() as u64;
+    const from: u64 = rect.lo;
+    const to_c: u64 = if rect.hi > buf_len { buf_len } else { rect.hi };
+    var tr: meas.Trim = meas.Trim { head: to_c, tail: to_c, dots: false };
+    var ascii_fit: bool = false;
+    if do_trim {
+        const trimmed: (meas.Trim, bool) = trim_line(d.text.as_str(), from, to_c, rect.w, cut_of(st), wm);
+        tr = trimmed.0;
+        ascii_fit = trimmed.1;
+    }
+    var off_x: u64 = 0;
+    if needs_align(st) {
+        const body: str = d.text.as_str();
+        const head_w: u64 = if ascii_fit || metrics.tui_is_printable_ascii(body, from, tr.head) {
+            tr.head - from
+        } else {
+            meas.str_width_range_with(body, from, tr.head, wm, 0)
+        };
+        const dots_w: u64 = if tr.dots { 1 } else { 0 };
+        const tail_w: u64 = if tr.dots {
+            meas.str_width_range_with(body, tr.tail, to_c, wm, 0)
+        } else {
+            0
+        };
+        off_x = align_offset(st, rect.w, head_w + dots_w + tail_w);
+    }
+    const x0: i64 = rect.x + off_x as i64;
+    const rem: u64 = sat_sub(rect.w, off_x);
+    const right_edge: i64 = x0 + rem as i64;
+    const head_rect: RichLineRect = RichLineRect {
+        x: x0,
+        ry: rect.ry,
+        w: rem,
+        lo: from,
+        hi: tr.head,
+    };
+    const head: (i64, u64) = put_rich_range(d, g, cache, run, head_rect, wm);
+    var x1: i64 = head.0;
+    var sk: u64 = head.1;
+    if tr.dots {
+        if x1 >= 0 && x1 < right_edge {
+            var dot_pos: u64 = 0;
+            if tr.head > from {
+                dot_pos = if tr.head < to_c { tr.head } else { to_c - 1 };
+            } else if tr.tail < to_c {
+                dot_pos = tr.tail;
+            } else {
+                dot_pos = from;
+            }
+            const at_dot: (cell.Style, u64) = rich_style_at(d, sk, run.span_end, run.base_fg, run.eff_bg, run.base_attr, dot_pos);
+            const dts: cell.Style = at_dot.0;
+            sk = at_dot.1;
+            draw.put_char(g, x1 as u32, rect.ry as u32, ELLIPSIS, dts);
+            stamp_rich_link(d, g, cache, sk, x1, x1 + 1, rect.ry);
+        }
+        const tail_x: i64 = x1 + 1;
+        if tr.tail < to_c && tail_x < right_edge {
+            const avail: u64 = (right_edge - tail_x) as u64;
+            const tail_run: RichSpanRun = RichSpanRun {
+                sk0: sk,
+                span_end: run.span_end,
+                base_fg: run.base_fg,
+                eff_bg: run.eff_bg,
+                base_attr: run.base_attr,
+            };
+            const tail_rect: RichLineRect = RichLineRect {
+                x: tail_x,
+                ry: rect.ry,
+                w: avail,
+                lo: tr.tail,
+                hi: to_c,
+            };
+            const tail: (i64, u64) = put_rich_range(d, g, cache, tail_run, tail_rect, wm);
+            sk = tail.1;
+        }
+    }
+    return sk;
+}
+
+/// Rasterizes declared `RichText` node `idx` into `g` at the signed inner
+/// origin `(ix, iy)` inside `inner_w x inner_h` cells, resolving each span's
+/// own colour lanes over the node's effective background and stamping OSC 8
+/// links. Contiguous spans take the wrapped/line-broken path; gapped spans
+/// (multiple disjoint byte ranges) are drawn side by side on the single row
+/// `iy`, matching Upstream.
+pub fn paint_rich(
+    d: &slab.Decl,
+    t: theme.Theme,
+    g: ^grid.Grid,
+    idx: u64,
+    st: packed.TuiStyle,
+    eff_bg: u32,
+    ix: i64,
+    iy: i64,
+    inner_w: u64,
+    inner_h: u64,
+) {
+    const sr: (u64, u64) = metrics.span_range(d, idx);
+    const span_start: u64 = sr.0;
+    const span_end: u64 = sr.1;
+    if span_start >= span_end || inner_w == 0 || inner_h == 0 {
+        return;
+    }
+    const clip: area.Area = g.clip_rect();
+    if area.Area.is_empty(clip) {
+        return;
+    }
+    const clip_top: i64 = clip.y as i64;
+    const rows_i: i64 = g.h as i64;
+    const clip_bot: i64 = imin_i64(area.Area.bottom(clip) as i64, rows_i);
+    const base_fg: u32 = if st.fg != 0 { st.fg } else { t.text.foreground.raw };
+    var cache: RichLinkCache = RichLinkCache.empty();
+    const wm: meas.WidthMethod = scratch.grid_width_method();
+    const body: str = d.text.as_str();
+    const contig: (bool, u64, u64) = metrics.tui_rich_text_span(d, idx);
+    if contig.0 {
+        const off: u64 = contig.1;
+        const end: u64 = contig.2;
+        if off >= end {
+            return;
+        }
+        if (st.flags & packed.SFLAG_WRAP) != 0 {
+            var pos: u64 = off;
+            var row_i: u64 = 0;
+            var sk: u64 = span_start;
+            while pos < end && row_i < inner_h && iy + row_i as i64 < clip_bot {
+                const bounds: (u64, u64) = metrics.line_bounds(body, pos, end);
+                const content_end: u64 = bounds.0;
+                const para_end: u64 = bounds.1;
+                var cursor: u64 = pos;
+                var more: bool = true;
+                while more && row_i < inner_h && iy + row_i as i64 < clip_bot {
+                    const ry: i64 = iy + row_i as i64;
+                    if cursor == content_end {
+                        row_i = row_i + 1;
+                        more = false;
+                    } else {
+                        const lb: wrap.LineBreak = wrap.wrap_break_with(body, cursor, content_end, inner_w, wm);
+                        if ry >= clip_top {
+                            const line_run: RichSpanRun = RichSpanRun {
+                                sk0: sk,
+                                span_end: span_end,
+                                base_fg: base_fg,
+                                eff_bg: eff_bg,
+                                base_attr: st.attr,
+                            };
+                            const line_rect: RichLineRect = RichLineRect {
+                                x: ix,
+                                ry: ry,
+                                w: inner_w,
+                                lo: cursor,
+                                hi: lb.end,
+                            };
+                            sk = paint_rich_line(d, g, ^cache, line_run, st, line_rect, false, wm);
+                        }
+                        row_i = row_i + 1;
+                        if lb.next >= content_end || lb.next <= cursor {
+                            more = false;
+                        } else {
+                            cursor = lb.next;
+                        }
+                    }
+                }
+                if para_end < end {
+                    pos = para_end + 1;
+                } else {
+                    pos = end;
+                }
+            }
+        } else {
+            var cur: u64 = off;
+            var row_i2: u64 = 0;
+            var sk2: u64 = span_start;
+            while cur <= end && row_i2 < inner_h && iy + row_i2 as i64 < clip_bot {
+                const bounds: (u64, u64) = metrics.line_bounds(body, cur, end);
+                const ry: i64 = iy + row_i2 as i64;
+                if ry >= clip_top {
+                    const line_run: RichSpanRun = RichSpanRun {
+                        sk0: sk2,
+                        span_end: span_end,
+                        base_fg: base_fg,
+                        eff_bg: eff_bg,
+                        base_attr: st.attr,
+                    };
+                    const line_rect: RichLineRect = RichLineRect {
+                        x: ix,
+                        ry: ry,
+                        w: inner_w,
+                        lo: cur,
+                        hi: bounds.0,
+                    };
+                    sk2 = paint_rich_line(d, g, ^cache, line_run, st, line_rect, true, wm);
+                }
+                row_i2 = row_i2 + 1;
+                if bounds.1 < end {
+                    cur = bounds.1 + 1;
+                } else {
+                    cur = end + 1;
+                }
+            }
+        }
+        return;
+    }
+    // Gapped spans: one row, spans laid end to end.
+    if iy < clip_top || iy >= clip_bot {
+        return;
+    }
+    var off_x: u64 = 0;
+    if needs_align(st) {
+        var total_w: u64 = 0;
+        var k: u64 = span_start;
+        while k < span_end {
+            const sp: slab.RichSpan = d.spans.get(k as usize);
+            const so: u64 = sp.off as u64;
+            const so_cl: u64 = if so > d.text.len() as u64 { d.text.len() as u64 } else { so };
+            const sl: u64 = sp.len as u64;
+            const se_cl: u64 = if sl > d.text.len() as u64 - so_cl { d.text.len() as u64 } else { so_cl + sl };
+            if so_cl < se_cl {
+                if metrics.tui_is_printable_ascii(body, so_cl, se_cl) {
+                    total_w = total_w + (se_cl - so_cl);
+                } else {
+                    total_w = total_w + meas.str_width_range_with(body, so_cl, se_cl, wm, 0);
+                }
+            }
+            k = k + 1;
+        }
+        off_x = align_offset(st, inner_w, total_w);
+    }
+    var x: i64 = ix + off_x as i64;
+    const right_limit: i64 = ix + inner_w as i64;
+    var k2: u64 = span_start;
+    while k2 < span_end {
+        if x >= right_limit {
+            break;
+        }
+        const sp: slab.RichSpan = d.spans.get(k2 as usize);
+        const so: u64 = sp.off as u64;
+        const so_cl: u64 = if so > d.text.len() as u64 { d.text.len() as u64 } else { so };
+        const sl: u64 = sp.len as u64;
+        const se_cl: u64 = if sl > d.text.len() as u64 - so_cl { d.text.len() as u64 } else { so_cl + sl };
+        const sts: cell.Style = rich_span_style(d, k2, base_fg, eff_bg, st.attr);
+        const avail: u64 = (right_limit - x) as u64;
+        const ascii_sp: bool = so_cl < se_cl && metrics.tui_is_printable_ascii(body, so_cl, se_cl);
+        const draw_end: u64 = if ascii_sp && se_cl - so_cl > avail { so_cl + avail } else { se_cl };
+        const nx: i64 = scratch.put_range(g, x, iy, avail, body, so_cl, draw_end, sts);
+        if nx > x {
+            stamp_rich_link(d, g, ^cache, k2, x, nx, iy);
+        }
+        const want_w: u64 = if ascii_sp {
+            se_cl - so_cl
+        } else if so_cl < se_cl {
+            meas.str_width_range_with(body, so_cl, se_cl, wm, 0)
+        } else {
+            0
+        };
+        const drew_w: u64 = if nx > x { (nx - x) as u64 } else { 0 };
+        if nx > x {
+            x = nx;
+        }
+        if want_w > drew_w {
+            break;
+        }
+        k2 = k2 + 1;
+    }
+}

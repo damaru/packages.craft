@@ -1,0 +1,424 @@
+// p3_rich1.craft — P3.3 demo: rich-text span model (rich_text.craft, part 1).
+//
+// Builds a rich-text document out of plain, styled and mixed spans plus an
+// inline atom, then exercises the query side: span byte offsets / tags / style
+// slots, style-flag predicates, font-metric resolution, the FixedMeasurer
+// (directly and through the RichMeasurer protocol), and document validation.
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+//
+// Part 2 (line breaking / overflow / bidi / layout_rich) is task P3.4.
+
+use io = include(std/io.craft);
+use rich = include(../tokens/src/rich_text.craft);
+use theme = include(../tokens/src/theme.craft);
+use pt64 = include(../tokens/src/pt64.craft);
+
+// Labelled check: prints FAIL with the label when `ok` is false.
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+fn eq_bytes(a: str, b: str) -> bool {
+    if a.len != b.len {
+        return false;
+    }
+    var i: usize = 0;
+    while i < a.len {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn pt(raw: i64) -> pt64.Pt64 {
+    return pt64.Pt64 { raw: raw };
+}
+
+fn metrics(asc: i64, desc: i64, lead: i64) -> rich.RichFontMetrics {
+    return rich.RichFontMetrics {
+        ascent: asc,
+        descent: desc,
+        leading: lead,
+        cap_height: 0,
+        x_height: 0,
+    };
+}
+
+// ---- style defaults and flag predicates --------------------------------------
+
+fn check_styles() -> u32 {
+    var f: u32 = 0;
+    const d: rich.TextStyle = rich.TextStyle.default();
+    f = f + check(d.size.raw == 896, "default size is 14pt (896/64)");
+    f = f + check(d.line_height.raw == 0, "default line height is auto");
+    f = f + check(d.letter_spacing.raw == 0, "default letter spacing is 0");
+    f = f + check(d.color.ix == theme.TOK_INK_TEXT.ix, "default color is TOK_INK_TEXT");
+    f = f + check(d.font == theme.FontSlot.Ui, "default font is Ui");
+    f = f + check(d.max_lines == 0, "default max_lines is unlimited");
+    f = f + check(d.weight == 400, "default weight is 400");
+    f = f + check(d.overflow == rich.TextOverflow.Clip, "default overflow is Clip");
+    f = f + check(d.wrap == rich.TextWrap.Words, "default wrap is Words");
+    f = f + check(d.align == rich.TextAlign.Start, "default align is Start");
+    f = f + check(d.direction == rich.TextDirection.Ltr, "default direction is Ltr");
+    f = f + check(d.flags == rich.TEXT_FLAG_NONE, "default flags are none");
+
+    f = f + check(!rich.TextStyle.is_italic(d), "default is not italic");
+    f = f + check(!rich.TextStyle.is_underline(d), "default is not underlined");
+    f = f + check(!rich.TextStyle.is_strikethrough(d), "default is not struck through");
+    f = f + check(!rich.TextStyle.is_tabular_nums(d), "default is not tabular");
+    f = f + check(!rich.TextStyle.has_flag(d, rich.TEXT_FLAG_ITALIC), "default has no italic bit");
+
+    // with_flag sets bits additively and leaves every other field alone.
+    const it: rich.TextStyle = rich.TextStyle.with_flag(d, rich.TEXT_FLAG_ITALIC);
+    f = f + check(rich.TextStyle.is_italic(it), "with_flag sets italic");
+    f = f + check(!rich.TextStyle.is_underline(it), "with_flag leaves underline clear");
+    f = f + check(it.size.raw == d.size.raw, "with_flag keeps size");
+    f = f + check(it.color.ix == d.color.ix, "with_flag keeps color");
+    f = f + check(it.wrap == d.wrap, "with_flag keeps wrap");
+    f = f + check(it.font == d.font, "with_flag keeps font");
+
+    const two: rich.TextStyle = rich.TextStyle.with_flag(it, rich.TEXT_FLAG_UNDERLINE);
+    f = f + check(rich.TextStyle.has_flag(two, rich.TEXT_FLAG_ITALIC), "first bit survives");
+    f = f + check(rich.TextStyle.has_flag(two, rich.TEXT_FLAG_UNDERLINE), "second bit is set");
+    f = f + check(two.flags == 3, "flags accumulate to 0b11");
+    f = f + check(!rich.TextStyle.is_strikethrough(two), "strike stays clear");
+
+    const three: rich.TextStyle = rich.TextStyle.with_flag(two, rich.TEXT_FLAG_TABULAR_NUMS);
+    f = f + check(three.flags == 11, "flags accumulate to 0b1011");
+    f = f + check(rich.TextStyle.is_tabular_nums(three), "tabular nums set");
+    f = f + check(rich.TextStyle.has_flag(three, 8), "has_flag matches a set bit");
+    f = f + check(!rich.TextStyle.has_flag(three, 4), "has_flag misses an unset bit");
+    f = f + check(!rich.TextStyle.has_flag(three, 12), "has_flag needs every bit");
+
+    // TextOverflow carries a payload; the policy enums compare structurally.
+    const fade: rich.TextOverflow = rich.TextOverflow.FadeEnd(120);
+    f = f + check(fade != rich.TextOverflow.Clip, "FadeEnd differs from Clip");
+    f = f + check(fade == rich.TextOverflow.FadeEnd(120), "FadeEnd compares by payload");
+    var faded: u32 = 0;
+    match fade {
+        rich.TextOverflow.FadeEnd(w) => { faded = w; }
+        _ => { faded = 0; }
+    }
+    f = f + check(faded == 120, "FadeEnd payload extracts");
+
+    f = f + check(rich.TextWrap.Anywhere != rich.TextWrap.Words, "TextWrap variants differ");
+    f = f + check(rich.TextAlign.Center != rich.TextAlign.Start, "TextAlign variants differ");
+    f = f + check(rich.TextDirection.Rtl != rich.TextDirection.Ltr, "TextDirection variants differ");
+    f = f + check(rich.AtomAlign.Top != rich.AtomAlign.Baseline, "AtomAlign variants differ");
+    return f;
+}
+
+// ---- font metric resolution ---------------------------------------------------
+
+fn check_metrics() -> u32 {
+    var f: u32 = 0;
+    const m: rich.RichFontMetrics = metrics(80, 20, 10);
+    f = f + check(rich.RichFontMetrics.line_height(m) == 110, "line height is asc + desc + leading");
+    f = f + check(rich.RichFontMetrics.baseline(m) == 85, "baseline is leading / 2 + ascent");
+
+    // Negative components clamp to zero before summing.
+    const bad: rich.RichFontMetrics = metrics(-5, -1, -3);
+    f = f + check(rich.RichFontMetrics.line_height(bad) == 0, "negative metrics clamp to zero");
+    f = f + check(rich.RichFontMetrics.baseline(bad) == 0, "negative baseline clamps to zero");
+
+    // Auto leading (line_height == 0): half-leading splits over asc/desc.
+    const auto: (i64, i64) = rich.effective_text_metrics(rich.TextStyle.default(), m);
+    f = f + check(auto.0 == 85 && auto.1 == 25, "auto half-leading splits (85, 25)");
+
+    // Explicit line height above asc + desc.
+    var tall: rich.TextStyle = rich.TextStyle.default();
+    tall.line_height = pt(200);
+    const roomy: (i64, i64) = rich.effective_text_metrics(tall, m);
+    f = f + check(roomy.0 == 130 && roomy.1 == 70, "roomy line height splits (130, 70)");
+
+    // Explicit line height below asc + desc: negative half-leading.
+    var tight: rich.TextStyle = rich.TextStyle.default();
+    tight.line_height = pt(50);
+    const cramped: (i64, i64) = rich.effective_text_metrics(tight, m);
+    f = f + check(cramped.0 == 55 && cramped.1 == 0, "cramped line height clamps descent (55, 0)");
+    return f;
+}
+
+// ---- document build, span queries, style resolution --------------------------
+
+fn check_doc() -> u32 {
+    var f: u32 = 0;
+    var doc: rich.RichDoc = rich.RichDoc.new();
+    f = f + check(doc.text.len() == 0, "new doc has empty text");
+    f = f + check(doc.styles.len() == 0, "fresh doc has no styles");
+    f = f + check(doc.items.len() == 0, "fresh doc has no items");
+
+    // Style table: 0 paragraph, 1 body, 2 accent, 3 tabular.
+    const para: rich.TextStyle = rich.TextStyle.default();
+    const plain: rich.TextStyle = rich.TextStyle.default();
+    var accent: rich.TextStyle = rich.TextStyle.default();
+    accent.color = theme.TOK_INK_ACCENT;
+    accent.font = theme.FontSlot.Display;
+    accent.flags = rich.TEXT_FLAG_ITALIC | rich.TEXT_FLAG_UNDERLINE;
+    var tabular: rich.TextStyle = rich.TextStyle.default();
+    tabular.flags = rich.TEXT_FLAG_STRIKETHROUGH | rich.TEXT_FLAG_TABULAR_NUMS;
+    tabular.weight = 700;
+
+    f = f + check((doc.push_style(para) or 0) == 0, "push_style para returns slot 0");
+    f = f + check((doc.push_style(plain) or 0) == 1, "push_style body returns slot 1");
+    f = f + check((doc.push_style(accent) or 0) == 2, "push_style accent returns slot 2");
+    f = f + check((doc.push_style(tabular) or 0) == 3, "push_style tabular returns slot 3");
+
+    // Plain run, styled run, tagged run, punctuation, and a multi-byte run.
+    f = f + check((doc.push_text("Hello ", 1) or 0) == 0, "push_text plain is item 0");
+    f = f + check((doc.push_text_tagged("world", 2, 7) or 0) == 1, "tagged run is item 1");
+    f = f + check((doc.push_text("!", 1) or 0) == 2, "punctuation run is item 2");
+    f = f + check((doc.push_text("漢", 1) or 0) == 3, "3-byte run is item 3");
+
+    // An indivisible inline atom on the tabular style.
+    const atom: rich.InlineAtom = rich.InlineAtom {
+        width: 640,
+        height: 896,
+        baseline: 704,
+        id: 42,
+        style_ix: 3,
+        align: rich.AtomAlign.Baseline,
+    };
+    f = f + check((doc.push_atom(atom) or 0) == 4, "atom is item 4");
+
+    // The backing buffer is the concatenation of every pushed span.
+    const all_text: str = doc.text.as_str();
+    f = f + check(eq_bytes(all_text, "Hello world!漢"), "text is the span concatenation");
+    f = f + check(all_text.len == 15, "text is 15 bytes (6 + 5 + 1 + 3)");
+    f = f + check(doc.items.len() == 5, "five items");
+    f = f + check(doc.styles.len() == 4, "four style slots");
+
+    // Spans are byte ranges into that buffer, with tag and style slot.
+    const s0: rich.TextSpan = span_at(^doc, 0);
+    f = f + check(s0.start == 0 && s0.len == 6, "span 0 starts at 0, length 6");
+    f = f + check(s0.tag == 0 && s0.style_ix == 1, "span 0 has tag 0 and style 1");
+    const s1: rich.TextSpan = span_at(^doc, 1);
+    f = f + check(s1.start == 6 && s1.len == 5, "span 1 starts at 6, length 5");
+    f = f + check(s1.tag == 7 && s1.style_ix == 2, "span 1 keeps tag 7 and style 2");
+    const s2: rich.TextSpan = span_at(^doc, 2);
+    f = f + check(s2.start == 11 && s2.len == 1 && s2.tag == 0, "span 2 = (11, 1, tag 0)");
+    f = f + check(s2.style_ix == 1, "span 2 uses style 1");
+    const s3: rich.TextSpan = span_at(^doc, 3);
+    f = f + check(s3.start == 12 && s3.len == 3, "span 3 starts at 12, length 3");
+    f = f + check(s3.style_ix == 1, "span 3 uses style 1");
+
+    // The atom item round-trips untouched.
+    match doc.items.get(4) {
+        rich.RichItem.Atom(a) => {
+            f = f + check(a.id == 42 && a.width == 640, "atom id and width round-trip");
+            f = f + check(a.height == 896 && a.baseline == 704, "atom height and baseline round-trip");
+            f = f + check(a.style_ix == 3, "atom style slot round-trips");
+            f = f + check(a.align == rich.AtomAlign.Baseline, "atom align round-trips");
+        }
+        rich.RichItem.Text(_) => { f = f + check(false, "item 4 should be an atom"); }
+    }
+
+    // Attribute resolution straight off the stored styles.
+    const st2: rich.TextStyle = doc.styles.get(2);
+    f = f + check(rich.TextStyle.is_italic(st2), "style 2 is italic");
+    f = f + check(rich.TextStyle.is_underline(st2), "style 2 is underlined");
+    f = f + check(!rich.TextStyle.is_strikethrough(st2), "style 2 is not struck through");
+    f = f + check(st2.color.ix == theme.TOK_INK_ACCENT.ix, "style 2 uses the accent color");
+    f = f + check(st2.font == theme.FontSlot.Display, "style 2 uses the display font");
+    const st3: rich.TextStyle = doc.styles.get(3);
+    f = f + check(rich.TextStyle.is_strikethrough(st3), "style 3 is struck through");
+    f = f + check(rich.TextStyle.is_tabular_nums(st3), "style 3 is tabular");
+    f = f + check(!rich.TextStyle.is_italic(st3), "style 3 is not italic");
+    f = f + check(st3.weight == 700, "style 3 weight is 700");
+    f = f + check(st3.overflow == rich.TextOverflow.Clip, "style 3 overflow is Clip");
+
+    // Builders reject a style slot that was never pushed.
+    match doc.push_text("nope", 9) {
+        Err(e) => { f = f + check(e == rich.RichError.InvalidStyle(5, 9), "push_text bad style -> InvalidStyle(5, 9)"); }
+        Ok(_) => { f = f + check(false, "push_text with style 9 must fail"); }
+    }
+    match doc.push_atom(rich.InlineAtom { width: 0, height: 0, baseline: 0, id: 0, style_ix: 9, align: rich.AtomAlign.Center }) {
+        Err(e) => { f = f + check(e == rich.RichError.InvalidStyle(5, 9), "push_atom with style 9 must fail"); }
+        Ok(_) => { f = f + check(false, "push_atom with style 9 must fail"); }
+    }
+    f = f + check(doc.items.len() == 5, "rejected pushes add no items");
+
+    // The intact document validates.
+    match doc.validate() {
+        Ok(_) => { f = f + check(true, "intact document validates"); }
+        Err(_) => { f = f + check(false, "intact document must validate"); }
+    }
+
+    // clear() empties everything but keeps the buffers for warm reuse.
+    const text_cap: usize = doc.text.capacity();
+    const style_cap: usize = doc.styles.capacity();
+    rich.RichDoc.clear(^doc);
+    f = f + check(doc.text.len() == 0, "clear empties text");
+    f = f + check(doc.styles.len() == 0, "clear empties the style table");
+    f = f + check(doc.items.len() == 0, "clear empties the item list");
+    f = f + check(text_cap > 0 && doc.text.capacity() >= text_cap, "clear retains text capacity");
+    f = f + check(style_cap > 0 && doc.styles.capacity() >= style_cap, "clear retains style capacity");
+    return f;
+}
+
+// Reads item `ix` as a text span (Callers only pass text items).
+fn span_at(doc: ^rich.RichDoc, ix: usize) -> rich.TextSpan {
+    var out: rich.TextSpan = rich.TextSpan { start: 0, len: 0, tag: 0, style_ix: 0 };
+    match doc.items.get(ix) {
+        rich.RichItem.Text(sp) => { out = sp; }
+        rich.RichItem.Atom(_) => {}
+    }
+    return out;
+}
+
+// ---- validation failures ------------------------------------------------------
+
+fn check_validation() -> u32 {
+    var f: u32 = 0;
+    var slot16: u16 = 0;
+    var slot32: u32 = 0;
+
+    // A text span running past the end of the backing buffer.
+    var oob: rich.RichDoc = rich.RichDoc.new();
+    slot16 = (oob.push_style(rich.TextStyle.default()) or 0);
+    slot32 = (oob.push_text("ab", 0) or 0);
+    rewrite(^oob, 0, 1, 99);
+    match oob.validate() {
+        Err(e) => { f = f + check(e == rich.RichError.SpanOutOfBounds(0, 1, 99), "span past the end is SpanOutOfBounds"); }
+        Ok(_) => { f = f + check(false, "out-of-bounds span must fail validation"); }
+    }
+
+    // A span starting inside a 2-byte UTF-8 sequence.
+    var head: rich.RichDoc = rich.RichDoc.new();
+    slot16 = (head.push_style(rich.TextStyle.default()) or 0);
+    slot32 = (head.push_text("aéc", 0) or 0);
+    rewrite(^head, 0, 2, 1);
+    match head.validate() {
+        Err(e) => {
+            f = f + check(e == rich.RichError.SpanNotCharBoundary(0, 2), "mid-sequence start is SpanNotCharBoundary");
+        }
+        Ok(_) => { f = f + check(false, "mid-sequence start must fail validation"); }
+    }
+    // A span ending inside a 3-byte sequence.
+    // A span ending inside that same 2-byte sequence.
+    var tail: rich.RichDoc = rich.RichDoc.new();
+    slot16 = (tail.push_style(rich.TextStyle.default()) or 0);
+    slot32 = (tail.push_text("a漢c", 0) or 0);
+    rewrite(^tail, 0, 0, 3);
+    match tail.validate() {
+        Err(e) => {
+            f = f + check(e == rich.RichError.SpanNotCharBoundary(0, 3), "mid-sequence end reports the end offset");
+        }
+        Ok(_) => { f = f + check(false, "mid-sequence end must fail validation"); }
+    }
+
+    // A dangling style slot, which the builders would never produce.
+    var dangling: rich.RichDoc = rich.RichDoc.new();
+    slot16 = (dangling.push_style(rich.TextStyle.default()) or 0);
+    slot32 = (dangling.push_text("ok", 0) or 0);
+    retarget(^dangling, 0, 4);
+    match dangling.validate() {
+        Err(e) => { f = f + check(e == rich.RichError.InvalidStyle(0, 4), "dangling style slot is InvalidStyle"); }
+        Ok(_) => { f = f + check(false, "dangling style slot must fail validation"); }
+    }
+
+    // An atom-only document validates too.
+    var atoms: rich.RichDoc = rich.RichDoc.new();
+    slot16 = (atoms.push_style(rich.TextStyle.default()) or 0);
+    slot32 = (atoms.push_atom(rich.InlineAtom {
+        width: 8,
+        height: 8,
+        baseline: 6,
+        id: 1,
+        style_ix: 0,
+        align: rich.AtomAlign.Center,
+    }) or 0);
+    match atoms.validate() {
+        Ok(_) => { f = f + check(true, "atom-only document validates"); }
+        Err(_) => { f = f + check(false, "atom-only document must validate"); }
+    }
+    return f;
+}
+
+// Points item `ix` at the byte range `(start, len)`, keeping tag and style.
+fn rewrite(doc: ^rich.RichDoc, ix: usize, start: u32, len: u32) -> void {
+    var it: rich.RichItem = doc.items.get(ix);
+    match it {
+        rich.RichItem.Text(sp) => {
+            var sp2: rich.TextSpan = sp;
+            sp2.start = start;
+            sp2.len = len;
+            doc.items.set(ix, rich.RichItem.Text(sp2));
+        }
+        rich.RichItem.Atom(_) => {}
+    }
+}
+
+// Points item `ix` at style slot `style_ix`, keeping its byte range.
+fn retarget(doc: ^rich.RichDoc, ix: usize, style_ix: u16) -> void {
+    var it: rich.RichItem = doc.items.get(ix);
+    match it {
+        rich.RichItem.Text(sp) => {
+            var sp2: rich.TextSpan = sp;
+            sp2.style_ix = style_ix;
+            doc.items.set(ix, rich.RichItem.Text(sp2));
+        }
+        rich.RichItem.Atom(_) => {}
+    }
+}
+
+// ---- measurement ---------------------------------------------------------------
+
+fn check_measure() -> u32 {
+    var f: u32 = 0;
+    const fm: rich.FixedMeasurer = rich.FixedMeasurer.new(64, metrics(80, 20, 10));
+    f = f + check(fm.char_width == 64, "FixedMeasurer.new keeps char_width");
+    f = f + check(fm.font_metrics.ascent == 80, "FixedMeasurer.new keeps font metrics");
+
+    const plain: rich.TextStyle = rich.TextStyle.default();
+    // Five scalars at 64 units each.
+    f = f + check(fm.measure_text("Hello", plain) == 320, "five scalars measure 320");
+    // Letter spacing applies between adjacent scalars only.
+    var spaced: rich.TextStyle = rich.TextStyle.default();
+    spaced.letter_spacing = pt(8);
+    f = f + check(fm.measure_text("abcd", spaced) == 280, "letter spacing adds three gaps");
+    // Empty text measures zero.
+    f = f + check(fm.measure_text("", plain) == 0, "empty text measures 0");
+    // A negative advance clamps to zero.
+    const neg: rich.FixedMeasurer = rich.FixedMeasurer.new(-8, metrics(80, 20, 0));
+    f = f + check(neg.measure_text("abc", plain) == 0, "negative char width clamps to zero");
+    // Multibyte scalars count once each (U+6F22 is three UTF-8 bytes).
+    f = f + check(fm.measure_text("漢", plain) == 64, "3-byte scalar counts once");
+
+    // Through the RichMeasurer protocol: byte ranges of one shared buffer.
+    const buf: str = "Hello world";
+    f = f + check(rich.measure_slice(rich.FixedMeasurer, &fm, buf, 0, 5, plain) == 320, "measure_slice [0, 5)");
+    f = f + check(rich.measure_slice(rich.FixedMeasurer, &fm, buf, 6, 11, plain) == 320, "measure_slice [6, 11)");
+    f = f + check(rich.measure_slice(rich.FixedMeasurer, &fm, buf, 4, 4, plain) == 0, "empty range measures 0");
+
+    // metrics() reports the measurer's own font metrics.
+    const got: rich.RichFontMetrics = fm.metrics(spaced);
+    f = f + check(got.ascent == 80 && got.descent == 20, "metrics reports ascent and descent");
+    f = f + check(got.leading == 10 && got.cap_height == 0, "metrics reports leading");
+
+    // The canonical ellipsis is U+2026: three UTF-8 bytes.
+    f = f + check(rich.RICH_ELLIPSIS.len == 3, "RICH_ELLIPSIS is three bytes");
+    f = f + check(eq_bytes(rich.RICH_ELLIPSIS, "…"), "RICH_ELLIPSIS is U+2026");
+    return f;
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+    fails = fails + check_styles();
+    fails = fails + check_metrics();
+    fails = fails + check_doc();
+    fails = fails + check_validation();
+    fails = fails + check_measure();
+    if fails != 0 {
+        io.println("FAIL count:", fails);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

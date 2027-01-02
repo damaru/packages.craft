@@ -1,0 +1,259 @@
+// chrome.craft — Phase-11 kit chrome and navigation widgets (task P11.1).
+//
+// Port of the upstream tui/kit/chrome (118 lines): `panel`, `card`,
+// `status_bar`, `key_hints`, and `tabs`. These compose the P8 `View<Msg>`
+// builder (src/view.craft) and the leaf emitters (src/leaves.craft) into the
+// chrome widgets Upstream ships in `tui/kit/chrome` (upstream).
+//
+// Deviations from upstream (recorded in examples/tui/PORT-PLAN.md under P11.1):
+//   * Upstream marks the container widgets `@inline` and gives them a trailing
+//     closure body (`panel(v, key, title, layout) { ... }`). Craft has no
+//     trailing closures and a closure cannot capture a generic `View(M)` (the
+//     P8.1 note), so `panel` / `card` take a named `body: (^View(M)) -> void`
+//     callback, open the container, run the body, and close it, returning the
+//     close's `ViewErr` (the same shape as the `View` block forms in
+//     view.craft). Upstream's `defer v.end(move g)` becomes that explicit close.
+//   * `status_bar` / `key_hints` / `tabs` emit their children inline: Upstream
+//     lays them out inside a `row_keyed` block whose children are emitted as
+//     the block body, so the port opens the keyed row, emits the same children
+//     inline, and closes it — no callback.
+//   * Upstream's `Box { background, .., ..layout }` struct spread has no Craft
+//     counterpart, so `resolve_panel_box` / `resolve_card_box` copy the passed
+//     box and overwrite the resolved fields in place.
+//   * Upstream's `View.text(v, s, foreground:, attributes:, bold:)` named-arg form
+//     maps to `leaves.text(M, v, s, TextOptions { ... })`; the rich block
+//     `v.rich { ... }` maps to `open_rich` + `leaves.span` + `end_rich`.
+//
+// The public API mirrors Upstream's names and semantics; see PORT-PLAN.md P11.1.
+
+use vec = include(std/vec.craft);
+use sty = include(../style.craft);
+use theme = include(../theme.craft);
+use view = include(../view.craft);
+use leaves = include(../leaves.craft);
+
+// ---- data ---------------------------------------------------------------------------
+
+/// One keybinding hint rendered by `key_hints`: a bold accent key plus a quiet
+/// label, separated by a space.
+pub struct KeyHint {
+    pub key: str,
+    pub label: str,
+}
+
+/// One display-only tab entry rendered by `tabs`.
+pub struct TabItem {
+    pub label: str,
+}
+
+// ---- shared helpers -------------------------------------------------------------------------
+
+/// Emits a bold title text leaf followed by a single-line divider when `title`
+/// is non-empty. Upstream's `tui.kit.emit_title`: the title uses the theme's
+/// `title` pen forced bold, the divider uses the theme `border` colour.
+pub fn emit_title(M: type, v: ^view.View(M), title: str) {
+    if title.len() == 0 {
+        return;
+    }
+    const th: theme.Theme = v.theme;
+    var to: sty.TextOptions = leaves.text_options();
+    to.foreground = th.title.foreground;
+    to.attributes = th.title.attributes;
+    to.bold = true;
+    leaves.text(M, v, title, to);
+    var dopt: sty.DividerOptions = leaves.divider_options();
+    dopt.foreground = th.border;
+    dopt.border = sty.Border.Single;
+    leaves.divider(M, v, dopt);
+}
+
+/// Applies the `panel` defaults (`background = th.base`, `border_color =
+/// th.border`, `padding = Insets.x(1)`) to any field left at its default,
+/// matching Upstream's `resolve_panel_box`. Other fields are kept as passed.
+pub fn resolve_panel_box(layout: sty.Box, th: theme.Theme) -> sty.Box {
+    var b: sty.Box = layout;
+    if b.background.is_default() {
+        b.background = th.base;
+    }
+    if b.border_color.is_default() {
+        b.border_color = th.border;
+    }
+    if b.padding == sty.Insets.zero() {
+        b.padding = sty.Insets.x(1);
+    }
+    return b;
+}
+
+/// Applies the `card` defaults (`background = th.raised`, `border = Rounded`,
+/// `border_color = th.border`, `padding = Insets.x(1)`) to any field left at
+/// its default, matching Upstream's `resolve_card_box`. Other fields are kept.
+pub fn resolve_card_box(layout: sty.Box, th: theme.Theme) -> sty.Box {
+    var b: sty.Box = layout;
+    if b.background.is_default() {
+        b.background = th.raised;
+    }
+    if b.border == sty.Border.None {
+        b.border = sty.Border.Rounded;
+    }
+    if b.border_color.is_default() {
+        b.border_color = th.border;
+    }
+    if b.padding == sty.Insets.zero() {
+        b.padding = sty.Insets.x(1);
+    }
+    return b;
+}
+
+// ---- containers ---------------------------------------------------------------------------------
+
+/// Bordered content panel with an optional bold title and divider.
+///
+/// Opens a keyed vertical stack sized by `resolve_panel_box(layout, theme)`,
+/// emits the title (when non-empty), runs `body` inside the container, then
+/// closes it. Returns the close's `ViewErr`.
+pub fn panel(
+    M: type,
+    v: ^view.View(M),
+    key: str,
+    title: str,
+    layout: sty.Box,
+    body: (^view.View(M)) -> void,
+) -> view.ViewErr {
+    const th: theme.Theme = v.theme;
+    const b: sty.Box = resolve_panel_box(layout, th);
+    const g: view.Group = v.open_col_keyed(key, b);
+    emit_title(M, v, title);
+    body(v);
+    return v.end(g);
+}
+
+/// Rounded raised card container.
+///
+/// Like `panel` but without a title: opens a keyed vertical stack sized by
+/// `resolve_card_box(layout, theme)` (raised background, rounded border),
+/// runs `body`, closes it, and returns the close's `ViewErr`.
+pub fn card(
+    M: type,
+    v: ^view.View(M),
+    key: str,
+    layout: sty.Box,
+    body: (^view.View(M)) -> void,
+) -> view.ViewErr {
+    const th: theme.Theme = v.theme;
+    const b: sty.Box = resolve_card_box(layout, th);
+    const g: view.Group = v.open_col_keyed(key, b);
+    body(v);
+    return v.end(g);
+}
+
+// ---- single-row chrome ----------------------------------------------------------------------------
+
+/// Single-row status bar: bold left text, a flexible spacer, quiet right text.
+///
+/// A keyed row (`width: Fill`, `height: Fixed(1)`, `gap: 1`, raised background,
+/// horizontal padding 1). Returns the close's `ViewErr`.
+pub fn status_bar(M: type, v: ^view.View(M), key: str, left: str, right: str) -> view.ViewErr {
+    const th: theme.Theme = v.theme;
+    var b: sty.Box = sty.Box.hug();
+    b.width = sty.Sizing.Fill;
+    b.height = sty.Sizing.Fixed(1);
+    b.gap = 1;
+    b.background = th.raised;
+    b.padding = sty.Insets.x(1);
+    const g: view.Group = v.open_row_keyed(key, b);
+    var lt: sty.TextOptions = leaves.text_options();
+    lt.foreground = th.text.foreground;
+    lt.attributes = th.text.attributes;
+    lt.bold = true;
+    leaves.text(M, v, left, lt);
+    leaves.spacer(M, v, sty.Sizing.Fill, sty.Sizing.Fixed(1));
+    var rt: sty.TextOptions = leaves.text_options();
+    rt.foreground = th.quiet.foreground;
+    rt.attributes = th.quiet.attributes;
+    leaves.text(M, v, right, rt);
+    return v.end(g);
+}
+
+/// Single-row keybinding hints: one `RichText` leaf per hint carrying a bold
+/// accent key, a separator space, and a quiet label. The row is `width: Fill`,
+/// `height: Fixed(1)`, `gap: 2`, horizontal padding 1.
+pub fn key_hints(
+    M: type,
+    v: ^view.View(M),
+    key: str,
+    hints: &vec.Vec(KeyHint),
+) -> view.ViewErr {
+    const th: theme.Theme = v.theme;
+    var key_st: sty.Style = sty.Style.plain();
+    key_st.foreground = th.accent.foreground;
+    key_st.attributes = th.accent.attributes;
+    key_st.bold = true;
+    var sep_st: sty.Style = sty.Style.plain();
+    sep_st.foreground = th.quiet.foreground;
+    var lbl_st: sty.Style = sty.Style.plain();
+    lbl_st.foreground = th.quiet.foreground;
+    lbl_st.attributes = th.quiet.attributes;
+
+    var b: sty.Box = sty.Box.hug();
+    b.width = sty.Sizing.Fill;
+    b.height = sty.Sizing.Fixed(1);
+    b.gap = 2;
+    b.padding = sty.Insets.x(1);
+    const row: view.Group = v.open_row_keyed(key, b);
+
+    const n: usize = hints.len();
+    var i: usize = 0;
+    while i < n {
+        const rich: view.RichGroup = v.open_rich(leaves.text_options());
+        leaves.span(M, v, hints.get(i).key, key_st);
+        leaves.span(M, v, " ", sep_st);
+        leaves.span(M, v, hints.get(i).label, lbl_st);
+        const _e: view.ViewErr = v.end_rich(rich);
+        i = i + 1;
+    }
+    return v.end(row);
+}
+
+/// Single-row tab strip with the active tab highlighted.
+///
+/// Each item is a badge; the item at index `active` uses the accent-on-selected
+/// style (bold + underline), the rest the quiet style. The row has a sunken
+/// background, horizontal padding 1, and gap 1. Returns the close's `ViewErr`.
+pub fn tabs(
+    M: type,
+    v: ^view.View(M),
+    key: str,
+    items: &vec.Vec(TabItem),
+    active: u64,
+) -> view.ViewErr {
+    const th: theme.Theme = v.theme;
+    var active_st: sty.Style = sty.Style.plain();
+    active_st.foreground = th.accent.foreground;
+    active_st.background = th.selected;
+    active_st.attributes = th.accent.attributes;
+    active_st.bold = true;
+    active_st.underline = true;
+    var idle_st: sty.Style = sty.Style.plain();
+    idle_st.foreground = th.quiet.foreground;
+    idle_st.attributes = th.quiet.attributes;
+
+    var b: sty.Box = sty.Box.hug();
+    b.width = sty.Sizing.Fill;
+    b.height = sty.Sizing.Fixed(1);
+    b.gap = 1;
+    b.background = th.sunken;
+    b.padding = sty.Insets.x(1);
+    const row: view.Group = v.open_row_keyed(key, b);
+
+    const n: usize = items.len();
+    var i: usize = 0;
+    while i < n {
+        var st: sty.Style = idle_st;
+        if i as u64 == active {
+            st = active_st;
+        }
+        leaves.badge(M, v, items.get(i).label, st);
+        i = i + 1;
+    }
+    return v.end(row);
+}

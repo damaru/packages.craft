@@ -1,0 +1,148 @@
+// p1_style.craft — P1.1 demo: exercise the completed style vocabulary.
+//
+// Builds Box/Scroll/Overlay values, runs every conversion in both directions
+// (Box <-> Scroll, Box <-> Overlay), exercises Border.to_term for all nine
+// tui border styles, Style.to_text, and TextOptions.to_style, and prints the
+// resolved fields. Prints PASS and exits 0 when everything matches; prints
+// FAIL lines and exits non-zero otherwise.
+
+use io = include(std/io.craft);
+use color = include(../tokens/src/cell_bits.craft);
+use style = include(../src/style.craft);
+use tborder = include(../terminal/src/border.craft);
+
+// Labelled check: prints FAIL with the description when `ok` is false.
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+// Names a Sizing for readable dumps (payload variants spelled out).
+fn sizing_name(s: style.Sizing) -> str {
+    return match s {
+        style.Sizing.Hug => { "Hug" }
+        style.Sizing.Fill => { "Fill" }
+        style.Sizing.Fixed(cells) => { "Fixed" }
+        style.Sizing.FillWeight(w) => { "FillWeight" }
+        style.Sizing.Percent(p) => { "Percent" }
+    };
+}
+
+fn border_name(b: style.Border) -> str {
+    if b == style.Border.None { return "None"; }
+    if b == style.Border.Single { return "Single"; }
+    if b == style.Border.Rounded { return "Rounded"; }
+    if b == style.Border.Double { return "Double"; }
+    if b == style.Border.Thick { return "Thick"; }
+    if b == style.Border.LeftThick { return "LeftThick"; }
+    if b == style.Border.LeftThin { return "LeftThin"; }
+    if b == style.Border.SplitThick { return "SplitThick"; }
+    return "TopThin";
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+
+    // ---- Box constructors -----------------------------------------------------
+    const hug: style.Box = style.Box.hug();
+    fails = fails + check(hug.width == style.Sizing.Hug && hug.height == style.Sizing.Hug, "Box.hug sizes are Hug");
+    fails = fails + check(hug.align == style.Align.Stretch, "Box.hug align is Stretch");
+    fails = fails + check(hug.border == style.Border.None, "Box.hug border is None");
+
+    const fill: style.Box = style.Box.fill();
+    fails = fails + check(fill.width == style.Sizing.Fill && fill.height == style.Sizing.Fill, "Box.fill sizes are Fill");
+
+    const fixed: style.Box = style.Box.fixed(10, 4);
+    fails = fails + check(fixed.width == style.Sizing.Fixed(10), "Box.fixed width is Fixed(10)");
+    fails = fails + check(fixed.height == style.Sizing.Fixed(4), "Box.fixed height is Fixed(4)");
+
+    const row: style.Box = style.Box.row(2);
+    fails = fails + check(row.gap == 2, "Box.row gap is 2");
+    fails = fails + check(row.align == style.Align.Center, "Box.row align is Center");
+
+    io.println("Box constructors: hug/fill/fixed/row built; fixed =", sizing_name(fixed.width), sizing_name(fixed.height));
+
+    // ---- Box -> Scroll -> Box --------------------------------------------------
+    var src: style.Box = style.Box.fill();
+    src.border = style.Border.Rounded;
+    src.padding = style.Insets.xy(1, 2);
+    src.focusable = true;
+
+    const sc: style.Scroll = style.Box.to_scroll(src);
+    fails = fails + check(sc.width == style.Sizing.Fill && sc.height == style.Sizing.Fill, "to_scroll keeps sizing");
+    fails = fails + check(sc.border == style.Border.Rounded, "to_scroll keeps border");
+    fails = fails + check(sc.padding.top == 2 && sc.padding.left == 1, "to_scroll keeps padding");
+    fails = fails + check(sc.offset_x == 0 && sc.offset_y == 0, "to_scroll zeroes offsets");
+    fails = fails + check(sc.scrollbar, "to_scroll enables scrollbar");
+    fails = fails + check(sc.focusable, "to_scroll keeps focusable");
+
+    const back: style.Box = style.Scroll.to_box(sc);
+    fails = fails + check(back.width == src.width && back.border == src.border, "Scroll.to_box round-trips layout");
+    fails = fails + check(back.clip, "Scroll.to_box forces clip");
+    fails = fails + check(back.focusable == src.focusable, "Scroll.to_box keeps focusable");
+    // Scroll -> Box -> Scroll must be identity on the scroll fields.
+    const sc2: style.Scroll = style.Box.to_scroll(back);
+    fails = fails + check(sc2 == sc, "Box.to_scroll(Scroll.to_box(s)) == s");
+
+    io.println("Box->Scroll->Box round-trip ok; clip =", back.clip, "scrollbar =", sc.scrollbar);
+
+    // ---- Box -> Overlay -> Box ------------------------------------------------
+    const ov: style.Overlay = style.Box.to_overlay(src);
+    fails = fails + check(ov.width == style.Sizing.Fill, "to_overlay keeps sizing");
+    fails = fails + check(ov.anchor == style.Anchor.Center, "to_overlay anchors center");
+    fails = fails + check(ov.backdrop && ov.trap_focus, "to_overlay enables backdrop + focus trap");
+    fails = fails + check(ov.offset_x == 0 && ov.offset_y == 0, "to_overlay zeroes offsets");
+
+    const ob: style.Box = style.Overlay.to_box(ov);
+    fails = fails + check(ob.width == src.width && ob.border == src.border, "Overlay.to_box round-trips layout");
+    fails = fails + check(ob.clip, "Overlay.to_box forces clip");
+
+    io.println("Box->Overlay->Box round-trip ok; anchor = Center, clip =", ob.clip);
+
+    // ---- Border.to_term --------------------------------------------------------
+    // Wrapped in locals because Craft has no function pointers here; direct calls below.
+    fails = fails + check(style.Border.to_term(style.Border.None) == tborder.Border.Single, "to_term(None) = Single");
+    fails = fails + check(style.Border.to_term(style.Border.Single) == tborder.Border.Single, "to_term(Single) = Single");
+    fails = fails + check(style.Border.to_term(style.Border.Rounded) == tborder.Border.Rounded, "to_term(Rounded) = Rounded");
+    fails = fails + check(style.Border.to_term(style.Border.Double) == tborder.Border.Double, "to_term(Double) = Double");
+    fails = fails + check(style.Border.to_term(style.Border.Thick) == tborder.Border.Thick, "to_term(Thick) = Thick");
+    fails = fails + check(style.Border.to_term(style.Border.LeftThick) == tborder.Border.Thick, "to_term(LeftThick) = Thick");
+    fails = fails + check(style.Border.to_term(style.Border.LeftThin) == tborder.Border.Single, "to_term(LeftThin) = Single");
+    fails = fails + check(style.Border.to_term(style.Border.SplitThick) == tborder.Border.Thick, "to_term(SplitThick) = Thick");
+    fails = fails + check(style.Border.to_term(style.Border.TopThin) == tborder.Border.Single, "to_term(TopThin) = Single");
+    io.println("Border.to_term mapped all nine tui borders to terminal.Border");
+
+    // Border inset/partial sanity (pre-existing API, exercised for coverage).
+    fails = fails + check(style.Border.is_partial(style.Border.SplitThick), "SplitThick is partial");
+    fails = fails + check(!style.Border.is_partial(style.Border.Double), "Double is not partial");
+    const ins: style.Insets = style.Border.insets(style.Border.LeftThick);
+    fails = fails + check(ins.left == 1 && ins.top == 0, "LeftThick insets left only");
+
+    // ---- Style.to_text and TextOptions.to_style --------------------------------
+    var st: style.Style = style.Style.plain();
+    st.foreground = color.PackedColor.rgb(220, 30, 40);
+    st.bold = true;
+    st.underline = true;
+    const tx: style.TextOptions = style.Style.to_text(st);
+    fails = fails + check(tx.width == style.Sizing.Hug && tx.height == style.Sizing.Hug, "to_text hugs");
+    fails = fails + check(tx.align == style.TextAlign.Start, "to_text aligns start");
+    fails = fails + check(tx.cut == style.Cut.Right, "to_text cuts right");
+    fails = fails + check(tx.attributes == (style.Style.resolved_attributes(st)), "to_text carries resolved attrs");
+    fails = fails + check(!tx.bold && tx.attributes != 0, "to_text folds bold flag into attrs mask");
+
+    const st2: style.Style = style.TextOptions.to_style(tx);
+    fails = fails + check(st2.foreground.raw == st.foreground.raw, "to_style round-trips foreground");
+    fails = fails + check(style.Style.equal(st, st2), "Style.to_text -> TextOptions.to_style is equal");
+
+    io.println("Style.to_text / TextOptions.to_style round-trip ok");
+
+    if fails != 0 {
+        io.println(fails, "check(s) FAILED");
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

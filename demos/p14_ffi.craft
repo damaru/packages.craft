@@ -1,0 +1,102 @@
+// p14_ffi.craft — P14.6(i) demo: PTY FFI primitives (spawn/read/stop).
+//
+// Drives examples/tui/src/kit/pty_ffi.craft headlessly: spawns /bin/echo of
+// a known payload under a fresh pty, reads until the payload appears or an
+// iteration cap is hit, asserts the exact bytes (payload + "\n"), stops the
+// child, and asserts it is no longer alive (reaped, no zombie).
+//
+// Prints PASS and exits 0, or a FAIL line and a non-zero status.
+
+use io = include(std/io.craft);
+use vec = include(std/vec.craft);
+use pty = include(../src/kit/pty_ffi.craft);
+
+const PAYLOAD: str = "pty-ffi-demo-payload-9e4b";
+const READ_GUARD: u32 = 100; // iteration cap: ~3s worst case at 30ms polls
+
+// True when `needle` occurs in `out` as a byte sequence.
+fn contains(out: ^vec.Vec(u8), needle: str) -> bool {
+    if needle.len == 0 || out.len() < needle.len {
+        return false;
+    }
+    var i: usize = 0;
+    while i + needle.len <= out.len() {
+        var ok: bool = true;
+        var j: usize = 0;
+        while j < needle.len {
+            if out.get(i + j) != needle[j] {
+                ok = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if ok {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+pub fn main() -> i32 {
+    // Spawn /bin/echo PAYLOAD under a fresh 24x80 pty.
+    var args: vec.Vec(str) = vec.Vec(str).new();
+    args.push(PAYLOAD);
+    const pid: i32 = pty.pty_spawn("/bin/echo", &args, 24, 80);
+    if pid <= 0 {
+        io.println("FAIL: pty_spawn returned", pid);
+        return 1;
+    }
+
+    // Read until the payload shows up or the iteration cap is hit.
+    var out: vec.Vec(u8) = vec.Vec(u8).new();
+    var found: bool = false;
+    var guard: u32 = 0;
+    while !found && guard < READ_GUARD {
+        const n: i32 = pty.pty_read(pid, ^out, 4096);
+        if n < 0 {
+            io.println("FAIL: pty_read error");
+            return 1;
+        }
+        if contains(^out, PAYLOAD) {
+            found = true;
+        }
+        guard = guard + 1;
+    }
+    if !found {
+        io.println("FAIL: payload never appeared");
+        return 1;
+    }
+
+    // Exact bytes: echo emits PAYLOAD + LF; the pty's ONLCR output post-
+    // processing feeds it back as CR LF, so expect a CRLF trailer.
+    if out.len() != PAYLOAD.len + 2 {
+        io.println("FAIL: unexpected output length", out.len());
+        return 1;
+    }
+    var k: usize = 0;
+    while k < PAYLOAD.len {
+        if out.get(k) != PAYLOAD[k] {
+            io.println("FAIL: byte mismatch at", k);
+            return 1;
+        }
+        k = k + 1;
+    }
+    if out.get(PAYLOAD.len) != 13 || out.get(PAYLOAD.len + 1) != 10 {
+        io.println("FAIL: missing CRLF trailer");
+        return 1;
+    }
+
+    // Stop the child and confirm it is gone (reaped, no zombie left).
+    if pty.pty_stop(pid) != 0 {
+        io.println("FAIL: pty_stop");
+        return 1;
+    }
+    if pty.pty_alive(pid) {
+        io.println("FAIL: child still alive after stop");
+        return 1;
+    }
+
+    io.println("PASS");
+    return 0;
+}

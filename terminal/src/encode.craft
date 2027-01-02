@@ -1,0 +1,1939 @@
+// encode.craft — render a Grid to an ANSI escape-sequence frame.
+//
+// Two paths live here:
+//   * the full-frame `encode` below (pre-P12.3): cursor-home, then per row a
+//     move to column 1 and every cell written, SGR changing only when the
+//     previous cell differed. Glyphs are UTF-8; colors use the demo
+//     convention (0 = default, 1..=16 map to ANSI 0..15).
+//   * the P12.3 diff encoder, upgraded per-cell in P12.7 (section below): a
+//     frame-diff writer over the two-lane cell model — per-cell front/next
+//     comparison with run splitting, SGR delta runs, cursor-move search,
+//     EL/ECH/REP, scroll integration, DEC 2026 sync bracketing.
+//
+use text = include(std/str.craft);
+use g = include(./grid.craft);
+use cm = include(./cell.craft);
+use scroll = include(./scroll.craft);
+use san = include(./sanitize.craft);
+use kitty = include(../../tokens/src/kitty.craft);
+
+// Append the decimal digits of `v`.
+pub fn push_u32(out: ^text.String, v: u32) -> void {
+    if v == 0 {
+        out.push_byte(48);
+        return;
+    }
+    var buf: [10]u8;
+    var n: usize = 0;
+    var x: u32 = v;
+    while x > 0 {
+        buf[n] = 48 + ((x % 10) as u8);
+        n = n + 1;
+        x = x / 10;
+    }
+    var i: usize = n;
+    while i > 0 {
+        i = i - 1;
+        out.push_byte(buf[i]);
+    }
+}
+
+// Append one SGR color parameter. `is_bg` selects 3x/4x vs 9x/10x families.
+fn push_sgr_color(out: ^text.String, is_bg: bool, idx: u32) -> void {
+    if idx == 0 {
+        if is_bg { out.push_str(";49"); } else { out.push_str(";39"); }
+        return;
+    }
+    const c: u32 = idx - 1;
+    if c < 8 {
+        if is_bg { out.push_str(";4"); } else { out.push_str(";3"); }
+        push_u32(out, c);
+    } else {
+        if is_bg { out.push_str(";10"); } else { out.push_str(";9"); }
+        push_u32(out, c - 8);
+    }
+}
+
+// Append the full ANSI frame for `grid` to `out`.
+pub fn encode(grid: ref g.Grid, out: ^text.String) -> void {
+    out.push_str("\x1b[H");
+    var styled: bool = false;
+    var prev_fg: u32 = 0;
+    var prev_bg: u32 = 0;
+    var prev_attr: u16 = 0;
+    var y: u32 = 0;
+    while y < grid.h {
+        out.push_str("\x1b[");
+        push_u32(out, y + 1);
+        out.push_str(";1H");
+        var x: u32 = 0;
+        while x < grid.w {
+            const cell: g.Cell = grid.get(x, y);
+            if !styled || cell.fg != prev_fg || cell.bg != prev_bg || cell.attr != prev_attr {
+                out.push_str("\x1b[0");
+                if (cell.attr & 1) != 0 { out.push_str(";1"); }
+                if (cell.attr & 2) != 0 { out.push_str(";2"); }
+                if (cell.attr & 4) != 0 { out.push_str(";3"); }
+                if (cell.attr & 8) != 0 { out.push_str(";4"); }
+                if (cell.attr & 32) != 0 { out.push_str(";7"); }
+                push_sgr_color(out, false, cell.fg);
+                push_sgr_color(out, true, cell.bg);
+                out.push_str("m");
+                prev_fg = cell.fg;
+                prev_bg = cell.bg;
+                prev_attr = cell.attr;
+                styled = true;
+            }
+            if cell.ch == 0 || cell.ch == 32 {
+                out.push_byte(32);
+            } else {
+                out.push_char(cell.ch as char);
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    out.push_str("\x1b[0m");
+}
+// =============================================================================
+// P12.3 — the full diff-based ANSI encoder (port of the frame-diff core of
+// the upstream terminal/encode), upgraded per-cell in P12.7.
+//
+// The encoder keeps what the terminal holds between frames — the SGR pen, the
+// cursor position/visibility, the open OSC 8 link — and emits only the delta:
+// every row whose lanes differ (a pure front/next content comparison), within
+// a row only changed cells found cell by cell, reached by the cheapest of
+// absolute/relative/print-through moves;
+// SGR as a merged delta against the held pen (reset form only when unknown or
+// shorter); blank tails erased with EL, identical runs as REP or ECH when that
+// is fewer bytes; whole-screen bands scrolled by the terminal first
+// (scroll.craft, P12.2); frames bracketed in DEC mode 2026 when the terminal
+// supports synchronized output. Every byte is counted by mechanism in
+// `Encoder.stats`.
+//
+// P12.7 (per-cell granularity, tea parity item 6): the selection layer is no
+// longer the per-row damage bitset ("damage regions") — `diff` compares
+// `front` against `next` cell by cell (`row_differs` per row, `lane_differs`
+// per cell), so what gets drawn depends only on content, not on how the
+// content was produced: a row changed outside the damage-marking write API is
+// still encoded, and a row the scroll path moved back into agreement is
+// skipped without a damage-bit consultation. Run splitting (`td_run`/`td_cell`
+// REP/ECH pricing), the cursor-move search (`td_move`/`td_through_cost`) and
+// the blank-tail EL are unchanged — they were already per-cell. The frame
+// commits with `Grid.commit_per_cell` (content-based) instead of
+// `Grid.commit` (damage-bitset-based), keeping the encoder's model of the
+// terminal exact. Upstream's encoder is damage-bitset driven; the port keeps
+// Upstream's per-cell drawing machinery but drops its region gate, which is the
+// granularity tea's renderer uses (it compares whole frames cell by cell).
+//
+// Public surface:
+//   Encoder / new_encoder / diff / encoder_forget / encoder_inline /
+//   inline_area / encoder_on_mode / redraw / frame_capacity / write_sgr /
+//   write_private_mode / write_cursor_shape / ColorShape / write_link_open /
+//   write_link_close / write_explicit_width / EncoderStats / stats_accounted
+//
+// The full-frame `encode` above stays for the pre-P12.3 consumers
+// (screen.craft's `present`, hostloop.craft) and the demo's compat color
+// convention; the diff encoder works on the two-lane cell model.
+//
+// Deviations from upstream (detailed in PORT-PLAN.md P12.3):
+//   * No palette/capability integration (`pal_*`, `color_cache`,
+//     `td_color_nearest`, `palette_slot`): the upstream color_caps is P12.4. Color
+//     depth still applies: Mono drops colors, C16/C256 quantize RGB to the
+//     nearest ANSI-16 / xterm-256 (Upstream quantizes against the terminal's
+//     configured palette), Truecolor passes RGB through.
+//   * `encoder_follow` (Look) is not ported — Look does not exist yet;
+//     callers set `depth`/`osc8`/`bce` directly and call `redraw` on a depth
+//     change.
+//   * OSC 9/99 notifications, OSC 7501 program status, OSC 7577 resume,
+//     OSC 52 clipboard, OSC 2/0/22 titles and pointer, mux passthrough,
+//     OSC 11/12 cursor colors and OSC 9;4 progress are host-side writers,
+//     not part of the frame diff; deferred to P12.4/P12.6.
+//   * The scroll-search scratch lives on the `Encoder` (the ported grid omits
+//     Upstream's `g.anchors`), and `diff` commits with the grid's `commit`
+//     (re-hashing damaged rows) instead of Upstream's `commit_hashed` fast
+//     path — same state, one hash pass per damaged row.
+//   * Upstream's growable `std.bytes.Bytes` frame buffer is a `std/str.String`
+//     (screen.craft precedent); the delta-vs-reset SGR race is resolved with
+//     a temporary String instead of Upstream's in-place `copy_within`.
+//   * `@inline`/`@derive` have no Craft counterpart.
+// =============================================================================
+
+// ---- lane layout (restated locally, as cell.craft does; see its header) ----
+
+const L_ATTR_SHIFT: u64 = 32;
+const L_WIDTH_SHIFT: u64 = 48;
+const L_WIDTH_MASK: u64 = 0x3;
+const L_FLAGS_SHIFT: u64 = 50;
+const L_GLYPH_MASK: u64 = 0xffff_ffff;
+const L_LINK_MASK: u64 = 0x3fff;
+
+// ui.tokens ATTR_* bits (tokens/cell_bits.craft): bold 1, dim 2, italic 4,
+// underline 8, blink 16, reverse 32, hidden 64, strike 128, undercurl 256,
+// overline 512.
+const A_BOLD: u64 = 1;
+const A_DIM: u64 = 2;
+const A_ITALIC: u64 = 4;
+const A_UNDERLINE: u64 = 8;
+const A_BLINK: u64 = 16;
+const A_REVERSE: u64 = 32;
+const A_HIDDEN: u64 = 64;
+const A_STRIKE: u64 = 128;
+const A_UNDERCURL: u64 = 256;
+const A_OVERLINE: u64 = 512;
+
+/// The attribute bits the encoder writes as SGR (union of ATTR_*).
+const ATTR_SGR: u64 = A_BOLD | A_DIM | A_ITALIC | A_UNDERLINE | A_BLINK | A_REVERSE | A_HIDDEN | A_STRIKE | A_UNDERCURL | A_OVERLINE;
+/// Attribute bits visible on a space (Upstream's `BLANK_ATTR_MASK`, 0x3a8):
+/// underline, reverse, strike, undercurl, overline. Blink/hidden excluded.
+const BLANK_ATTR_MASK: u64 = A_UNDERLINE | A_REVERSE | A_STRIKE | A_UNDERCURL | A_OVERLINE;
+/// Attribute bits reset together by SGR 22 / 24.
+const ATTR_INTENSITY_MASK: u64 = A_BOLD | A_DIM;
+const ATTR_UL_MASK: u64 = A_UNDERLINE | A_UNDERCURL;
+
+/// The DEC private mode number of synchronized output (BSU `CSI ? 2026 h`,
+/// ESU `CSI ? 2026 l`).
+const MODE_SYNC: u64 = 2026;
+
+/// Fallback glyph for a stale pooled index (Upstream's `STALE_POOL_GLYPH`).
+const STALE_POOL_GLYPH: u32 = 63;
+
+/// Maximum text payload bytes accepted in a single OSC 66 explicit-width
+/// sequence (Upstream's `OSC66_MAX_TEXT_BYTES`).
+const OSC66_MAX_TEXT_BYTES: u64 = 4096;
+
+// ---- color depth -------------------------------------------------------------
+
+/// Terminal colour capability (minimal port of `std.sys.ColorDepth`; the same
+/// four lanes as theme.craft's, kept local so the terminal package does not
+/// depend on the tui crate). A depth change mid-session needs `redraw`.
+pub enum ColorDepth {
+    Mono,
+    C16,
+    C256,
+    Truecolor,
+}
+
+// ---- encoder state ------------------------------------------------------------
+
+/// Where the encoder's bytes went, by mechanism (Upstream's `EncoderStats`):
+/// every byte `diff` appends is counted in exactly one `*_bytes` field.
+pub struct EncoderStats {
+    /// Calls to `diff`, and those that wrote nothing.
+    pub frames: u64,
+    pub frames_skipped: u64,
+    /// Every byte appended; the sum of the `*_bytes` fields below.
+    pub bytes: u64,
+    /// Changed cells drawn by printing their glyph.
+    pub cells: u64,
+    pub cell_bytes: u64,
+    /// Cursor moves by kind. `move_lf` and `move_bs` count bytes (one per row
+    /// or column); `move_through` counts moves made by printing the unchanged
+    /// cells in between, and `through_cells` those cells.
+    pub move_cup: u64,
+    pub move_cuf: u64,
+    pub move_cub: u64,
+    pub move_cuu: u64,
+    pub move_cud: u64,
+    pub move_cr: u64,
+    pub move_lf: u64,
+    pub move_bs: u64,
+    pub move_through: u64,
+    pub through_cells: u64,
+    pub move_bytes: u64,
+    /// SGR sequences written, and how many of them took the reset form.
+    pub sgr: u64,
+    pub sgr_resets: u64,
+    pub sgr_bytes: u64,
+    /// Erases: EL to the end of a row and ECH over a run, with the cells they
+    /// covered.
+    pub erase_el: u64,
+    pub erase_ech: u64,
+    pub erase_cells: u64,
+    pub erase_bytes: u64,
+    /// REP sequences, the cells they repeated and their bytes.
+    pub rep: u64,
+    pub rep_cells: u64,
+    pub rep_bytes: u64,
+    /// Hardware scrolls, the lines they moved and their bytes.
+    pub scrolls: u64,
+    pub scroll_lines: u64,
+    pub scroll_bytes: u64,
+    /// Frames whose rows were searched for a scroll.
+    pub scroll_searches: u64,
+    /// OSC 8 links opened.
+    pub links: u64,
+    pub link_bytes: u64,
+    /// The mode 2026 bracket, and cursor show or hide.
+    pub sync_bytes: u64,
+    pub cursor_bytes: u64,
+}
+
+/// The bytes the mechanisms account for; equal to `s.bytes` after any number
+/// of frames.
+pub fn stats_accounted(s: ref EncoderStats) -> u64 {
+    return s.cell_bytes + s.move_bytes + s.sgr_bytes + s.erase_bytes + s.rep_bytes
+        + s.scroll_bytes + s.sync_bytes + s.cursor_bytes + s.link_bytes;
+}
+
+/// What the terminal holds between frames, as far as the encoder knows: the
+/// SGR pen (`pen_attr` bits and the packed `pen_b` lane), the cursor position
+/// and visibility, and whether frames are bracketed in DEC mode 2026. An
+/// unknown part is set once on the next frame, never reset per frame.
+///
+/// What the terminal can do is set by the caller (the capability layer,
+/// P12.4, will drive these): `rep` (REP), `bce` (background-color erase),
+/// `lf` (LF moves down keeping the column), `hard_scroll` (DECSTBM with
+/// SU/SD), `explicit_cursor_pos` / `explicit_width` (tmux/screen/Alacritty
+/// guards).
+pub struct Encoder {
+    pub sync: bool,
+    pub rep: bool,
+    pub bce: bool,
+    pub lf: bool,
+    pub hard_scroll: bool,
+    /// True when the physical terminal has more rows than the grid, so the
+    /// grid's last row is not the screen bottom (edge scrolling off).
+    pub rows_clamped: bool,
+    /// Emit explicit cursor placement after non-ASCII cells.
+    pub explicit_cursor_pos: bool,
+    /// Wrap non-ASCII, wide or pooled glyphs in OSC 66 explicit width.
+    pub explicit_width: bool,
+    pub stats: EncoderStats,
+    pub depth: ColorDepth,
+    /// True once a frame has been encoded.
+    pub has_frame: bool,
+    pub pen_known: bool,
+    pub pen_attr: u64,
+    pub pen_b: u64,
+    pub pos_known: bool,
+    pub col: u64,
+    pub row: u64,
+    pub cursor_known: bool,
+    pub cursor_shown: bool,
+    /// Whether the terminal opens links (OSC 8), and the slot of the link open
+    /// now (0: none). A frame closes any link it opened before it ends.
+    pub osc8: bool,
+    pub pen_link: u64,
+    /// Add the link slot as `id=<slot>` in OSC 8 openers.
+    pub emit_link_ids: bool,
+    /// Inline mode: every move is relative, never CUP or a scroll band.
+    pub inline: bool,
+    /// Rows the next frame erases and reserves first (after a resize).
+    pub area: u64,
+    /// The P12.2 scroll path's view of the encoder (synced around
+    /// `scroll_if_cheaper` by `diff`).
+    pub scroll_st: scroll.ScrollEncoder,
+    /// The scroll search's scratch, rebuilt when the row count changes.
+    pub scratch: scroll.ScrollScratch,
+    pub scratch_rows: u64,
+}
+
+/// An encoder that knows nothing about the terminal yet; `sync` comes from the
+/// DECRQM reply (`encoder_on_mode`).
+pub fn new_encoder(sync: bool) -> Encoder {
+    return Encoder {
+        sync: sync,
+        rep: false,
+        bce: true,
+        lf: true,
+        hard_scroll: true,
+        rows_clamped: false,
+        explicit_cursor_pos: false,
+        explicit_width: false,
+        stats: EncoderStats {
+            frames: 0,
+            frames_skipped: 0,
+            bytes: 0,
+            cells: 0,
+            cell_bytes: 0,
+            move_cup: 0,
+            move_cuf: 0,
+            move_cub: 0,
+            move_cuu: 0,
+            move_cud: 0,
+            move_cr: 0,
+            move_lf: 0,
+            move_bs: 0,
+            move_through: 0,
+            through_cells: 0,
+            move_bytes: 0,
+            sgr: 0,
+            sgr_resets: 0,
+            sgr_bytes: 0,
+            erase_el: 0,
+            erase_ech: 0,
+            erase_cells: 0,
+            erase_bytes: 0,
+            rep: 0,
+            rep_cells: 0,
+            rep_bytes: 0,
+            scrolls: 0,
+            scroll_lines: 0,
+            scroll_bytes: 0,
+            scroll_searches: 0,
+            links: 0,
+            link_bytes: 0,
+            sync_bytes: 0,
+            cursor_bytes: 0,
+        },
+        depth: ColorDepth.Truecolor,
+        has_frame: false,
+        pen_known: false,
+        pen_attr: 0,
+        pen_b: 0,
+        pos_known: false,
+        col: 0,
+        row: 0,
+        cursor_known: false,
+        cursor_shown: false,
+        osc8: false,
+        pen_link: 0,
+        emit_link_ids: false,
+        inline: false,
+        area: 0,
+        scroll_st: scroll.ScrollEncoder.new(),
+        scratch: scroll.ts_scratch(0),
+        scratch_rows: 0,
+    };
+}
+
+// ---- byte helpers ---------------------------------------------------------------
+
+fn umin(a: u64, b: u64) -> u64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+/// Decimal digit count of `n`.
+fn decimal_len(n: u64) -> u64 {
+    var k: u64 = 1;
+    var x: u64 = n / 10;
+    while x > 0 {
+        k = k + 1;
+        x = x / 10;
+    }
+    return k;
+}
+
+/// Appends `n` in decimal (Upstream's `td_decimal`; the stack-digit fast path is
+/// plain arithmetic here).
+fn td_decimal(out: ^text.String, n: u64) -> void {
+    if n < 10 {
+        out.push_byte((48 + n) as u8);
+        return;
+    }
+    if n < 100 {
+        out.push_byte((48 + (n / 10)) as u8);
+        out.push_byte((48 + (n % 10)) as u8);
+        return;
+    }
+    if n < 1000 {
+        out.push_byte((48 + (n / 100)) as u8);
+        out.push_byte((48 + ((n / 10) % 10)) as u8);
+        out.push_byte((48 + (n % 10)) as u8);
+        return;
+    }
+    var div: u64 = 1;
+    while div <= n / 10 {
+        div = div * 10;
+    }
+    while div > 0 {
+        out.push_byte((48 + ((n / div) % 10)) as u8);
+        div = div / 10;
+    }
+}
+
+/// Appends ESC [ (the start of a CSI).
+fn td_csi(out: ^text.String) -> void {
+    out.push_byte(27);
+    out.push_byte(91);
+}
+
+/// Appends `CSI n <fin>`, the number omitted when it is 1.
+fn td_csi_n(out: ^text.String, n: u64, fin: u8) -> void {
+    td_csi(out);
+    if n != 1 {
+        td_decimal(out, n);
+    }
+    out.push_byte(fin);
+}
+
+/// Appends CUP to 0-based `(col, row)`: `CSI H`, `CSI r H` at column 0, else
+/// `CSI r;c H`.
+fn td_cup(out: ^text.String, col: u64, row: u64) -> void {
+    td_csi(out);
+    if col != 0 || row != 0 {
+        td_decimal(out, row + 1);
+        if col != 0 {
+            out.push_byte(59);
+            td_decimal(out, col + 1);
+        }
+    }
+    out.push_byte(72);
+}
+
+/// Bytes of a counted CSI such as CUF `CSI n C` (also CUB, CUU, CUD, CHA, VPA,
+/// ECH and REP); `n == 1` omits the number.
+fn csi_n_cost(n: u64) -> u64 {
+    if n == 1 {
+        return 3;
+    }
+    return 3 + decimal_len(n);
+}
+
+/// Bytes of CUP to 0-based `(col, row)`.
+fn cup_cost(col: u64, row: u64) -> u64 {
+    if col == 0 && row == 0 {
+        return 3;
+    }
+    if col == 0 {
+        return 3 + decimal_len(row + 1);
+    }
+    return 4 + decimal_len(row + 1) + decimal_len(col + 1);
+}
+
+/// Appends DEC private mode set (`CSI ? n h`) or reset (`CSI ? n l`).
+pub fn write_private_mode(out: ^text.String, mode: u64, on: bool) -> void {
+    td_csi(out);
+    out.push_byte(63);
+    td_decimal(out, mode);
+    out.push_byte(if on { 104 } else { 108 });
+}
+
+/// DECSCUSR cursor shape (`CSI <0..6> SP q`).
+pub enum CursorShape {
+    Default,
+    BlockBlink,
+    Block,
+    UnderlineBlink,
+    Underline,
+    BarBlink,
+    Bar,
+}
+
+/// Appends DECSCUSR (`CSI <code> SP q`), `0..6` in `CursorShape` order.
+pub fn write_cursor_shape(out: ^text.String, shape: CursorShape) -> void {
+    const code: u64 = match shape {
+        CursorShape.Default => { 0 }
+        CursorShape.BlockBlink => { 1 }
+        CursorShape.Block => { 2 }
+        CursorShape.UnderlineBlink => { 3 }
+        CursorShape.Underline => { 4 }
+        CursorShape.BarBlink => { 5 }
+        CursorShape.Bar => { 6 }
+    };
+    td_csi(out);
+    td_decimal(out, code);
+    out.push_byte(32);
+    out.push_byte(113);
+}
+// ---- pen wiring ----------------------------------------------------------------
+
+/// `b` packed lanes as the pen takes them: Mono drops every color to the
+/// default background.
+fn tenc_wire_b_mono(mono: bool, b: u64) -> u64 {
+    if mono {
+        return cm.BLANK_B;
+    }
+    return b;
+}
+
+/// `b` packed lanes as the pen takes them, from `e.depth`.
+fn tenc_wire_b(e: ^Encoder, b: u64) -> u64 {
+    return tenc_wire_b_mono(e.depth == ColorDepth.Mono, b);
+}
+
+// ---- SGR ----------------------------------------------------------------------
+
+/// One SGR parameter with its `;` separator (all but the first).
+fn td_param(out: ^text.String, first: bool, n: u64) -> bool {
+    if !first {
+        out.push_byte(59);
+    }
+    td_decimal(out, n);
+    return false;
+}
+
+/// Attribute parameters `bits`: on-form (1..9, 53, `4:3`) or off-form
+/// (22..29, 55, 24). Returns the updated "is first" state.
+fn td_attr_params(out: ^text.String, first: bool, bits: u64, off: bool) -> bool {
+    var f: bool = first;
+    if bits == 0 {
+        return first;
+    }
+    if off {
+        if (bits & ATTR_INTENSITY_MASK) != 0 {
+            f = td_param(out, f, 22);
+        }
+        if (bits & A_ITALIC) != 0 {
+            f = td_param(out, f, 23);
+        }
+        if (bits & ATTR_UL_MASK) != 0 {
+            f = td_param(out, f, 24);
+        }
+        if (bits & A_BLINK) != 0 {
+            f = td_param(out, f, 25);
+        }
+        if (bits & A_REVERSE) != 0 {
+            f = td_param(out, f, 27);
+        }
+        if (bits & A_HIDDEN) != 0 {
+            f = td_param(out, f, 28);
+        }
+        if (bits & A_STRIKE) != 0 {
+            f = td_param(out, f, 29);
+        }
+        if (bits & A_OVERLINE) != 0 {
+            f = td_param(out, f, 55);
+        }
+        return f;
+    }
+    if (bits & A_BOLD) != 0 {
+        f = td_param(out, f, 1);
+    }
+    if (bits & A_DIM) != 0 {
+        f = td_param(out, f, 2);
+    }
+    if (bits & A_ITALIC) != 0 {
+        f = td_param(out, f, 3);
+    }
+    if (bits & A_UNDERLINE) != 0 {
+        f = td_param(out, f, 4);
+    }
+    if (bits & A_BLINK) != 0 {
+        f = td_param(out, f, 5);
+    }
+    if (bits & A_REVERSE) != 0 {
+        f = td_param(out, f, 7);
+    }
+    if (bits & A_HIDDEN) != 0 {
+        f = td_param(out, f, 8);
+    }
+    if (bits & A_STRIKE) != 0 {
+        f = td_param(out, f, 9);
+    }
+    if (bits & A_OVERLINE) != 0 {
+        f = td_param(out, f, 53);
+    }
+    if (bits & A_UNDERCURL) != 0 {
+        if !f {
+            out.push_byte(59);
+        }
+        out.push_str("4:3");
+        f = false;
+    }
+    return f;
+}
+
+/// The standard 16 ANSI colors' RGB (VGA-ish; used for the C16 quantization).
+fn ansi16_rgb(idx: u64) -> (u64, u64, u64) {
+    if idx == 0 {
+        return (0, 0, 0);
+    }
+    if idx == 1 {
+        return (128, 0, 0);
+    }
+    if idx == 2 {
+        return (0, 128, 0);
+    }
+    if idx == 3 {
+        return (128, 128, 0);
+    }
+    if idx == 4 {
+        return (0, 0, 128);
+    }
+    if idx == 5 {
+        return (128, 0, 128);
+    }
+    if idx == 6 {
+        return (0, 128, 128);
+    }
+    if idx == 7 {
+        return (192, 192, 192);
+    }
+    if idx == 8 {
+        return (128, 128, 128);
+    }
+    if idx == 9 {
+        return (255, 0, 0);
+    }
+    if idx == 10 {
+        return (0, 255, 0);
+    }
+    if idx == 11 {
+        return (255, 255, 0);
+    }
+    if idx == 12 {
+        return (0, 0, 255);
+    }
+    if idx == 13 {
+        return (255, 0, 255);
+    }
+    if idx == 14 {
+        return (0, 255, 255);
+    }
+    return (255, 255, 255);
+}
+
+/// The 6x6x6 cube level `i` (0..5): 0, 95, 135, 175, 215, 255.
+fn cube_level(i: u64) -> u64 {
+    if i == 0 {
+        return 0;
+    }
+    return 55 + i * 40;
+}
+
+/// The xterm-256 color `idx` as RGB (16 ANSI + cube + gray ramp).
+fn ansi256_rgb(idx: u64) -> (u64, u64, u64) {
+    if idx < 16 {
+        return ansi16_rgb(idx);
+    }
+    if idx < 232 {
+        const q: u64 = idx - 16;
+        return (cube_level(q / 36), cube_level((q / 6) % 6), cube_level(q % 6));
+    }
+    const gv: u64 = 8 + (idx - 232) * 10;
+    return (gv, gv, gv);
+}
+
+/// Nearest of the 16 ANSI colors to an RGB triple (squared Euclidean).
+fn nearest_ansi16(r: u64, gg: u64, b: u64) -> u64 {
+    var best: u64 = 0;
+    var best_d: u64 = 0xffff_ffff_ffff_ffff;
+    var idx: u64 = 0;
+    while idx < 16 {
+        const c: (u64, u64, u64) = ansi16_rgb(idx);
+        const cr: u64 = c.0;
+        const cg: u64 = c.1;
+        const cb: u64 = c.2;
+        const dr: u64 = if r > cr { r - cr } else { cr - r };
+        const dg: u64 = if gg > cg { gg - cg } else { cg - gg };
+        const db: u64 = if b > cb { b - cb } else { cb - b };
+        const dist: u64 = dr * dr + dg * dg + db * db;
+        if dist < best_d {
+            best_d = dist;
+            best = idx;
+        }
+        idx = idx + 1;
+    }
+    return best;
+}
+
+/// Nearest xterm-256 index to an RGB triple (lowest index on ties).
+fn rgb_to_ansi256(r: u64, gg: u64, b: u64) -> u64 {
+    var best: u64 = 0;
+    var best_d: u64 = 0xffff_ffff_ffff_ffff;
+    var idx: u64 = 0;
+    while idx < 256 {
+        const c: (u64, u64, u64) = ansi256_rgb(idx);
+        const cr: u64 = c.0;
+        const cg: u64 = c.1;
+        const cb: u64 = c.2;
+        const dr: u64 = if r > cr { r - cr } else { cr - r };
+        const dg: u64 = if gg > cg { gg - cg } else { cg - gg };
+        const db: u64 = if b > cb { b - cb } else { cb - b };
+        const dist: u64 = dr * dr + dg * dg + db * db;
+        if dist < best_d {
+            best_d = dist;
+            best = idx;
+        }
+        idx = idx + 1;
+    }
+    return best;
+}
+
+/// `38;5;n` / `48;5;n` palette parameter triple.
+fn td_palette_params(out: ^text.String, first: bool, base: u64, idx: u64) -> bool {
+    var f: bool = td_param(out, first, base + 8);
+    f = td_param(out, f, 5);
+    return td_param(out, f, idx);
+}
+
+/// `38;2;r;g;b` / `48;2;r;g;b` truecolor parameters (`base` 30 or 40).
+fn td_rgb_params(out: ^text.String, first: bool, base: u64, raw: u32) -> bool {
+    var f: bool = first;
+    f = td_param(out, f, base + 8);
+    f = td_param(out, f, 2);
+    f = td_param(out, f, ((raw >> 16) & 255) as u64);
+    f = td_param(out, f, ((raw >> 8) & 255) as u64);
+    return td_param(out, f, (raw & 255) as u64);
+}
+
+/// SGR parameters for one packed color word at the encoder's depth. Mono drops
+/// every color to the default; Truecolor passes RGB through; C256/C16 quantize
+/// RGB to the nearest xterm-256 / ANSI-16 (deviation: Upstream quantizes against
+/// the terminal's configured palette, the upstream color_caps, P12.4).
+fn td_color_params(out: ^text.String, first: bool, e: ^Encoder, raw: u32, bg: bool) -> bool {
+    const base: u64 = if bg { 40 } else { 30 };
+    if e.depth == ColorDepth.Mono {
+        return td_param(out, first, base + 9);
+    }
+    if ((raw >> 24) == 3 && e.depth == ColorDepth.Truecolor) {
+        // COLOR_TAG_RGB: 38;2;r;g;b / 48;2;r;g;b
+        return td_rgb_params(out, first, base, raw);
+    }
+    const c: cm.Color = cm.unpack_color(raw);
+    match c {
+        cm.Color.Default => {
+            return td_param(out, first, base + 9);
+        }
+        cm.Color.Ansi(idx) => {
+            if (idx as u64) < 16 {
+                return td_param(out, first, base + (idx as u64) + (if (idx as u64) < 8 { 0 } else { 52 }));
+            }
+            if e.depth == ColorDepth.C16 {
+                const q: (u64, u64, u64) = ansi256_rgb(idx as u64);
+                const a: u64 = nearest_ansi16(q.0, q.1, q.2);
+                return td_param(out, first, base + a + (if a < 8 { 0 } else { 52 }));
+            }
+            return td_palette_params(out, first, base, idx as u64);
+        }
+        cm.Color.Palette(idx) => {
+            if e.depth == ColorDepth.C16 {
+                const q: (u64, u64, u64) = ansi256_rgb(idx as u64);
+                const a: u64 = nearest_ansi16(q.0, q.1, q.2);
+                return td_param(out, first, base + a + (if a < 8 { 0 } else { 52 }));
+            }
+            return td_palette_params(out, first, base, idx as u64);
+        }
+        cm.Color.Rgb(r, gg, b) => {
+            if e.depth == ColorDepth.C16 {
+                const a: u64 = nearest_ansi16(r as u64, gg as u64, b as u64);
+                return td_param(out, first, base + a + (if a < 8 { 0 } else { 52 }));
+            }
+            return td_palette_params(out, first, base, rgb_to_ansi256(r as u64, gg as u64, b as u64));
+        }
+    }
+}
+
+/// Delta parameters from the pen `(pen_attr, pen_b)` to `(attr, b)`: attribute
+/// offs (re-adding bold/dim when 22 cleared both and underline/undercurl when
+/// 24 cleared both), attribute ons, then each color word that changed.
+fn td_sgr_delta(out: ^text.String, e: ^Encoder, attr: u64, b: u64) -> void {
+    const wb: u64 = tenc_wire_b(e, b);
+    const pen_b: u64 = tenc_wire_b(e, e.pen_b);
+    const removed: u64 = e.pen_attr & ~attr;
+    var first: bool = true;
+    first = td_attr_params(out, first, removed, true);
+    const readd: u64 = (if (removed & ATTR_INTENSITY_MASK) != 0 { attr & ATTR_INTENSITY_MASK } else { 0 })
+        | (if (removed & ATTR_UL_MASK) != 0 { attr & ATTR_UL_MASK } else { 0 });
+    first = td_attr_params(out, first, (attr & ~e.pen_attr) | readd, false);
+    const fg: u32 = cm.unpack_fg_raw(wb);
+    const bg: u32 = cm.unpack_bg_raw(wb);
+    if fg != cm.unpack_fg_raw(pen_b) {
+        first = td_color_params(out, first, e, fg, false);
+    }
+    if bg != cm.unpack_bg_raw(pen_b) {
+        first = td_color_params(out, first, e, bg, true);
+    }
+}
+
+/// Reset parameters: `0`, every attribute on, then each non-default color word.
+fn td_sgr_reset(out: ^text.String, e: ^Encoder, attr: u64, b: u64) -> void {
+    const wb: u64 = tenc_wire_b(e, b);
+    var first: bool = true;
+    first = td_param(out, first, 0);
+    first = td_attr_params(out, first, attr, false);
+    const fg: u32 = cm.unpack_fg_raw(wb);
+    const bg: u32 = cm.unpack_bg_raw(wb);
+    if fg != 0 {
+        first = td_color_params(out, first, e, fg, false);
+    }
+    if bg != 0 {
+        first = td_color_params(out, first, e, bg, true);
+    }
+}
+
+/// The reset form can be shorter than the delta only when the delta turns an
+/// attribute off or sets a color back to the default.
+fn td_reset_may_win(e: ^Encoder, attr: u64, b: u64) -> bool {
+    const wb: u64 = tenc_wire_b(e, b);
+    const pen_b: u64 = tenc_wire_b(e, e.pen_b);
+    const fg: u32 = cm.unpack_fg_raw(wb);
+    const bg: u32 = cm.unpack_bg_raw(wb);
+    return (e.pen_attr & ~attr) != 0 || (fg == 0 && fg != cm.unpack_fg_raw(pen_b))
+        || (bg == 0 && bg != cm.unpack_bg_raw(pen_b));
+}
+
+/// The SGR a picture sends on nearly every cell: the pen's attributes stay and
+/// one or both colors change to truecolor. True only for that exact change at
+/// Truecolor depth; writes the merged `CSI ..m` and updates the pen.
+fn td_sgr_rgb(e: ^Encoder, attr: u64, b: u64, out: ^text.String) -> bool {
+    if e.depth != ColorDepth.Truecolor {
+        return false;
+    }
+    const fg: u32 = cm.unpack_fg_raw(b);
+    const bg: u32 = cm.unpack_bg_raw(b);
+    const fg_new: bool = fg != cm.unpack_fg_raw(e.pen_b);
+    const bg_new: bool = bg != cm.unpack_bg_raw(e.pen_b);
+    if !e.pen_known || attr != e.pen_attr
+        || (fg_new && (fg >> 24) != 3) || (bg_new && (bg >> 24) != 3) {
+        return false;
+    }
+    const from: usize = out.len();
+    td_csi(out);
+    if fg_new {
+        td_param(out, true, 38);
+        td_param(out, false, 2);
+        td_param(out, false, ((fg >> 16) & 255) as u64);
+        td_param(out, false, ((fg >> 8) & 255) as u64);
+        td_param(out, false, (fg & 255) as u64);
+    }
+    if bg_new {
+        td_param(out, false, 48);
+        td_param(out, false, 2);
+        td_param(out, false, ((bg >> 16) & 255) as u64);
+        td_param(out, false, ((bg >> 8) & 255) as u64);
+        td_param(out, false, (bg & 255) as u64);
+    }
+    out.push_byte(109);
+    e.pen_b = b;
+    e.stats.sgr = e.stats.sgr + 1;
+    e.stats.sgr_bytes = e.stats.sgr_bytes + ((out.len() - from) as u64);
+    return true;
+}
+
+/// Brings the pen to cell `(a, b)` with one merged `CSI ..m`: the reset form
+/// when the pen is unknown, else the shorter of the delta and the reset form
+/// (the delta on a tie), the reset written only when it can be shorter.
+pub fn write_sgr(e: ^Encoder, a: u64, b: u64, out: ^text.String) -> void {
+    const attr: u64 = (a >> L_ATTR_SHIFT) & ATTR_SGR;
+    const wb: u64 = tenc_wire_b(e, b);
+    const pen_b: u64 = tenc_wire_b(e, e.pen_b);
+    if (!e.pen_known || attr != e.pen_attr || wb != pen_b) && !td_sgr_rgb(e, attr, wb, out) {
+        const from: usize = out.len();
+        td_csi(out);
+        var reset: bool = false;
+        if !e.pen_known {
+            td_sgr_reset(out, e, attr, wb);
+            reset = true;
+        } else if !td_reset_may_win(e, attr, wb) {
+            td_sgr_delta(out, e, attr, wb);
+        } else {
+            var delta_s: text.String = text.String.new();
+            td_sgr_delta(^delta_s, e, attr, wb);
+            var reset_s: text.String = text.String.new();
+            td_sgr_reset(^reset_s, e, attr, wb);
+            if reset_s.len() < delta_s.len() {
+                out.push_str(reset_s.as_str());
+                reset = true;
+            } else {
+                out.push_str(delta_s.as_str());
+            }
+        }
+        out.push_byte(109);
+        e.pen_known = true;
+        e.pen_attr = attr;
+        e.pen_b = wb;
+        e.stats.sgr = e.stats.sgr + 1;
+        if reset {
+            e.stats.sgr_resets = e.stats.sgr_resets + 1;
+        }
+        e.stats.sgr_bytes = e.stats.sgr_bytes + ((out.len() - from) as u64);
+    }
+}
+// ---- UTF-8 / glyph writing -----------------------------------------------------
+
+/// Decodes the UTF-8 scalar at `at` in `b`: `(scalar, byte_len, ok)`. Invalid
+/// or truncated sequences report `ok == false` (the length is the bad prefix).
+fn td_utf8_decode(b: str, at: u64) -> (u32, u64, bool) {
+    const n: u64 = b.len as u64;
+    if at >= n {
+        return (0, 0, false);
+    }
+    const b0: u8 = b[at as usize];
+    if b0 < 0x80 {
+        return (b0 as u32, 1, true);
+    }
+    if b0 >= 0xc2 && b0 <= 0xdf {
+        if at + 1 >= n {
+            return (0, 1, false);
+        }
+        const b1: u8 = b[(at + 1) as usize];
+        if (b1 & 0xc0) != 0x80 {
+            return (0, 1, false);
+        }
+        const cp: u32 = (((b0 as u32) & 0x1f) << 6) | ((b1 as u32) & 0x3f);
+        return (cp, 2, true);
+    }
+    if b0 >= 0xe0 && b0 <= 0xef {
+        if at + 2 >= n {
+            return (0, 1, false);
+        }
+        const b1: u8 = b[(at + 1) as usize];
+        const b2: u8 = b[(at + 2) as usize];
+        if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 {
+            return (0, 1, false);
+        }
+        const cp: u32 = (((b0 as u32) & 0x0f) << 12) | (((b1 as u32) & 0x3f) << 6) | (b2 as u32 & 0x3f);
+        if cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff) {
+            return (0, 1, false);
+        }
+        return (cp, 3, true);
+    }
+    if b0 >= 0xf0 && b0 <= 0xf7 {
+        if at + 3 >= n {
+            return (0, 1, false);
+        }
+        const b1: u8 = b[(at + 1) as usize];
+        const b2: u8 = b[(at + 2) as usize];
+        const b3: u8 = b[(at + 3) as usize];
+        if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80 {
+            return (0, 1, false);
+        }
+        const cp: u32 = (((b0 as u32) & 0x07) << 18) | (((b1 as u32) & 0x3f) << 12)
+            | (((b2 as u32) & 0x3f) << 6) | (b3 as u32 & 0x3f);
+        if cp < 0x10000 || cp > 0x10_fffe {
+            return (0, 1, false);
+        }
+        return (cp, 4, true);
+    }
+    return (0, 1, false);
+}
+
+/// Whether `bytes` is a valid Kitty Unicode placeholder cluster:
+/// `ui.tokens.KITTY_PLACEHOLDER` optionally followed by at most 3 official
+/// Kitty row/column/MSB diacritics, the 3rd restricted to indices `0..=255`.
+fn tenc_is_kitty_placeholder(bytes: str) -> bool {
+    if bytes.len < 4 {
+        return false;
+    }
+    const head: (u32, u64, bool) = td_utf8_decode(bytes, 0);
+    if !head.2 || head.0 != kitty.KITTY_PLACEHOLDER {
+        return false;
+    }
+    var at: u64 = head.1;
+    var diacritics: u64 = 0;
+    while at < (bytes.len as u64) {
+        if diacritics >= 3 {
+            return false;
+        }
+        const dec: (u32, u64, bool) = td_utf8_decode(bytes, at);
+        if !dec.2 {
+            return false;
+        }
+        const idx: Option(u16) = kitty.kitty_diacritic_index(dec.0);
+        match idx {
+            Some(i) => {
+                if diacritics == 2 && (i as u64) > 255 {
+                    return false;
+                }
+                diacritics = diacritics + 1;
+            }
+            None => {
+                return false;
+            }
+        }
+        at = at + dec.1;
+    }
+    return true;
+}
+
+/// Appends the OSC 66 explicit-width header (`ESC ] 66 ; w=<width> ;`).
+fn tenc_push_osc66_open(out: ^text.String, width: u64) -> void {
+    out.push_str("\x1b]66;w=");
+    td_decimal(out, width);
+    out.push_byte(59);
+}
+
+/// Appends one scalar wrapped in an OSC 66 frame.
+fn tenc_push_osc66_scalar(out: ^text.String, width: u64, scalar: u32) -> void {
+    tenc_push_osc66_open(out, width);
+    out.push_char(scalar as char);
+    out.push_str("\x1b\\");
+}
+
+/// Appends `b` wrapped in OSC 66 via the shared bounded sanitizer, bounding
+/// the sanitized payload to `OSC66_MAX_TEXT_BYTES`. Replaces a payload that
+/// exceeds the cap (or is invalid UTF-8 under `.Abort`) with
+/// `STALE_POOL_GLYPH`, and paints `width` ASCII spaces when the sanitized
+/// payload is empty.
+fn tenc_push_osc66_bytes(out: ^text.String, width: u64, b: str, invalid: san.TsanInvalid) -> void {
+    const frame_start: usize = out.len();
+    tenc_push_osc66_open(out, width);
+    const payload_start: usize = out.len();
+    const res: san.TsanResult = san.tsan_push_sanitized_bounded(out, b, false, OSC66_MAX_TEXT_BYTES, invalid);
+    if res != san.TsanResult.Clean {
+        out.truncate(frame_start);
+        tenc_push_osc66_scalar(out, width, STALE_POOL_GLYPH);
+        return;
+    }
+    if out.len() == payload_start {
+        out.truncate(frame_start);
+        var k: u64 = 0;
+        while k < width {
+            out.push_byte(32);
+            k = k + 1;
+        }
+        return;
+    }
+    out.push_str("\x1b\\");
+}
+
+/// Appends a cell's glyph bytes under `Encoder.explicit_width`, wrapping
+/// non-ASCII, wide or pooled glyphs in OSC 66 explicit width; a width-1 Kitty
+/// placeholder is emitted plainly. Hazard scalars or clusters that sanitize to
+/// empty paint `w` spaces. Returns `true` when the emitted bytes guarantee an
+/// exact `w`-cell cursor advance.
+fn tenc_write_glyph(gr: ^g.Grid, a: u64, out: ^text.String) -> bool {
+    const gl: u32 = cm.unpack_glyph(a);
+    const w: u64 = cm.unpack_width(a) as u64;
+    if w == 0 {
+        return false;
+    }
+    // GLYPH_POOL_BIT is bit 31, so `gl < 0x7f` implies inline ASCII.
+    if gl >= 0x20 && gl < 0x7f && w == 1 {
+        out.push_byte(gl as u8);
+        return false;
+    }
+    if !cm.is_pooled_glyph(gl) {
+        if w == 1 && gl == kitty.KITTY_PLACEHOLDER {
+            out.push_char(gl as char);
+            return false;
+        }
+        if san.is_term_hazard(gl) {
+            var k: u64 = 0;
+            while k < w {
+                out.push_byte(32);
+                k = k + 1;
+            }
+            return true;
+        }
+        tenc_push_osc66_scalar(out, w, gl);
+        return true;
+    }
+    const idx: u64 = cm.pooled_glyph_index(gl) as u64;
+    if idx >= g.pool_len(^gr.pool) {
+        tenc_push_osc66_scalar(out, w, STALE_POOL_GLYPH);
+        return true;
+    }
+    var raw: text.String = g.pool_str(^gr.pool, idx);
+    if w == 1 && tenc_is_kitty_placeholder(raw.as_str()) {
+        out.push_str(raw.as_str());
+        return false;
+    }
+    tenc_push_osc66_bytes(out, w, raw.as_str(), san.TsanInvalid.Abort);
+    return true;
+}
+
+/// Appends OSC 66 explicit-width text (`ESC ] 66 ; w=N ; text ST`), clamping
+/// `w` to 7 and padding with trailing spaces when `width > 7`. Writes nothing
+/// when `width == 0`.
+pub fn write_explicit_width(out: ^text.String, width: u32, text_str: str) -> void {
+    if width == 0 {
+        return;
+    }
+    const clamped: u64 = umin(width as u64, 7);
+    tenc_push_osc66_bytes(out, clamped, text_str, san.TsanInvalid.ReplaceChar);
+    if (width as u64) > 7 {
+        var k: u64 = 0;
+        while k < (width as u64) - 7 {
+            out.push_byte(32);
+            k = k + 1;
+        }
+    }
+}
+
+// ---- OSC 8 links ----------------------------------------------------------------
+
+/// Appends an OSC 8 hyperlink sequence using an already-sanitized URL; emits
+/// `id=<id>` only when both `id != 0` and the URL is non-empty.
+fn tenc_push_osc8(out: ^text.String, id: u64, clean_url: str) -> void {
+    out.push_str("\x1b]8;");
+    if id != 0 && clean_url.len != 0 {
+        out.push_str("id=");
+        td_decimal(out, id);
+    }
+    out.push_byte(59);
+    if clean_url.len != 0 {
+        out.push_str(clean_url);
+    }
+    out.push_str("\x1b\\");
+}
+
+/// Appends an OSC 8 hyperlink opener with optional `id=<id>` and a sanitized
+/// URL. `id == 0` (or a URL empty after sanitization) omits `id=`.
+pub fn write_link_open(out: ^text.String, id: u32, url: str) -> void {
+    var cleaned: text.String = san.clean_url(url);
+    tenc_push_osc8(out, id as u64, cleaned.as_str());
+}
+
+/// Appends the OSC 8 hyperlink closer (`ESC ] 8 ; ; ST`).
+pub fn write_link_close(out: ^text.String) -> void {
+    tenc_push_osc8(out, 0, "");
+}
+
+/// Opens the link in slot `slot` of the grid's link table (OSC 8), or closes
+/// the open one for slot 0, when it differs from the link the terminal has
+/// open. The table is sanitized at insertion (`link_slot`), so no ESC/BEL/C1
+/// byte in a caller's URL can close this opener or inject another sequence.
+fn td_link(gr: ^g.Grid, e: ^Encoder, slot: u64, out: ^text.String) -> void {
+    const count: u64 = gr.link_count();
+    const eff: u64 = if slot != 0 && slot <= count { slot } else { 0 };
+    if eff != e.pen_link {
+        const from: usize = out.len();
+        const id: u64 = if e.emit_link_ids && eff != 0 { eff } else { 0 };
+        tenc_push_osc8(out, id, gr.link_url(eff));
+        e.pen_link = eff;
+        e.stats.links = e.stats.links + 1;
+        e.stats.link_bytes = e.stats.link_bytes + ((out.len() - from) as u64);
+    }
+}
+
+// ---- blanks ---------------------------------------------------------------------
+
+/// `a` is an unlinked width-1 space without underline, reverse, strike,
+/// undercurl or overline: it looks the same in any foreground and with bold,
+/// dim, italic, blink or hidden, so only its background has to match the pen.
+fn plain_blank(a: u64) -> bool {
+    return (a & L_GLYPH_MASK) == 32 && ((a >> L_WIDTH_SHIFT) & L_WIDTH_MASK) == 1
+        && ((a >> L_ATTR_SHIFT) & BLANK_ATTR_MASK) == 0 && g.cell_link(a) == 0;
+}
+
+/// The pen the terminal holds draws a plain blank of background word `b` as
+/// is.
+fn td_pen_draws_blank(e: ^Encoder, b: u64) -> bool {
+    return e.pen_known && (e.pen_attr & BLANK_ATTR_MASK) == 0
+        && cm.unpack_bg_raw(tenc_wire_b(e, e.pen_b)) == cm.unpack_bg_raw(tenc_wire_b(e, b));
+}
+
+/// The pen the terminal holds draws cell `(a, b)` as it is: the same
+/// attributes and colors, or a plain blank on the pen's background.
+fn td_pen_draws(e: ^Encoder, a: u64, b: u64) -> bool {
+    const link: bool = !e.osc8 || g.cell_link(a) == e.pen_link;
+    if !link {
+        return false;
+    }
+    if plain_blank(a) {
+        return td_pen_draws_blank(e, b);
+    }
+    return ((a >> L_ATTR_SHIFT) & ATTR_SGR) == e.pen_attr && tenc_wire_b(e, b) == tenc_wire_b(e, e.pen_b);
+}
+
+/// Where the row's tail of plain blanks on one background starts (`cols` when
+/// the last cell is not one), so EL (`CSI K`, which fills with the pen's
+/// background) can erase it.
+fn tenc_blank_tail(e: ^Encoder, gr: ^g.Grid, row: u64, cols: u64) -> u64 {
+    if cols == 0 {
+        return 0;
+    }
+    const mono: bool = e.depth == ColorDepth.Mono;
+    const base: u64 = row * cols;
+    const bg: u32 = cm.unpack_bg_raw(tenc_wire_b_mono(mono, gr.next_b.get((base + cols - 1) as usize)));
+    var i: u64 = cols;
+    while i > 0 {
+        const idx: usize = (base + i - 1) as usize;
+        if plain_blank(gr.next_a.get(idx))
+            && cm.unpack_bg_raw(tenc_wire_b_mono(mono, gr.next_b.get(idx))) == bg {
+            i = i - 1;
+        } else {
+            return i;
+        }
+    }
+    return 0;
+}
+// ---- cursor-move search ----------------------------------------------------------
+// The cursor-move search (ultraviolet's `moveCursor`, with neovim's short-repeat
+// thresholds). From a known place, every way of reaching the target is priced
+// in bytes and the cheapest is written: CUP, LF/CUU/CUD/VPA rows, then across
+// the target row by nothing, CUF, CUB, BS, CR, CR+CUF, CHA, or printing the
+// cells in between as they already are. A tie goes to the later entry; nothing
+// is allocated.
+
+/// How the cursor crosses the target row once it is on it.
+enum TmAcross {
+    Stay,
+    Forward,
+    Through,
+    Back,
+    Backspace,
+    Home,
+    HomeForward,
+    HomeThrough,
+    Column,
+}
+
+/// UTF-8 bytes of an inline glyph.
+fn td_glyph_len(gl: u32) -> u64 {
+    if gl < 0x80 {
+        return 1;
+    }
+    if gl < 0x800 {
+        return 2;
+    }
+    if gl < 0x10000 {
+        return 3;
+    }
+    return 4;
+}
+
+/// Bytes to print the cells `from..to` of the row at `base` as `next` holds
+/// them, when the pen draws each one as it is and they come to at most `room`
+/// bytes. A continuation, a pooled cluster or a glyph crossing `to` cannot be
+/// printed through.
+fn td_through_cost(gr: ^g.Grid, e: ^Encoder, base: u64, from: u64, to: u64, room: u64) -> Option(u64) {
+    if !e.pen_known || to < from || to - from > room {
+        return Option.None;
+    }
+    var i: u64 = from;
+    var cost: u64 = 0;
+    while i < to {
+        const a: u64 = gr.next_a.get((base + i) as usize);
+        const w: u64 = cm.unpack_width(a) as u64;
+        const gl: u32 = cm.unpack_glyph(a);
+        const bytes: u64 = cost + td_glyph_len(gl);
+        const wrapped: bool = e.explicit_width && (gl < 32 || gl >= 127 || w != 1);
+        const blocked: bool = wrapped
+            || w == 0
+            || cm.is_pooled_glyph(gl)
+            || (e.explicit_cursor_pos && gl >= 0x80)
+            || bytes > room
+            || !td_pen_draws(e, a, gr.next_b.get((base + i) as usize));
+        if blocked {
+            return Option.None;
+        }
+        cost = bytes;
+        i = i + w;
+    }
+    if i == to {
+        return Option.Some(cost);
+    }
+    return Option.None;
+}
+
+/// Prints the cells `from..to` of the row at `base`; `td_through_cost` said
+/// they can be.
+fn td_print_through(gr: ^g.Grid, e: ^Encoder, base: u64, from: u64, to: u64, out: ^text.String) -> void {
+    var i: u64 = from;
+    while i < to {
+        gr.write_cell_utf8(gr.next_a.get((base + i) as usize), out);
+        i = i + 1;
+    }
+    e.stats.move_through = e.stats.move_through + 1;
+    e.stats.through_cells = e.stats.through_cells + (to - from);
+}
+
+/// Moves the cursor from its known place to `(col, row)`, the cheapest of the
+//  candidates above.
+fn td_move_known(gr: ^g.Grid, e: ^Encoder, col: u64, row: u64, out: ^text.String) -> void {
+    const from: u64 = e.col;
+    const up: bool = row < e.row;
+    const dy: u64 = if up { e.row - row } else { row - e.row };
+    const lf: bool = e.lf && !up && dy > 0 && dy < csi_n_cost(dy);
+    const vert_rel: u64 = if dy == 0 { 0 } else { if lf { dy } else { csi_n_cost(dy) } };
+    const vpa: bool = !e.inline && dy > 0 && csi_n_cost(row + 1) < vert_rel;
+    const vert: u64 = if vpa { csi_n_cost(row + 1) } else { vert_rel };
+    const cup: u64 = if e.inline { 0x1_0000_0000 } else { cup_cost(col, row) };
+    const base: u64 = row * (gr.w as u64);
+    var found: bool = false;
+    var limit: u64 = if vert > cup { 0 } else { cup - vert };
+    var across: TmAcross = TmAcross.Stay;
+    if vert <= cup {
+        if col == 0 {
+            if limit >= 1 {
+                found = true;
+                limit = 1;
+                across = TmAcross.Home;
+            }
+        } else if limit >= 2 {
+            if 1 + csi_n_cost(col) <= limit {
+                found = true;
+                limit = 1 + csi_n_cost(col);
+                across = TmAcross.HomeForward;
+            }
+            const th: Option(u64) = td_through_cost(gr, e, base, 0, col, limit - 1);
+            match th {
+                Option.Some(value) => {
+                    found = true;
+                    limit = 1 + value;
+                    across = TmAcross.HomeThrough;
+                }
+                Option.None => {}
+            }
+        }
+        if csi_n_cost(col + 1) <= limit {
+            found = true;
+            limit = csi_n_cost(col + 1);
+            across = TmAcross.Column;
+        }
+        if from > col {
+            const n: u64 = from - col;
+            if n < csi_n_cost(n) && n <= limit {
+                found = true;
+                limit = n;
+                across = TmAcross.Backspace;
+            } else if csi_n_cost(n) <= limit {
+                found = true;
+                limit = csi_n_cost(n);
+                across = TmAcross.Back;
+            }
+        } else if from < col {
+            const n: u64 = col - from;
+            if csi_n_cost(n) <= limit {
+                found = true;
+                limit = csi_n_cost(n);
+                across = TmAcross.Forward;
+            }
+            const th: Option(u64) = td_through_cost(gr, e, base, from, col, limit);
+            match th {
+                Option.Some(v) => {
+                    found = true;
+                    limit = v;
+                    across = TmAcross.Through;
+                }
+                Option.None => {}
+            }
+        } else {
+            found = true;
+            across = TmAcross.Stay;
+        }
+    }
+    if !found {
+        td_cup(out, col, row);
+        e.stats.move_cup = e.stats.move_cup + 1;
+    } else {
+        if vpa {
+            td_csi_n(out, row + 1, 100);
+        } else if lf {
+            if dy > 0 {
+                var k: u64 = 0;
+                while k < dy {
+                    out.push_byte(10);
+                    k = k + 1;
+                }
+            }
+            e.stats.move_lf = e.stats.move_lf + dy;
+        } else if dy > 0 && up {
+            td_csi_n(out, dy, 65);
+            e.stats.move_cuu = e.stats.move_cuu + 1;
+        } else if dy > 0 {
+            td_csi_n(out, dy, 66);
+            e.stats.move_cud = e.stats.move_cud + 1;
+        }
+        match across {
+            TmAcross.Stay => {}
+            TmAcross.Forward => {
+                td_csi_n(out, col - from, 67);
+                e.stats.move_cuf = e.stats.move_cuf + 1;
+            }
+            TmAcross.Through => {
+                td_print_through(gr, e, base, from, col, out);
+            }
+            TmAcross.Back => {
+                td_csi_n(out, from - col, 68);
+                e.stats.move_cub = e.stats.move_cub + 1;
+            }
+            TmAcross.Backspace => {
+                if from > col {
+                    var k2: u64 = 0;
+                    while k2 < from - col {
+                        out.push_byte(8);
+                        k2 = k2 + 1;
+                    }
+                }
+                e.stats.move_bs = e.stats.move_bs + (from - col);
+            }
+            TmAcross.Home => {
+                out.push_byte(13);
+                e.stats.move_cr = e.stats.move_cr + 1;
+            }
+            TmAcross.HomeForward => {
+                out.push_byte(13);
+                td_csi_n(out, col, 67);
+                e.stats.move_cr = e.stats.move_cr + 1;
+                e.stats.move_cuf = e.stats.move_cuf + 1;
+            }
+            TmAcross.HomeThrough => {
+                out.push_byte(13);
+                e.stats.move_cr = e.stats.move_cr + 1;
+                td_print_through(gr, e, base, 0, col, out);
+            }
+            TmAcross.Column => {
+                td_csi_n(out, col + 1, 71);
+            }
+        }
+    }
+}
+
+/// Moves the terminal cursor to `(col, row)` by the fewest bytes: none when it
+/// is already there, CUP when its place is unknown, else the cheapest candidate.
+fn td_move(gr: ^g.Grid, e: ^Encoder, col: u64, row: u64, out: ^text.String) -> void {
+    const start: usize = out.len();
+    if !e.pos_known && e.inline {
+        out.push_byte(13);
+        e.stats.move_cr = e.stats.move_cr + 1;
+        e.col = 0;
+        e.pos_known = true;
+    }
+    if !e.pos_known {
+        td_cup(out, col, row);
+        e.stats.move_cup = e.stats.move_cup + 1;
+    } else if e.row != row || e.col != col {
+        td_move_known(gr, e, col, row, out);
+    }
+    e.stats.move_bytes = e.stats.move_bytes + ((out.len() - start) as u64);
+    e.pos_known = true;
+    e.col = col;
+    e.row = row;
+}
+// ---- row encoding ------------------------------------------------------------------
+
+/// Whether cell `i` of the row at `base` differs between `front` and `next`.
+fn lane_differs(gr: ^g.Grid, base: u64, i: u64) -> bool {
+    const idx: usize = (base + i) as usize;
+    return ((gr.front_a.get(idx) ^ gr.next_a.get(idx)) | (gr.front_b.get(idx) ^ gr.next_b.get(idx))) != 0;
+}
+
+/// Cells `i` and the run's first cell `(a, b)` look the same: both plain blanks
+/// on one background, or the same lanes.
+fn tenc_same_mono(mono: bool, blank: bool, a: u64, b: u64, ia: u64, ib_raw: u64) -> bool {
+    const ib: u64 = tenc_wire_b_mono(mono, ib_raw);
+    if blank {
+        return plain_blank(ia) && cm.unpack_bg_raw(ib) == cm.unpack_bg_raw(b);
+    }
+    return ia == a && ib == b;
+}
+
+/// Length of the run of cells that look like cell `d`, starting at `d` and
+/// ending on a changed cell, so nothing past the last change is rewritten.
+fn td_run(gr: ^g.Grid, base: u64, d: u64, a: u64, b: u64, blank: bool, cols: u64, mono: bool) -> u64 {
+    var i: u64 = d + 1;
+    var n: u64 = 1;
+    while i < cols {
+        const ia: u64 = gr.next_a.get((base + i) as usize);
+        const ib: u64 = gr.next_b.get((base + i) as usize);
+        if !tenc_same_mono(mono, blank, a, b, ia, ib) {
+            return n;
+        }
+        if ((gr.front_a.get((base + i) as usize) ^ ia) | (gr.front_b.get((base + i) as usize) ^ ib)) != 0 {
+            n = i + 1 - d;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+/// Bytes the cursor needs from column `at` to the row's next changed cell at or
+/// after `from`: none when it is there or the row has no more changes, else the
+/// cheaper of CUF and one byte a cell.
+fn td_hop(gr: ^g.Grid, base: u64, at: u64, from: u64, cols: u64) -> u64 {
+    var i: u64 = from;
+    while i < cols {
+        if lane_differs(gr, base, i) {
+            break;
+        }
+        i = i + 1;
+    }
+    if i >= cols || i == at {
+        return 0;
+    }
+    return umin(i - at, csi_n_cost(i - at));
+}
+
+/// Writes the changed cell `d` and returns the column after what it wrote: the
+/// cell alone; a run of identical cells as the cell and REP, or as ECH when
+/// they are blank, when that is fewer bytes than printing them; or the rest of
+/// the row with EL when `d` starts a blank tail longer than EL's 3 bytes. An
+/// erase leaves the cursor where it is.
+fn td_cell(gr: ^g.Grid, e: ^Encoder, row: u64, d: u64, a: u64, b: u64, tail: u64, out: ^text.String) -> u64 {
+    const cols: u64 = gr.w as u64;
+    const base: u64 = row * cols;
+    const mono: bool = e.depth == ColorDepth.Mono;
+    td_move(gr, e, d, row, out);
+    const blank: bool = plain_blank(a);
+    if !(blank && td_pen_draws_blank(e, b)) {
+        write_sgr(e, a, b, out);
+    }
+    const erasable: bool = blank && (e.bce || cm.unpack_bg_raw(b) == 0);
+    const gl: u32 = cm.unpack_glyph(a);
+    const w: u64 = cm.unpack_width(a) as u64;
+    if erasable && d >= tail && cols - d > 3 {
+        if e.osc8 {
+            td_link(gr, e, 0, out);
+        }
+        td_csi(out);
+        out.push_byte(75);
+        e.stats.erase_el = e.stats.erase_el + 1;
+        e.stats.erase_cells = e.stats.erase_cells + (cols - d);
+        e.stats.erase_bytes = e.stats.erase_bytes + 3;
+        return cols;
+    }
+    var n: u64 = 1;
+    if (erasable || e.rep) && w == 1 && gl < 0x7f && gl >= 0x20 {
+        n = td_run(gr, base, d, a, b, blank, cols, mono);
+    }
+    const after: u64 = if n >= 4 { td_hop(gr, base, d + n, d + n, cols) } else { 0 };
+    const print_cost: u64 = n + after;
+    const ech_cost: u64 = if n >= 4 && erasable { csi_n_cost(n) + td_hop(gr, base, d, d + n, cols) } else { print_cost };
+    const rep_cost: u64 = if n >= 4 && e.rep { 1 + csi_n_cost(n - 1) + after } else { print_cost };
+    if ech_cost < print_cost && ech_cost <= rep_cost {
+        if e.osc8 {
+            td_link(gr, e, 0, out);
+        }
+        const erase_from: usize = out.len();
+        td_csi_n(out, n, 88);
+        e.stats.erase_ech = e.stats.erase_ech + 1;
+        e.stats.erase_cells = e.stats.erase_cells + n;
+        e.stats.erase_bytes = e.stats.erase_bytes + ((out.len() - erase_from) as u64);
+        return d + n;
+    }
+    if e.osc8 {
+        td_link(gr, e, g.cell_link(a), out);
+    }
+    const glyph_from: usize = out.len();
+    var used_osc66: bool = false;
+    if !e.explicit_width {
+        if gl < 0x80 {
+            out.push_byte(gl as u8);
+        } else {
+            gr.write_cell_utf8(a, out);
+        }
+    } else {
+        used_osc66 = tenc_write_glyph(gr, a, out);
+    }
+    e.stats.cells = e.stats.cells + 1;
+    e.stats.cell_bytes = e.stats.cell_bytes + ((out.len() - glyph_from) as u64);
+    var end: u64 = 0;
+    if rep_cost < print_cost {
+        const at: usize = out.len();
+        td_csi_n(out, n - 1, 98);
+        e.stats.rep = e.stats.rep + 1;
+        e.stats.rep_cells = e.stats.rep_cells + (n - 1);
+        e.stats.rep_bytes = e.stats.rep_bytes + ((out.len() - at) as u64);
+        end = d + n;
+    } else {
+        end = d + w;
+    }
+    e.col = end;
+    e.pos_known = end < cols && !(e.explicit_cursor_pos && gl >= 0x80) && (used_osc66 || !cm.is_pooled_glyph(gl));
+    return end;
+}
+// ---- the row loop -------------------------------------------------------------------
+
+/// Encodes the changed cells of `row`: move, SGR delta, then the glyph, a run
+/// or an erase. Continuation cells are written by their wide head. After the
+/// last column or a pooled cluster the cursor position counts as unknown, so
+/// the next move is a CUP. A blank keeps the pen's foreground.
+fn td_encode_row(gr: ^g.Grid, e: ^Encoder, row: u64, out: ^text.String) -> void {
+    const cols: u64 = gr.w as u64;
+    const base: u64 = row * cols;
+    const mono: bool = e.depth == ColorDepth.Mono;
+    const tail: u64 = tenc_blank_tail(e, gr, row, cols);
+    var drawn_cells: u64 = 0;
+    var drawn_bytes: u64 = 0;
+    var c: u64 = 0;
+    while c < cols {
+        var d: u64 = c;
+        while d < cols && !lane_differs(gr, base, d) {
+            d = d + 1;
+        }
+        if d >= cols {
+            break;
+        }
+        const a: u64 = gr.next_a.get((base + d) as usize);
+        const b: u64 = tenc_wire_b_mono(mono, gr.next_b.get((base + d) as usize));
+        const eb: u64 = tenc_wire_b_mono(mono, e.pen_b);
+        const gl: u64 = a & L_GLYPH_MASK;
+        const space_ok: bool = gl != 32 || (d < tail && (d + 1 >= cols
+            || (gr.next_a.get((base + d + 1) as usize) & L_GLYPH_MASK) != 32));
+        const next_same: bool = e.rep && d + 1 < cols && gr.next_a.get((base + d + 1) as usize) == a
+            && tenc_wire_b_mono(mono, gr.next_b.get((base + d + 1) as usize)) == b;
+        const text_fast: bool = e.pos_known && e.col == d && e.row == row && e.pen_known
+            && gl >= 32 && gl < 127 && space_ok
+            && ((a >> L_ATTR_SHIFT) & ATTR_SGR) == e.pen_attr && b == eb
+            && ((a >> L_WIDTH_SHIFT) & L_WIDTH_MASK) == 1
+            && (!e.osc8 || g.cell_link(a) == e.pen_link)
+            && !next_same;
+        if text_fast {
+            // The changed cells under the cursor in the pen's style: one byte
+            // each, written as a run.
+            const pen_b_wired: u64 = tenc_wire_b_mono(mono, e.pen_b);
+            const want_mask: u64 = (ATTR_SGR << L_ATTR_SHIFT) | (L_WIDTH_MASK << L_WIDTH_SHIFT)
+                | (if e.osc8 { L_LINK_MASK << L_FLAGS_SHIFT } else { 0 });
+            const want_bits: u64 = (e.pen_attr << L_ATTR_SHIFT) | (1 << L_WIDTH_SHIFT)
+                | (if e.osc8 { e.pen_link << L_FLAGS_SHIFT } else { 0 });
+            var j: u64 = d + 1;
+            while j < cols {
+                if !lane_differs(gr, base, j) {
+                    break;
+                }
+                const ja: u64 = gr.next_a.get((base + j) as usize);
+                const jb: u64 = gr.next_b.get((base + j) as usize);
+                const jgl: u64 = ja & L_GLYPH_MASK;
+                const jok: bool = jgl >= 32 && jgl < 127
+                    && (jgl != 32 || (j < tail && (j + 1 >= cols
+                        || (gr.next_a.get((base + j + 1) as usize) & L_GLYPH_MASK) != 32)))
+                    && (ja & want_mask) == want_bits && tenc_wire_b_mono(mono, jb) == pen_b_wired
+                    && !(e.rep && j + 1 < cols && gr.next_a.get((base + j + 1) as usize) == ja
+                        && tenc_wire_b_mono(mono, gr.next_b.get((base + j + 1) as usize))
+                            == tenc_wire_b_mono(mono, gr.next_b.get((base + j) as usize)));
+                if !jok {
+                    break;
+                }
+                j = j + 1;
+            }
+            const count: u64 = j - d;
+            var k: u64 = 0;
+            while k < count {
+                out.push_byte((gr.next_a.get((base + d + k) as usize) & 0x7f) as u8);
+                k = k + 1;
+            }
+            e.col = j;
+            if j >= cols {
+                e.pos_known = false;
+            }
+            drawn_cells = drawn_cells + count;
+            drawn_bytes = drawn_bytes + count;
+            c = j;
+        } else if gl >= 0xa0 && gl < 0x11_0000 && (gl < 0xd800 || gl > 0xdfff)
+            && ((a >> L_WIDTH_SHIFT) & L_WIDTH_MASK) == 1 && !e.osc8 {
+            if !(e.pos_known && e.col == d && e.row == row) {
+                td_move(gr, e, d, row, out);
+            }
+            if !e.pen_known || ((a >> L_ATTR_SHIFT) & ATTR_SGR) != e.pen_attr || b != eb {
+                write_sgr(e, a, b, out);
+            }
+            const gfrom: usize = out.len();
+            if !e.explicit_width {
+                out.push_char(gl as char);
+            } else {
+                const _used: bool = tenc_write_glyph(gr, a, out);
+            }
+            e.col = d + 1;
+            e.pos_known = d + 1 < cols && !e.explicit_cursor_pos;
+            drawn_cells = drawn_cells + 1;
+            drawn_bytes = drawn_bytes + ((out.len() - gfrom) as u64);
+            c = d + 1;
+        } else if cm.unpack_width(a) == 0 {
+            c = d + 1;
+        } else {
+            c = td_cell(gr, e, row, d, a, b, tail, out);
+        }
+    }
+    e.stats.cells = e.stats.cells + drawn_cells;
+    e.stats.cell_bytes = e.stats.cell_bytes + drawn_bytes;
+}
+
+/// P12.7 per-cell selection: encodes every row whose lanes differ, in row
+/// order. What gets drawn is decided cell by cell — `row_differs` is a pure
+/// `front`-against-`next` content comparison and `td_encode_row` then walks
+/// the changed cells one by one — so the damage bitset (a region-level mark)
+/// never decides what is drawn: a row changed outside the damage-marking
+/// write API is still encoded, and a row the scroll path moved back into
+/// agreement simply does not differ. (This subsumes Upstream's post-scroll
+/// `row_differs` filter. Upstream walks the damage bitset word by word; the
+/// ported grid keeps the bitset private, so this walks rows directly.)
+fn td_encode_rows(gr: ^g.Grid, e: ^Encoder, out: ^text.String) -> void {
+    var r: u64 = 0;
+    while r < gr.h as u64 {
+        if gr.row_differs(r) {
+            td_encode_row(gr, e, r, out);
+        }
+        r = r + 1;
+    }
+}
+
+/// Places and shows the cursor when the grid wants it visible, else hides it.
+fn td_finish_cursor(gr: ^g.Grid, e: ^Encoder, out: ^text.String) -> void {
+    const cur: (u64, u64, bool) = gr.cursor();
+    if cur.2 && cur.0 < gr.w as u64 && cur.1 < gr.h as u64 {
+        td_move(gr, e, cur.0, cur.1, out);
+        const from: usize = out.len();
+        if !e.cursor_known || !e.cursor_shown {
+            write_private_mode(out, 25, true);
+        }
+        e.stats.cursor_bytes = e.stats.cursor_bytes + ((out.len() - from) as u64);
+        e.cursor_shown = true;
+    } else {
+        if e.inline {
+            td_move(gr, e, 0, 0, out);
+        }
+        const from: usize = out.len();
+        if !e.cursor_known || e.cursor_shown {
+            write_private_mode(out, 25, false);
+        }
+        e.stats.cursor_bytes = e.stats.cursor_bytes + ((out.len() - from) as u64);
+        e.cursor_shown = false;
+    }
+    e.cursor_known = true;
+}
+
+// ---- frame entry -------------------------------------------------------------------
+
+/// The bytes `inline_area` asked for: to the top left by CR and CUU, SGR reset
+/// so the erase and the new rows are blank, ED below, `rows - 1` LFs and back
+/// up, and DECSC there.
+fn td_area(e: ^Encoder, out: ^text.String) -> void {
+    const from: usize = out.len();
+    const area: u64 = umin(e.area, g.GRID_MAX_DIM as u64);
+    out.push_byte(13);
+    if e.row > 0 {
+        td_csi_n(out, e.row, 65);
+    }
+    out.push_str("\x1b[0m\x1b[J");
+    if area > 1 {
+        var k: u64 = 0;
+        while k < area - 1 {
+            out.push_byte(10);
+            k = k + 1;
+        }
+        td_csi_n(out, area - 1, 65);
+    }
+    out.push_str("\x1b7");
+    e.stats.erase_bytes = e.stats.erase_bytes + ((out.len() - from) as u64);
+    e.area = 0;
+    e.pen_known = false;
+    e.pos_known = true;
+    e.col = 0;
+    e.row = 0;
+}
+// ---- lifecycle and the frame entry --------------------------------------------------
+
+/// Forgets the pen, cursor position and visibility (after a resize, a suspend,
+/// or anything else that wrote to the terminal behind the encoder's back).
+pub fn encoder_forget(e: ^Encoder) -> void {
+    e.pen_known = false;
+    e.pos_known = false;
+    e.cursor_known = false;
+}
+
+/// Inline mode (`encoder_inline`): the frame is the `rows` under the shell's
+/// prompt, its row 0 where the cursor stood, so every move is relative (never
+/// CUP or a scroll band), and a hidden cursor is parked at its top left
+/// between frames.
+pub fn encoder_inline(e: ^Encoder) -> void {
+    e.inline = true;
+    e.hard_scroll = false;
+    e.pos_known = true;
+    e.col = 0;
+    e.row = 0;
+}
+
+/// Inline mode: `area` (clamped to GRID_MAX_DIM) is how many rows the next
+/// frame erases and reserves first (after a resize).
+pub fn inline_area(e: ^Encoder, rows: u64) -> void {
+    e.area = umin(rows, g.GRID_MAX_DIM as u64);
+}
+
+/// Applies a DECRQM reply: mode 2026 turns frame bracketing on for values 1
+/// (set), 2 (reset) and 3 (permanently set); 0 (unknown) and 4 (permanently
+/// reset) turn it off.
+pub fn encoder_on_mode(e: ^Encoder, mode: u64, value: u64) -> void {
+    if mode == MODE_SYNC {
+        e.sync = value >= 1 && value <= 3;
+    }
+}
+
+/// Forgets terminal tracking after SIGTSTP/SIGCONT resume and resets the
+/// tracked inline cursor row to 0.
+pub fn Encoder.note_resume(self: ^Encoder) -> void {
+    encoder_forget(self);
+    self.col = 0;
+    self.row = 0;
+}
+
+/// Forces a full redraw: every cell is rewritten and the pen and cursor are
+/// set again.
+pub fn redraw(gr: ^g.Grid, e: ^Encoder) -> void {
+    gr.invalidate();
+    encoder_forget(e);
+}
+
+/// Output capacity that holds a frame rewriting every cell with its own
+/// truecolor SGR and a CUP (64 B a cell).
+pub fn frame_capacity(cols: u32, rows: u32) -> u64 {
+    const cells: u64 = (cols as u64) * (rows as u64);
+    if cells > (0xffff_ffff_ffff_ffff - 64) / 64 {
+        return 0xffff_ffff_ffff_ffff;
+    }
+    return cells * 64 + 64;
+}
+
+/// Appends the bytes that bring the terminal from `front` to `next` (plus the
+/// cursor), then commits `next` into `front`. A frame that scrolls or writes a
+/// cell is bracketed in DEC mode 2026 when `e.sync`; one that only moves, shows
+/// or hides the cursor is not, and one that changes nothing appends nothing.
+/// Returns the number of bytes appended.
+pub fn diff(gr: ^g.Grid, e: ^Encoder, out: ^text.String) -> u64 {
+    const start: usize = out.len();
+    const erased: bool = e.area > 0;
+    if erased {
+        gr.invalidate();
+        e.pen_known = false;
+    }
+    // P12.7: `settle_damage` still prunes the stale damage bits the scroll
+    // search reads, but the frame's changed-row count - and with it the sync
+    // bracket and the scroll search's row budget - is content-based: the
+    // rows whose `next` lanes differ from `front`, cell by cell, whether or
+    // not a damage bit was ever set.
+    gr.settle_damage();
+    var changed: u64 = 0;
+    var r_scan: u64 = 0;
+    while r_scan < gr.h as u64 {
+        if gr.row_differs(r_scan) {
+            changed = changed + 1;
+        }
+        r_scan = r_scan + 1;
+    }
+    if e.sync && (changed > 0 || erased) {
+        write_private_mode(out, MODE_SYNC, true);
+    }
+    const body: usize = out.len();
+    if erased {
+        td_area(e, out);
+    }
+    if !erased {
+        if e.scratch_rows != gr.h as u64 {
+            e.scratch = scroll.ts_scratch(gr.h as u64);
+            e.scratch_rows = gr.h as u64;
+        }
+        e.scroll_st.lf = e.lf;
+        e.scroll_st.rows_clamped = e.rows_clamped;
+        e.scroll_st.hard_scroll = e.hard_scroll;
+        e.scroll_st.rep = e.rep;
+        e.scroll_st.pos_known = e.pos_known;
+        e.scroll_st.col = e.col;
+        e.scroll_st.row = e.row;
+        scroll.scroll_if_cheaper(gr, ^e.scroll_st, out, ^e.scratch, changed);
+        e.stats.scroll_bytes = e.stats.scroll_bytes + e.scroll_st.stats.scroll_bytes;
+        e.stats.scrolls = e.stats.scrolls + e.scroll_st.stats.scrolls;
+        e.stats.scroll_lines = e.stats.scroll_lines + e.scroll_st.stats.scroll_lines;
+        e.stats.scroll_searches = e.stats.scroll_searches + e.scroll_st.stats.scroll_searches;
+        e.scroll_st.stats.scroll_bytes = 0;
+        e.scroll_st.stats.scrolls = 0;
+        e.scroll_st.stats.scroll_lines = 0;
+        e.scroll_st.stats.scroll_searches = 0;
+        e.pos_known = e.scroll_st.pos_known;
+        e.col = e.scroll_st.col;
+        e.row = e.scroll_st.row;
+    }
+    td_encode_rows(gr, e, out);
+    td_link(gr, e, 0, out);
+    const drew: bool = out.len() != body;
+    if !drew {
+        out.truncate(start);
+    }
+    td_finish_cursor(gr, e, out);
+    if drew && e.sync {
+        write_private_mode(out, MODE_SYNC, false);
+        e.stats.sync_bytes = e.stats.sync_bytes + ((body - start) as u64) + 8;
+    }
+    // P12.7: commit by content (per cell), not by the damage bitset - every
+    // row whose `next` differs from `front` advances `front`, so the
+    // encoder's model of the terminal stays exact even for writes that
+    // bypassed the damage-marking API. (The ported grid still has no
+    // `commit_hashed` fast path; `commit_row` re-hashes each changed row.)
+    gr.commit_per_cell();
+    gr.maybe_compact_pool();
+    e.has_frame = true;
+    const n: u64 = (out.len() - start) as u64;
+    e.stats.frames = e.stats.frames + 1;
+    if n == 0 {
+        e.stats.frames_skipped = e.stats.frames_skipped + 1;
+    }
+    e.stats.bytes = e.stats.bytes + n;
+    return n;
+}

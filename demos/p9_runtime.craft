@@ -1,0 +1,296 @@
+// p9_runtime.craft — P9.2 demo: a scripted update cycle over the retained
+// headless `Runtime<Msg>` (src/runtime.craft, the port of
+// the upstream tui/runtime).
+//
+// Drives the runtime the way an application would: enqueue messages, run
+// update cycles that drain them through an `update` callback (applying the
+// returned `Action`), render a frame when dirty, and assert both the app's
+// state transitions and the rendered output against hand-computed values:
+//
+//   * construction: alt-screen vs inline RunConfig, terminal clamping, the
+//     mouse/kitty mode flags, the theme from (mode, caps.color), dirty state;
+//   * the update cycle: Inc/Dec/Reset messages move a counter, each cycle
+//     drains the queue, re-renders, and the painted grid (capture_row /
+//     capture_text) reflects the new counter bucket; a Quit message stops the
+//     cycle without rendering;
+//   * node queries: node_count / find_node / node_kind / node_id / node_rect /
+//     hit_node_at over the laid-out frame;
+//   * metadata: set_title / set_progress / set_cursor_shape land in the encoded
+//     frame (OSC 2 / OSC 9;4 / DECSCUSR bytes);
+//   * resize / set_mode / set_theme / clear_focus / clear_hover / hovered_id.
+//
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use text = include(std/str.craft);
+use rt = include(../src/runtime.craft);
+use view = include(../src/view.craft);
+use leaves = include(../src/leaves.craft);
+use sty = include(../src/style.craft);
+use th = include(../src/theme.craft);
+use tok = include(../tokens/src/theme.craft);
+use sc = include(../terminal/src/subcell.craft);
+use hl = include(../src/engine/hostloop.craft);
+use nid = include(../src/id.craft);
+use slab = include(../src/engine/slab.craft);
+
+// Labelled check: prints FAIL with the description when `ok` is false.
+fn check(ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return 1;
+    }
+    return 0;
+}
+
+// Whether `needle` occurs in `hay`.
+fn contains(hay: str, needle: str) -> bool {
+    if needle.len == 0 {
+        return true;
+    }
+    if hay.len < needle.len {
+        return false;
+    }
+    var i: usize = 0;
+    while i + needle.len <= hay.len {
+        var j: usize = 0;
+        var ok: bool = true;
+        while j < needle.len {
+            if hay[i + j] != needle[j] {
+                ok = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if ok {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---- the scripted app --------------------------------------------------------------------------------
+
+pub enum Msg {
+    Inc,
+    Dec,
+    Reset,
+    Bye,
+}
+
+struct App {
+    pub count: i32,
+    pub updates: u32,
+}
+
+/// The bucket word the frame renders for the current count.
+fn bucket(n: i32) -> str {
+    if n > 0 {
+        return "POS";
+    }
+    if n < 0 {
+        return "NEG";
+    }
+    return "ZERO";
+}
+
+fn draw(app: ^App, v: ^view.View(Msg)) -> void {
+    const g: view.Group = v.open_col_keyed("card", sty.Box.hug());
+    const opts: sty.TextOptions = leaves.text_options();
+    leaves.text(Msg, v, bucket(app.count), opts);
+    const _e: view.ViewErr = v.end(g);
+}
+
+fn update(app: ^App, m: Msg) -> rt.Action {
+    app.updates = app.updates + 1;
+    match m {
+        Msg.Inc => {
+            app.count = app.count + 1;
+        }
+        Msg.Dec => {
+            app.count = app.count - 1;
+        }
+        Msg.Reset => {
+            app.count = 0;
+        }
+        Msg.Bye => {
+            return rt.Action.Quit;
+        }
+    }
+    return rt.Action.Redraw;
+}
+
+// ---- fixtures ------------------------------------------------------------------------------------
+
+fn caps() -> hl.Caps {
+    return hl.Caps {
+        color: th.ColorDepth.Truecolor,
+        glyphs: sc.Glyphs.Octant,
+        bce: false,
+        rep: false,
+        explicit_cursor_pos: false,
+        kitty_keyboard: true,
+    };
+}
+
+fn alt_cfg() -> rt.RunConfig {
+    var c: rt.RunConfig = rt.RunConfig.new();
+    c.alt_screen = true;
+    return c;
+}
+
+fn inline_cfg() -> rt.RunConfig {
+    var c: rt.RunConfig = rt.RunConfig.new();
+    c.alt_screen = false;
+    return c;
+}
+
+// ---- main --------------------------------------------------------------------------------------
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+
+    // ---- Phase A: construction + RunConfig ---------------------------------------------------
+    var runtime: rt.Runtime(Msg) = rt.Runtime(Msg).new(20, 6, tok.Theme.Dark, caps(), alt_cfg());
+    fails = fails + check(runtime.host.cols == 20 && runtime.host.rows == 6, "A: 20x6 alt-screen");
+    fails = fails + check(runtime.is_dirty(), "A: starts dirty");
+    fails = fails + check(runtime.host.modes.mouse, "A: mouse on (alt screen)");
+    fails = fails + check(runtime.host.modes.kitty == 31, "A: kitty 31 (alt-screen)");
+    fails = fails + check(runtime.host.inline_rows == 0, "A: alt-screen has no inline rows");
+    fails = fails + check(runtime.node_count() == 0, "A: no nodes before first render");
+    fails = fails + check(runtime.queue_len() == 0, "A: empty queue");
+    fails = fails + check(runtime.theme().depth == th.ColorDepth.Truecolor, "A: truecolor theme");
+    fails = fails + check(runtime.theme().mode == tok.Theme.Dark, "A: dark mode");
+
+    // Inline config: rows clamp to the inline limit, mouse off, kitty 7.
+    var rt_inline: rt.Runtime(Msg) = rt.Runtime(Msg).new(20, 40, tok.Theme.Dark, caps(), inline_cfg());
+    fails = fails + check(rt_inline.host.inline_rows == 12, "A: inline default limit 12");
+    fails = fails + check(rt_inline.host.rows == 12, "A: inline rows clamped to limit");
+    fails = fails + check(rt_inline.host.modes.kitty == 7, "A: inline kitty 7");
+    fails = fails + check(!rt_inline.host.modes.mouse, "A: inline disables mouse");
+
+    // Terminal clamping: 0x0 -> 1x1.
+    var rt_small: rt.Runtime(Msg) = rt.Runtime(Msg).new(0, 0, tok.Theme.Dark, caps(), alt_cfg());
+    fails = fails + check(rt_small.host.cols == 1 && rt_small.host.rows == 1, "A: 0x0 clamps to 1x1");
+
+    // ---- Phase B: scripted update cycles ----------------------------------------------------
+    var app: App = App { count: 0, updates: 0 };
+
+    // Cycle 1: one Inc -> count 1, frame shows "POS".
+    runtime.enqueue(Msg.Inc);
+    var rep: rt.CycleReport = rt.cycle(Msg, App, ^runtime, ^app, draw, update, 0, 8);
+    fails = fails + check(rep.rendered && !rep.quit && rep.drained == 1, "B: cycle 1 rendered one msg");
+    fails = fails + check(app.count == 1 && app.updates == 1, "B: count 1 after Inc");
+    fails = fails + check(runtime.queue_len() == 0, "B: queue drained");
+    fails = fails + check(contains(runtime.capture_text().as_str(), "POS"), "B: frame shows POS");
+    fails = fails + check(runtime.capture_row(0).as_str() == "POS", "B: row 0 is POS");
+
+    // Cycle 2: one Dec -> count 0, frame shows "ZERO".
+    runtime.enqueue(Msg.Dec);
+    rep = rt.cycle(Msg, App, ^runtime, ^app, draw, update, 0, 8);
+    fails = fails + check(app.count == 0 && app.updates == 2, "B: count 0 after Dec");
+    fails = fails + check(contains(runtime.capture_text().as_str(), "ZERO"), "B: frame shows ZERO");
+    fails = fails + check(runtime.capture_row(0).as_str() == "ZERO", "B: row 0 is ZERO");
+
+    // Cycle 3: two Decs -> count -2, frame shows "NEG".
+    runtime.enqueue(Msg.Dec);
+    runtime.enqueue(Msg.Dec);
+    rep = rt.cycle(Msg, App, ^runtime, ^app, draw, update, 0, 8);
+    fails = fails + check(app.count == -2 && app.updates == 4, "B: count -2 after two Decs");
+    fails = fails + check(rep.drained == 2, "B: cycle 3 drained 2");
+    fails = fails + check(contains(runtime.capture_text().as_str(), "NEG"), "B: frame shows NEG");
+
+    // Cycle 4: Reset -> count 0, frame shows "ZERO".
+    runtime.enqueue(Msg.Reset);
+    rep = rt.cycle(Msg, App, ^runtime, ^app, draw, update, 0, 8);
+    fails = fails + check(app.count == 0 && app.updates == 5, "B: count 0 after Reset");
+    fails = fails + check(contains(runtime.capture_text().as_str(), "ZERO"), "B: frame shows ZERO again");
+    fails = fails + check(runtime.queue_len() == 0, "B: queue drained");
+
+    // ---- Phase C: Quit action stops the cycle -----------------------------------------------
+    runtime.enqueue(Msg.Bye);
+    rep = rt.cycle(Msg, App, ^runtime, ^app, draw, update, 0, 8);
+    fails = fails + check(rep.quit && !rep.rendered, "C: quit stops before render");
+    fails = fails + check(app.updates == 6 && app.count == 0, "C: Bye processed, count unchanged");
+    fails = fails + check(runtime.queue_len() == 0, "C: queue drained");
+
+    // ---- Phase D: node queries against a rendered frame ------------------------------------
+    runtime.enqueue(Msg.Reset);
+    rep = rt.cycle(Msg, App, ^runtime, ^app, draw, update, 0, 8);
+    fails = fails + check(app.count == 0 && app.updates == 7, "D: reset rendered");
+    fails = fails + check(runtime.node_count() >= 2, "D: card col + text node");
+    const card_id: nid.Id = nid.Id.child(nid.Id.root(), "card");
+    const found: Option(u32) = runtime.find_node(card_id);
+    var card_idx: u32 = 0xFFFF_FFFF;
+    match found {
+        Option.Some(i) => {
+            card_idx = i;
+        }
+        Option.None => {
+            fails = fails + 1;
+            io.println("FAIL: D: card not found");
+        }
+    }
+    const kind_is_col: bool = match runtime.node_kind(card_idx) {
+        Option.Some(k) => { k == slab.NodeKind.Col }
+        Option.None => { false }
+    };
+    fails = fails + check(kind_is_col, "D: card is a Col");
+    fails = fails + check(runtime.node_id(card_idx) == card_id, "D: node_id round-trips");
+    const has_rect: bool = match runtime.node_rect(card_id) {
+        Option.Some(_) => { true }
+        Option.None => { false }
+    };
+    fails = fails + check(has_rect, "D: card has a laid-out rect");
+    const hit_some: bool = match runtime.hit_node_at(0, 0) {
+        Option.Some(_) => { true }
+        Option.None => { false }
+    };
+    fails = fails + check(hit_some, "D: hit at origin");
+    fails = fails + check(runtime.last_len() > 0, "D: encoded frame non-empty");
+
+    // ---- Phase E: metadata (title / progress / cursor) lands in the frame ------------------
+    runtime.set_title("T");
+    runtime.set_progress(hl.ProgressState.Normal(50));
+    runtime.set_cursor_shape(hl.CursorShape.Block);
+    const encoded: u64 = rt.render(Msg, App, ^runtime, ^app, draw, 0);
+    fails = fails + check(encoded > 0, "E: render encoded bytes");
+    const frame: str = runtime.host.out.as_str();
+    fails = fails + check(contains(frame, "\x1b]2;T"), "E: OSC 2 title in frame");
+    fails = fails + check(contains(frame, "\x1b]9;4;1;50"), "E: OSC 9;4 progress in frame");
+    fails = fails + check(frame[0] == 27 && frame[1] == 91 && frame[2] == 50, "E: DECSCUSR cursor prefix");
+
+    // ---- Phase F: resize ---------------------------------------------------------------------
+    runtime.resize(30, 10);
+    fails = fails + check(runtime.host.cols == 30 && runtime.host.rows == 10, "F: resized to 30x10");
+    fails = fails + check(runtime.is_dirty(), "F: resize dirties the frame");
+
+    // ---- Phase G: set_mode / set_theme ------------------------------------------------------
+    runtime.set_mode(tok.Theme.Light);
+    fails = fails + check(runtime.theme().mode == tok.Theme.Light, "G: set_mode flips to light");
+    fails = fails + check(runtime.is_dirty(), "G: set_mode dirties");
+    runtime.set_theme(th.Theme.from(tok.Theme.Light, th.ColorDepth.Truecolor));
+    fails = fails + check(runtime.theme().mode == tok.Theme.Light, "G: set_theme keeps light");
+    fails = fails + check(runtime.host.host.custom_palette, "G: set_theme marks custom palette");
+
+    // ---- Phase H: hover / focus / message table ---------------------------------------------
+    fails = fails + check(nid.Id.is_none(runtime.hovered_id()), "H: nothing hovered initially");
+    fails = fails + check(!runtime.hovered_contains(card_id), "H: card not hovered");
+    runtime.clear_hover();
+    fails = fails + check(nid.Id.is_none(runtime.hovered_id()), "H: clear_hover keeps none");
+    runtime.clear_focus();
+    fails = fails + check(nid.Id.is_none(runtime.focus.current), "H: clear_focus drops focus");
+    const msg_none: bool = match runtime.msg_at(0) {
+        Option.Some(_) => { false }
+        Option.None => { true }
+    };
+    fails = fails + check(msg_none, "H: empty message table");
+
+    if fails != 0 {
+        io.println("FAILURES:", fails as i32);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

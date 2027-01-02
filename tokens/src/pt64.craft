@@ -1,0 +1,59 @@
+// pt64.craft — port of the upstream ui/tokens/pt64.
+// Signed fixed-point coordinates/dimensions in units of 1/64 logical point.
+// Pure, zero-allocation, independent of rendering or host capabilities.
+
+use derive = include(std/derive.craft);
+
+pub const PT64_SCALE: i64 = 64;
+
+const PT64_F64_MIN_BOUND: f64 = -9.223372036854776e18;
+const PT64_F64_MAX_BOUND: f64 = 9.223372036854776e18;
+const PT64_I64_MIN_SAT: i64 = -9223372036854774784;
+const PT64_I64_MAX_SAT: i64 = 9223372036854774784;
+
+// Signed fixed-point coordinate/dimension in units of 1/64 logical point.
+pub struct Pt64 {
+    pub raw: i64,
+}
+derive.derive_eq(Pt64);
+
+pub fn Pt64.zero() -> Pt64 {
+    return Pt64 { raw: 0 };
+}
+
+pub fn Pt64.from_raw(raw: i64) -> Pt64 {
+    return Pt64 { raw: raw };
+}
+
+// Converts a whole number of logical points to exact 1/64 pt units.
+pub fn Pt64.from_pt(pt: i32) -> Pt64 {
+    return Pt64 { raw: (pt as i64) * PT64_SCALE };
+}
+
+// Quantizes `pt` to the nearest 1/64 pt unit (half away from zero). NaN maps to 0;
+// out-of-range values saturate to the shared fixed saturation bounds.
+pub fn Pt64.from_f32(pt: f32) -> Pt64 {
+    if !(pt == pt) {
+        return Pt64 { raw: 0 };
+    }
+    var scaled: f64 = (pt as f64) * 64.0;
+    var rounded: f64 = scaled + 0.5;
+    if scaled < 0.0 {
+        rounded = scaled - 0.5;
+    }
+    if rounded <= PT64_F64_MIN_BOUND {
+        return Pt64 { raw: PT64_I64_MIN_SAT };
+    }
+    if rounded >= PT64_F64_MAX_BOUND {
+        return Pt64 { raw: PT64_I64_MAX_SAT };
+    }
+    return Pt64 { raw: rounded as i64 };
+}
+
+pub fn Pt64.to_f32(p: Pt64) -> f32 {
+    return (p.raw as f32) / 64.0;
+}
+
+pub fn Pt64.to_f64(p: Pt64) -> f64 {
+    return (p.raw as f64) / 64.0;
+}

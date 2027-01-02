@@ -1,0 +1,356 @@
+// stream.craft — streaming terminal-input assembler (task P6.2).
+//
+// Port of the upstream terminal/input/stream's *reassembling* core: a
+// persistent byte buffer that survives across reads, feeds the P6.1 decoder
+// (escape.craft), accumulates bracketed paste payloads between `CSI 200 ~` and
+// `CSI 201 ~`, and tracks the derived input geometry (Upstream's `ti_form`). The
+// point is fragmentation tolerance: `ESC [ A` delivered one byte per read
+// decodes to the same single key event as the same three bytes in one read.
+//
+// Model. `Stream` owns one buffer plus a read cursor. `feed(data)` appends raw
+// bytes. `next(final)` decodes at most one event from the front of the
+// unconsumed region:
+//   * In key mode it calls `escape.decode`; an incomplete sequence returns
+//     `Event.None` with nothing consumed, so the prefix stays buffered for the
+//     next `feed`.
+//   * The P6.1 decoder surfaces the bracketed-paste *opener* (`CSI 200 ~`) as an
+//     empty `Event.Paste`. The stream consumes the opener, enters paste mode,
+//     and scans the payload for the closer (`CSI 201 ~`) or an ETX abort; the
+//     payload is emitted as one `Event.Paste` (or `Event.Unknown` on overflow).
+//     This mirrors Upstream's bounded `ti_paste`, not the streaming-paste variant.
+//   * `next(final = true)` resolves whatever is buffered (the P6.1 decoder's own
+//     `final` behaviour for keys, and closing an unterminated paste); it is this
+//     port's explicit stand-in for Upstream's timeout flush.
+//
+// Deviations from upstream (see also PORT-PLAN.md P6.2):
+//   * NO clock / deadline layer. Upstream disambiguates a lone `ESC` from the start
+//     of a sequence, cuts stalled CSI prefixes, and expires pastes using a
+//     monotonic `now` plus `esc_timeout_ns` / `REPLY_TIMEOUT_NS` /
+//     `PASTE_TIMEOUT_NS` deadlines. This port is feed-driven: an incomplete
+//     sequence stays buffered until more bytes arrive or `next(final)` flushes
+//     it. The reassembly semantics targeted here do not depend on timing, and
+//     Craft has no portable monotonic clock in this context.
+//   * Not ported (clock/disambiguation or host-integration features): the
+//     deferred-CSI cut, the ESC-recovery window, key-hold tiers, the Kitty
+//     associated-text queue, and streaming-paste host-report interleaving (a
+//     host concern). A stalled CSI prefix completes or buffers rather than being
+//     cut early.
+//   * `Event.Paste`'s span indexes this stream's internal buffer; since the
+//     stream reuses that buffer, the completed payload is also exposed through
+//     `Stream.last_paste()`.
+//   * Buffer management clears the buffer once fully drained rather than doing
+//     Upstream's offset-preserving compaction; offsets are internal.
+//   * `ti_form` is ported for mode 1016, Kitty flags, DA, mouse held-buttons and
+//     resize cell-pixel size; Upstream's `pixels_source` bookkeeping (a Decoder
+//     field, not part of `InputForm`) is omitted.
+//
+// P6.3 additions: `last_is_cpr` (Upstream `Decoder.last_is_cpr`) tracks whether
+// the most recent event was a cursor-position report (`CSI row;col R`), and a
+// framed control string the P6.1 decoder did not recognise is upgraded through
+// `replies.craft` (`decode_reply`): OSC 10/11/4 colour reports, XTGETTCAP and
+// XTVERSION become decoded reply events, an ETX abort becomes the Ctrl+C key,
+// and anything unrecognised stays `Event.Unknown`.
+
+use text = include(std/str.craft);
+use esc = include(./escape.craft);
+use replies = include(./replies.craft);
+
+/// Payload cap before a bracketed paste is treated as overflow and reported as
+/// `Event.Unknown` (Upstream `PASTE_MAX_BYTES`, the upstream input).
+pub const PASTE_MAX_BYTES: usize = 1048576;
+
+/// Bracketed-paste closing delimiter `CSI 201 ~` (Upstream `TI_PASTE_END`).
+const PASTE_END: [6]u8 = [27, 91, 50, 48, 49, 126];
+
+/// Button bit table (avoids a shift-typing question); index is the button.
+const BUTTON_BIT: [8]u8 = [1, 2, 4, 8, 16, 32, 64, 128];
+
+/// A streaming input assembler: buffers partial sequences across reads, drives
+/// the P6.1 escape decoder, and accumulates bracketed paste.
+pub struct Stream {
+    buf: text.String,
+    pos: usize,
+    in_paste: bool,
+    paste_body: usize,
+    paste_scan: usize,
+    paste_overflow: bool,
+    paste_payload: text.String,
+    /// Derived input geometry updated from decoded events (Upstream `ti_form`).
+    pub form: esc.InputForm,
+    /// Whether the most recently decoded event is a cursor-position report
+    /// (`CSI row ; col R`; Upstream `Decoder.last_is_cpr`).
+    pub last_is_cpr: bool,
+    opts: esc.Options,
+}
+
+/// An assembler with the default input form and decoder options.
+pub fn Stream.new() -> Stream {
+    return Stream.with_options(esc.input_form_base(), esc.options_base());
+}
+
+/// An assembler configured with an explicit input form and decoder options.
+pub fn Stream.with_options(form: esc.InputForm, opts: esc.Options) -> Stream {
+    return Stream {
+        buf: text.String.new(),
+        pos: 0,
+        in_paste: false,
+        paste_body: 0,
+        paste_scan: 0,
+        paste_overflow: false,
+        paste_payload: text.String.new(),
+        form: form,
+        last_is_cpr: false,
+        opts: opts,
+    };
+}
+
+/// Append raw bytes to the front of the unconsumed region.
+pub fn Stream.feed(self: ^Stream, data: str) -> void {
+    self.buf.push_str(data);
+}
+
+/// Number of buffered bytes not yet consumed.
+pub fn Stream.pending(self: ^Stream) -> usize {
+    const n: usize = self.buf.len();
+    if self.pos >= n {
+        return 0;
+    }
+    return n - self.pos;
+}
+
+/// Whether the assembler is mid bracketed-paste accumulation.
+pub fn Stream.in_paste_mode(self: ^Stream) -> bool {
+    return self.in_paste;
+}
+
+/// The payload of the most recent completed paste (owned copy).
+pub fn Stream.last_paste(self: ^Stream) -> text.String {
+    return self.paste_payload.clone();
+}
+
+/// A window sentinel meaning "no bound" for `Stream.next_bounded`.
+const UNBOUNDED_WINDOW: usize = 0x7fff_ffff_ffff_ffff;
+
+/// Decode the next event from the buffered input. Returns `None` when the front
+/// of the buffer is an incomplete sequence (feed more) or a paste is still
+/// waiting for its closer; with `final = true` an incomplete sequence or paste
+/// is resolved and flushed.
+pub fn Stream.next(self: ^Stream, final: bool) -> Option(esc.Event) {
+    return self.next_inner(final, false, UNBOUNDED_WINDOW);
+}
+
+/// P9.1 addition (additive; Upstream `decode_host_report`): decode the buffered
+/// input as a host-synthesized *trusted* report. The only behavioural
+/// difference is in the P6.1 decoder: host-synthesized `CSI = 48/49 t`
+/// resize/resume reports decode only in trusted mode (untrusted they are
+/// skipped as unknown sequences). The host loop (src/engine/host.craft)
+/// calls this while draining an `RxChunkKind.Report` provenance chunk.
+pub fn Stream.next_host_report(self: ^Stream, final: bool) -> Option(esc.Event) {
+    return self.next_inner(final, true, UNBOUNDED_WINDOW);
+}
+
+/// P9.1 addition (additive; Upstream's per-chunk decode bounds): decode at most
+/// one event from the first `window` bytes of the unconsumed region. A
+/// sequence that would cross the window end stays buffered for the next
+/// window — the host loop (src/engine/host.craft) passes each Rx provenance
+/// chunk's end here so a raw chunk's untrusted decode cannot consume bytes
+/// belonging to a later report chunk. Paste accumulation is not windowed
+/// (a paste opener resolves over the whole buffer, as in `next`).
+pub fn Stream.next_bounded(self: ^Stream, final: bool, trusted: bool, window: usize) -> Option(esc.Event) {
+    return self.next_inner(final, trusted, window);
+}
+
+fn Stream.next_inner(self: ^Stream, final: bool, trusted: bool, window: usize) -> Option(esc.Event) {
+    // Reclaim the buffer once fully consumed and not holding a paste open.
+    if !self.in_paste && self.pos >= self.buf.len() {
+        self.buf.clear();
+        self.pos = 0;
+    }
+    if self.in_paste {
+        return self.paste_step(final);
+    }
+    const avail: usize = self.buf.len() - self.pos;
+    var win: usize = avail;
+    if window < win {
+        win = window;
+    }
+    const rest: str = self.buf.as_str()[self.pos..(self.pos + win)];
+    const piece: esc.TiPiece = esc.decode(rest, final, self.form, trusted, self.opts);
+    if piece.n == 0 {
+        return Option.None;
+    }
+    self.pos = self.pos + (piece.n as usize);
+    self.last_is_cpr = piece.is_cpr;
+    // The P6.1 decoder reports the bracketed-paste opener (`CSI 200 ~`) as an
+    // empty `Event.Paste`. Consume it, enter paste mode, and finish in the same
+    // call so an atomically-fed paste yields exactly one event.
+    var opener: bool = false;
+    match piece.ev {
+        esc.Event.Paste(_) => {
+            opener = true;
+        }
+        _ => {}
+    }
+    if opener {
+        self.in_paste = true;
+        self.paste_body = self.pos;
+        self.paste_scan = self.pos;
+        self.paste_overflow = false;
+        self.paste_payload.clear();
+        return self.paste_step(final);
+    }
+    var ev: esc.Event = piece.ev;
+    // P6.3: a framed control string the decoder did not recognise is a reply
+    // candidate — upgrade it through replies.craft (OSC 10/11/4 colours,
+    // XTGETTCAP, XTVERSION; an ETX abort becomes the Ctrl+C key). `None`
+    // keeps the `Event.Unknown` framing.
+    match piece.ev {
+        esc.Event.Unknown(sp) => {
+            var cand: bool = false;
+            match piece.proto {
+                Option.Some(esc.RawProtocol.Osc) => {
+                    cand = true;
+                }
+                Option.Some(esc.RawProtocol.Dcs) => {
+                    cand = true;
+                }
+                Option.Some(esc.RawProtocol.Apc) => {
+                    cand = true;
+                }
+                _ => {}
+            }
+            if cand {
+                const lo: u64 = sp.off as u64;
+                const hi: u64 = lo + (sp.len as u64);
+                match replies.decode_reply(rest, lo, hi, self.opts.max_string_bytes) {
+                    Option.Some(rev) => {
+                        ev = rev;
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    self.update_form(ev);
+    return Option.Some(ev);
+}
+
+// ---- paste accumulation ------------------------------------------------------
+
+/// Scan the buffered paste payload for the closing delimiter (or an ETX abort)
+/// and emit the completed paste. Mirrors Upstream's bounded `ti_paste`.
+fn Stream.paste_step(self: ^Stream, final: bool) -> Option(esc.Event) {
+    const n: usize = self.buf.len();
+    const s: str = self.buf.as_str();
+    var i: usize = self.paste_scan;
+    var closer_at: usize = 0;
+    var have_closer: bool = false;
+    while i < n {
+        const b: u8 = s[i];
+        if b == 3 {
+            // ETX: paste aborted; note the overflow and keep looking for the end.
+            self.paste_overflow = true;
+            i = i + 1;
+            continue;
+        }
+        if b == 27 {
+            var k: usize = 0;
+            while k < 6 && i + k < n && s[i + k] == PASTE_END[k] {
+                k = k + 1;
+            }
+            if k == 6 {
+                have_closer = true;
+                closer_at = i;
+                break;
+            } else if i + k == n {
+                // Trailing bytes are a proper prefix of `CSI 201 ~`: wait rather
+                // than mistake them for payload.
+                break;
+            }
+            // Not a delimiter start; this ESC is payload, skip past it.
+            i = i + 1;
+            continue;
+        }
+        i = i + 1;
+    }
+
+    if have_closer {
+        const body: usize = self.paste_body;
+        const stop: usize = closer_at;
+        self.paste_payload.clear();
+        var j: usize = body;
+        while j < stop {
+            self.paste_payload.push_byte(s[j]);
+            j = j + 1;
+        }
+        const over: bool = self.paste_overflow || (stop - body) > PASTE_MAX_BYTES;
+        self.pos = stop + 6;
+        self.in_paste = false;
+        self.paste_scan = 0;
+        self.paste_overflow = false;
+        if over {
+            return Option.Some(esc.Event.Unknown(esc.Span { off: body as u32, len: ((stop + 6) - body) as u32 }));
+        }
+        return Option.Some(esc.Event.Paste(esc.Span { off: body as u32, len: (stop - body) as u32 }));
+    }
+
+    if final {
+        // Close an unterminated paste over everything still buffered.
+        const body: usize = self.paste_body;
+        self.paste_payload.clear();
+        var j: usize = body;
+        while j < n {
+            self.paste_payload.push_byte(s[j]);
+            j = j + 1;
+        }
+        const over: bool = self.paste_overflow || (n - body) > PASTE_MAX_BYTES;
+        self.pos = n;
+        self.in_paste = false;
+        self.paste_scan = 0;
+        if over {
+            return Option.Some(esc.Event.Unknown(esc.Span { off: body as u32, len: (n - body) as u32 }));
+        }
+        return Option.Some(esc.Event.Paste(esc.Span { off: body as u32, len: (n - body) as u32 }));
+    }
+    // Need more bytes; resume at a trailing partial delimiter (or the end).
+    self.paste_scan = i;
+    return Option.None;
+}
+
+// ---- derived input geometry (Upstream ti_form) ----------------------------------
+
+/// Update the cached input form from a decoded event.
+fn Stream.update_form(self: ^Stream, ev: esc.Event) -> void {
+    match ev {
+        esc.Event.Mode(mode, value) => {
+            if mode == 1016 {
+                self.form.pixels = (value == 1) || (value == 3);
+            }
+        }
+        esc.Event.KittyFlags(flags) => {
+            self.form.kitty_active = (flags & 1) != 0;
+            self.form.us_keys = (flags & 4) != 0;
+        }
+        esc.Event.DeviceAttrs => {
+            self.form.expect_cpr = false;
+        }
+        esc.Event.Mouse(kind, button, _col, _row, _mods, _sub_x, _sub_y) => {
+            if button < 8 && button != 3 {
+                const bit: u8 = BUTTON_BIT[button as usize];
+                if kind == esc.MOUSE_PRESS {
+                    self.form.held_buttons = self.form.held_buttons | bit;
+                } else if kind == esc.MOUSE_RELEASE {
+                    self.form.held_buttons = self.form.held_buttons & (255 ^ BUTTON_BIT[button as usize]);
+                }
+            }
+        }
+        esc.Event.Resize(cols, rows, width, height, _inband) => {
+            if cols > 0 && rows > 0 && width >= cols && height >= rows {
+                self.form.w = width / cols;
+                self.form.h = height / rows;
+            }
+        }
+        _ => {}
+    }
+}

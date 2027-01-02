@@ -1,0 +1,94 @@
+// color.craft — packed terminal color lane and SGR attribute bits.
+//
+// Port of the color primitives from the Upstream `pkg/tui` / `pkg/ui/tokens` stack:
+//   - `PackedColor`: a 32-bit terminal color word whose high byte selects a color
+//     tag (default / ANSI-16 / xterm-256 palette / 24-bit RGB) and whose low 24
+//     bits carry either a palette index or an `0xRRGGBB` value.
+//   - `ATTR_*`: the SGR attribute bitmask used inside a cell's 16-bit attribute lane.
+//
+// Original sources:
+//   the upstream ui/tokens/cell_bits  (PackedColor, COLOR_TAG_*, ATTR_*)
+//   the upstream tui/color            (to_term_style)
+//
+// In Upstream `PackedColor.raw` is a private field with a `.raw()` accessor; Craft
+// structs have no field defaults, so the field is public and `default()` /
+// `from_raw()` provide the constructors.
+
+use derive = include(std/derive.craft);
+
+// Color-tag bits in the high byte of each 32-bit fg/bg lane (`0` is terminal default).
+pub const COLOR_TAG_DEFAULT: u32 = 0;
+pub const COLOR_TAG_ANSI: u32 = 1;
+pub const COLOR_TAG_PALETTE: u32 = 2;
+pub const COLOR_TAG_RGB: u32 = 3;
+
+// SGR attribute bitmask inside the 16-bit attribute lane.
+pub const ATTR_BOLD: u16 = 1;
+pub const ATTR_DIM: u16 = 2;
+pub const ATTR_ITALIC: u16 = 4;
+pub const ATTR_UNDERLINE: u16 = 8;
+pub const ATTR_BLINK: u16 = 16;
+pub const ATTR_REVERSE: u16 = 32;
+pub const ATTR_HIDDEN: u16 = 64;
+pub const ATTR_STRIKE: u16 = 128;
+pub const ATTR_UNDERCURL: u16 = 256;
+pub const ATTR_OVERLINE: u16 = 512;
+
+// Terminal color packed into a 32-bit lane (high byte = COLOR_TAG_*, low 24 bits = index or RGB).
+// `raw == 0` is the canonical default / inherited color.
+pub struct PackedColor {
+    pub raw: u32,
+}
+derive.derive_eq(PackedColor);
+derive.derive_hash(PackedColor);
+
+// The default (inherited) terminal color (`raw == 0`).
+pub fn PackedColor.default() -> PackedColor {
+    return PackedColor { raw: 0 };
+}
+
+// Wraps a raw 32-bit packed color word without masking.
+pub fn PackedColor.from_raw(raw: u32) -> PackedColor {
+    return PackedColor { raw: raw };
+}
+
+// The high-byte color tag (`raw >> 24`).
+pub fn PackedColor.tag(self: PackedColor) -> u32 {
+    return self.raw >> 24;
+}
+
+// Whether this is the canonical default / inherited color (`raw == 0`).
+pub fn PackedColor.is_default(self: PackedColor) -> bool {
+    return self.raw == 0;
+}
+
+// Packs a 24-bit sRGB color with COLOR_TAG_RGB.
+pub fn PackedColor.rgb(r: u8, g: u8, b: u8) -> PackedColor {
+    return PackedColor {
+        raw: (COLOR_TAG_RGB << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32),
+    };
+}
+
+// Packs a 24-bit `0xRRGGBB` hex color with COLOR_TAG_RGB, masking to the low 24 bits.
+pub fn PackedColor.hex(rgb24: u32) -> PackedColor {
+    return PackedColor { raw: (COLOR_TAG_RGB << 24) | (rgb24 & 0x00ff_ffff) };
+}
+
+// Packs an ANSI 16-color index with COLOR_TAG_ANSI, masking `idx` to `0..=15`.
+pub fn PackedColor.ansi(idx: u8) -> PackedColor {
+    return PackedColor { raw: (COLOR_TAG_ANSI << 24) | ((idx & 0x0f) as u32) };
+}
+
+// Packs an xterm-256 palette index (`0..=255`) with COLOR_TAG_PALETTE.
+pub fn PackedColor.palette(idx: u8) -> PackedColor {
+    return PackedColor { raw: (COLOR_TAG_PALETTE << 24) | (idx as u32) };
+}
+
+// Packs a canonical indexed color: `0..=15` uses COLOR_TAG_ANSI, `16..=255` COLOR_TAG_PALETTE.
+pub fn PackedColor.indexed(idx: u8) -> PackedColor {
+    var tag: u32 = COLOR_TAG_ANSI;
+    if idx >= 16 {
+        tag = COLOR_TAG_PALETTE;
+    }
+    return PackedColor { raw: (tag << 24) | (idx as u32) };
+}

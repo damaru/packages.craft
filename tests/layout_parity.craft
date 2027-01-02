@@ -1,0 +1,1059 @@
+// layout_parity.craft — P13.2: key cases ported from
+// the upstream tui/layout_tests (1890 lines) as Craft tests.
+//
+// These exercise the ported layout engines:
+//   - src/engine/flex.craft    fill distribution, largest remainder, overflow scaling
+//   - src/engine/measure.craft intrinsic measure pass; hug/fill/percent/min/max resolution
+//   - src/engine/place.craft   stack placement, justify/align, scroll, overlay anchoring
+//   - src/engine/hit.craft     scroll hit offsets, scrollbar state queries
+//   - src/engine/metrics.craft probe memo (probe_put/probe_get)
+//
+// Trees are built directly on slab.Decl (the demos/p4_place.craft approach);
+// Upstream's View-builder sugar (`row_keyed`, `box_keyed`, `spacer`, ...) is
+// replaced by explicit node columns. Every ported case asserts the same
+// expectations Upstream asserts (hand-computed or Upstream-derived).
+//
+// ---- Ported cases -------------------------------------------------------------
+//  1. three-way fill sums to ten columns        <- "tui layout three way fill sums to ten columns"
+//  2. cells fill gap border and pad_x         <- "tui layout cells fill gap border and pad_x"
+//  3. percent/min/max constraints             <- "tui layout pct min and max constraints"
+//  4. zero/one-cell viewports never underflow <- "tui layout zero and one cell viewports never underflow"
+//  5. justify center and between              <- "tui layout justify center and between"
+//  6. align end and center                    <- "tui layout align end and center"
+//  7. wrapped text metrics in col + CRLF      <- "tui layout wrapped text height in col and crlf lines"
+//     (partial: intrinsic prefs + stretch; placed wrapped height deferred, see below)
+//  8. fill min/max freeze + largest remainder <- "tui layout fill min max freeze and largest remainder"
+//  9. row cross probe wraps fill text         <- "tui_layout_row_auto_height_wraps_text_and_propagates_to_col"
+//     (adapted: Upstream's col-resolved row height deferred, see below; max-freeze half kept)
+// 10. gap shrinks before overflow             <- "r2 gap shrink..." (#0a/#0b) + "r3 gap budget..." (first half)
+// 11. overflow freezes feasible min floors    <- "r6 overflow freezes feasible min floors and falls back deterministically"
+// 12. justify between spacer positions        <- "r6 justify between distributes remainder gaps..."
+// 13. justify around spacer positions         <- "r7 justify around distributes fractional spacing..."
+// 14. scroll content height + hit offsets     <- "tui layout scroll content height exceeds viewport and hit offsets"
+// 15. overlay centering, z-order, backdrop    <- "tui layout overlay centering z order and backdrop"
+// 16. fill violation arithmetic               <- "r6 fill violation sign..." (tui_viol_step probes + end-to-end freezes)
+// 17. overflow budgets feasible fill minima   <- "r7 overflow budgets feasible fill minima..."
+// 18. nested 30-level scrolls place once      <- "r5 nested 30-level overflowing scrolls place each node once"
+// 19. largest remainder at scale + ties       <- "r5 largest remainder distributes 10000 equal fills..."
+// 20. scroll bar state matrix                 <- "tui_scroll_has_bar returns false..." (layout queries)
+// 21. probe memo update at half load          <- "tlay_probe_put updates existing key at half load..."
+// 22. hit_test mismatched-laid safety         <- "tui hit_test returns none on mismatched laid..." (reduced)
+// ---- Skipped Upstream cases and why -------------------------------------------------
+// - Placed-height resolution for wrapped text in auto-height containers
+//   (the `rect.h == 2` parts of "tui layout wrapped text height in col and
+//   crlf lines" and "tui_layout_row_auto_height_wraps_text_and_propagates_to_col"):
+//   flex.craft `main_fixed` keeps the measured-preference fallback because
+//   Craft rejects the measure<->flex import cycle; the height-for-width
+//   probe (`col_auto_height`) lands when a later task breaks the cycle
+//   (TODO(P4.2) + DEVIATION note in measure.craft). The wrapped-height
+//   solver itself is ported and asserted via the Row cross-axis probe path
+//   (case 9).
+// - "warm frames do zero heap allocations", "r6 first overflow after warm
+//   non-overflowing frame does zero heap allocs", "laid_clear_nodes allocates
+//   zero heap bytes": assert `@budget(max_heap_allocs: 0)`; Craft has no
+//   allocation-budget annotation, so the zero-alloc claim is unassertable.
+// - "decl_text_cap saturating multiply": `decl_text_cap` is module-private in
+//   slab.craft (not reachable from a test unit).
+// - Input-leaf cases ("r5 input intrinsic auto width and multiline auto
+//   height", "r6 single-line input auto width...", "r2 ... InputOptions.h
+//   Hug"): these measure the `Input` widget leaf, not the core layout
+//   engines; widget-level parity belongs to P13.4 (input_widget_tests).
+// - Paint-dependent assertions (cell-text checks in "r6 scroll suppresses
+//   scrollbar...", scrollbar glyph checks in the r7/r8 auto-width scroll
+//   cases): require the rasterizer + grid (P5 scope). Layout-only aspects
+//   (content_h, bar decisions, content_w) are covered by cases 14/18/20.
+// - "r5 zero-width wrapped text and rich text do not inflate auto row
+//   height": the rich-text variant needs RichText spans; the plain-text
+//   wrap-height path is covered by cases 7/9.
+// - "r2 scrollbar hit/focus exclusion" (#1a/#1b) and focus sync: focus
+//   state machine is P13.3 (focus_tests); scroll hit offsets are covered
+//   by case 14.
+// - "r7/r8/r9 auto-width and auto-height scroll chains" (scrollbar column
+//   propagation through hug wrappers, allocated-height feedback): deep
+//   scroll-sizing probe chains; the core scroll layout behaviors (overflow
+//   content, bar decision, bar column reservation in nested scrolls) are
+//   covered by cases 14/18. Remaining chains are engine-internal
+//   refinements tracked as follow-up.
+// - "r9 row width probe uses wrapped height for auto-height children":
+//   same auto-height probe family as above.
+// - "r16 tlay_measure resets depth at Overlay and preserves DFS overlay
+//   order": depth-127/128 MAX_TREE_DEPTH stress; overlay DFS ordering is
+//   covered indirectly by case 15 (last-declared overlay wins).
+
+use a = include(std/assert.craft);
+use vec = include(std/vec.craft);
+use place = include(../src/engine/place.craft);
+use flex = include(../src/engine/flex.craft);
+use meas = include(../src/engine/metrics.craft);
+use hit = include(../src/engine/hit.craft);
+use slab = include(../src/engine/slab.craft);
+use sty = include(../src/style.craft);
+use packed = include(../src/engine/packed.craft);
+use nid = include(../src/id.craft);
+
+// ---- tree builders (same shape as demos/p4_place.craft) ---------------------------
+
+fn push_node(
+    d: ^slab.Decl,
+    kind: slab.NodeKind,
+    w: sty.Sizing,
+    h: sty.Sizing,
+    min_w: u16,
+    max_w: u16,
+    min_h: u16,
+    max_h: u16,
+) -> u32 {
+    d.id.push(nid.Id.none());
+    d.kind.push(kind);
+    d.parent.push(slab.NO_NODE);
+    d.first_child.push(slab.NO_NODE);
+    d.last_child.push(slab.NO_NODE);
+    d.next_sibling.push(slab.NO_NODE);
+    d.style.push(packed.TuiStyle.zero());
+    d.w.push(w);
+    d.h.push(h);
+    d.min_w.push(min_w);
+    d.max_w.push(max_w);
+    d.min_h.push(min_h);
+    d.max_h.push(max_h);
+    d.text_off.push(0);
+    d.text_len.push(0);
+    d.span_off.push(0);
+    d.span_len.push(0);
+    d.aux_color.push(0);
+    d.slot.push(0);
+    d.msg_idx.push(slab.NO_MSG);
+    d.hover_msg_idx.push(slab.NO_MSG);
+    d.pad_sides.push(0);
+    d.focus_flags.push(0);
+    return d.kind.len() as u32 - 1;
+}
+
+fn add_child(
+    d: ^slab.Decl,
+    root: u32,
+    kind: slab.NodeKind,
+    w: sty.Sizing,
+    h: sty.Sizing,
+    min_w: u16,
+    max_w: u16,
+    min_h: u16,
+    max_h: u16,
+) -> u32 {
+    const idx: u32 = push_node(d, kind, w, h, min_w, max_w, min_h, max_h);
+    d.parent.set(idx as usize, root);
+    if d.first_child.get(root as usize) == slab.NO_NODE {
+        d.first_child.set(root as usize, idx);
+    } else {
+        d.next_sibling.set(d.last_child.get(root as usize) as usize, idx);
+    }
+    d.last_child.set(root as usize, idx);
+    return idx;
+}
+
+fn set_text(d: ^slab.Decl, i: u32, s: str) {
+    const off: u32 = d.text.len() as u32;
+    d.text.push_str(s);
+    d.text_off.set(i as usize, off);
+    d.text_len.set(i as usize, s.len as u32);
+}
+
+fn style_of(gap: u8, align: u8, flags: u8, border: u8) -> packed.TuiStyle {
+    return packed.TuiStyle { fg: 0, bg: 0, attr: 0, border: border, gap: gap, align: align, flags: flags };
+}
+
+fn overlay_slot(d: ^slab.Decl, node: u32, anchor: u8, off_x: i16, off_y: i16) {
+    d.overlays.push(
+        slab.OverlaySlot {
+            node: node,
+            anchor: anchor,
+            backdrop_alpha: 0,
+            offset_x: off_x,
+            offset_y: off_y,
+            backdrop_msg_idx: slab.NO_MSG,
+        },
+    );
+    d.slot.set(node as usize, (d.overlays.len() - 1) as u32);
+}
+
+fn scroll_slot(d: ^slab.Decl, node: u32, offset_y: u32) {
+    d.scrolls.push(
+        slab.ScrollSlot { id: nid.Id.none(), node: node, offset_y: offset_y, offset_x: 0, scrollbar: true },
+    );
+    d.slot.set(node as usize, (d.scrolls.len() - 1) as u32);
+}
+
+// Builds a Row with `n` fixed(1)x1 Spacer children, `gap`, justify mode, and
+// an optional 1x1 Overlay child interleaved after spacer `ov_at` (overlays
+// are skipped by main-axis placement, as in Upstream).
+fn build_spacer_row(gap: u8, justify: u8, has_ov: bool, ov_at: u64, n: u64) -> slab.Decl {
+    var d: slab.Decl = slab.Decl.new(32);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    d.style.set(root as usize, style_of(gap, justify, 0, 0));
+    var i: u64 = 0;
+    while i < n {
+        add_child(^d, root, slab.NodeKind.Spacer, sty.Sizing.fixed(1), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+        if has_ov && i == ov_at {
+            const ov: u32 = add_child(^d, root, slab.NodeKind.Overlay, sty.Sizing.fixed(1), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+            overlay_slot(^d, ov, packed.OVERLAY_CENTER, 0, 0);
+        }
+        i = i + 1;
+    }
+    return d;
+}
+
+// Walks the row's non-overlay children in order, comparing pos_x to `want`.
+fn check_spacer_xs(d: &slab.Decl, l: &slab.Laid, want: &vec.Vec(u16)) -> bool {
+    var c: u32 = d.first_child.get(0);
+    var wi: usize = 0;
+    while c != slab.NO_NODE {
+        if d.kind.get(c as usize) != slab.NodeKind.Overlay {
+            if wi >= want.len() {
+                return false;
+            }
+            if l.pos_x.get(c as usize) != want.get(wi) as i64 {
+                return false;
+            }
+            wi = wi + 1;
+        }
+        const nx: u32 = d.next_sibling.get(c as usize);
+        if nx == slab.NO_NODE {
+            break;
+        }
+        c = nx;
+    }
+    return wi == want.len();
+}
+
+// ---- case 1: three-way fill -------------------------------------------------------
+
+test "layout: three-way fill sums to ten columns" {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const na: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    const b: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    const c: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    place.layout(&d, 10, 1, ^l);
+    a.assert(l.rect.get(root as usize).w == 10);
+    a.assert(l.rect.get(na as usize).w == 4);
+    a.assert(l.rect.get(b as usize).w == 3);
+    a.assert(l.rect.get(c as usize).w == 3);
+    a.assert(l.rect.get(na as usize).w as u64 + l.rect.get(b as usize).w as u64 + l.rect.get(c as usize).w as u64 == 10);
+    a.assert(l.rect.get(na as usize).x == 0 && l.rect.get(b as usize).x == 4 && l.rect.get(c as usize).x == 7);
+}
+
+// ---- case 2: border + padding + gap + fill -----------------------------------------
+
+test "layout: cells fill gap border and pad_x" {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    // gap 1, Single border, padding .x(1) -> pad_sides left|right = 1.
+    d.style.set(root as usize, style_of(1, 0, 0, packed.BORDER_SINGLE));
+    d.pad_sides.set(root as usize, 0x0001_0001);
+    const na: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    const b: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    const c: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fixed(2), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    place.layout(&d, 20, 4, ^l);
+    a.assert(l.rect.get(root as usize).x == 0 && l.rect.get(root as usize).y == 0);
+    a.assert(l.rect.get(root as usize).w == 20 && l.rect.get(root as usize).h == 4);
+    a.assert(l.inner.get(root as usize).x == 2 && l.inner.get(root as usize).y == 1);
+    a.assert(l.inner.get(root as usize).w == 16 && l.inner.get(root as usize).h == 2);
+    a.assert(l.rect.get(na as usize).x == 2 && l.rect.get(na as usize).w == 4);
+    a.assert(l.rect.get(b as usize).x == 7 && l.rect.get(b as usize).w == 8);
+    a.assert(l.rect.get(c as usize).x == 16 && l.rect.get(c as usize).w == 2);
+    a.assert(l.rect.get(na as usize).y == 1 && l.rect.get(na as usize).h == 1);
+}
+
+// ---- case 3: percent / min / max constraints --------------------------------------
+
+test "layout: percent min and max constraints" {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const p: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.percent(25), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    const mx: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fixed(10), sty.Sizing.fixed(1), 0, 4, 0, 65535);
+    const mn: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fixed(2), sty.Sizing.fixed(1), 6, 65535, 0, 65535);
+    place.layout(&d, 20, 1, ^l);
+    a.assert(l.rect.get(p as usize).w == 5);
+    a.assert(l.rect.get(mx as usize).w == 4 && l.pref_w.get(mx as usize) == 4);
+    a.assert(l.rect.get(mn as usize).w == 6 && l.pref_w.get(mn as usize) == 6);
+    a.assert(l.rect.get(p as usize).x == 0 && l.rect.get(mx as usize).x == 5 && l.rect.get(mn as usize).x == 9);
+}
+
+// ---- case 4: degenerate viewports --------------------------------------------------
+
+test "layout: zero and one cell viewports never underflow" {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    d.style.set(root as usize, style_of(1, 0, 0, packed.BORDER_SINGLE));
+    d.pad_sides.set(root as usize, 0x0001_0001);
+    const na: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    const b: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    const c: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    place.layout(&d, 0, 0, ^l);
+    a.assert(l.rect.get(root as usize).w == 0 && l.rect.get(root as usize).h == 0);
+    a.assert(l.inner.get(root as usize).w == 0 && l.inner.get(root as usize).h == 0);
+    a.assert(l.rect.get(na as usize).w == 0 && l.rect.get(b as usize).w == 0 && l.rect.get(c as usize).w == 0);
+    place.layout(&d, 1, 1, ^l);
+    a.assert(l.rect.get(root as usize).w == 1 && l.rect.get(root as usize).h == 1);
+    a.assert(l.rect.get(na as usize).w == 0 && l.rect.get(b as usize).w == 0 && l.rect.get(c as usize).w == 0);
+    a.assert(l.rect.get(na as usize).h == 0 && l.rect.get(b as usize).h == 0 && l.rect.get(c as usize).h == 0);
+}
+
+// ---- case 5: justify center / between ----------------------------------------------
+
+test "layout: justify center and between" {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    d.style.set(root as usize, style_of(0, packed.JUSTIFY_CENTER, 0, 0));
+    const na: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fixed(2), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    const b: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fixed(2), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    place.layout(&d, 10, 1, ^l);
+    a.assert(l.rect.get(na as usize).x == 3);
+    a.assert(l.rect.get(b as usize).x == 5);
+
+    var d2: slab.Decl = slab.Decl.new(4);
+    var l2: slab.Laid = slab.Laid.new(8);
+    const root2: u32 = push_node(^d2, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    d2.style.set(root2 as usize, style_of(0, packed.JUSTIFY_BETWEEN, 0, 0));
+    const c: u32 = add_child(^d2, root2, slab.NodeKind.Box, sty.Sizing.fixed(2), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    const e: u32 = add_child(^d2, root2, slab.NodeKind.Box, sty.Sizing.fixed(2), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    place.layout(&d2, 10, 1, ^l2);
+    a.assert(l2.rect.get(c as usize).x == 0);
+    a.assert(l2.rect.get(e as usize).x == 8);
+}
+
+// ---- case 6: cross-axis alignment ---------------------------------------------------
+
+test "layout: align end and center" {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    // Two root rows, each getting the full 10x6 viewport (roots place at origin).
+    const endrow: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    d.style.set(endrow as usize, style_of(0, packed.ALIGN_END, 0, 0));
+    const ea: u32 = add_child(^d, endrow, slab.NodeKind.Box, sty.Sizing.fixed(2), sty.Sizing.fixed(2), 0, 65535, 0, 65535);
+    const centerrow: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    d.style.set(centerrow as usize, style_of(0, packed.ALIGN_CENTER, 0, 0));
+    const ca: u32 = add_child(^d, centerrow, slab.NodeKind.Box, sty.Sizing.fixed(2), sty.Sizing.fixed(2), 0, 65535, 0, 65535);
+    place.layout(&d, 10, 6, ^l);
+    a.assert(l.rect.get(ea as usize).y == 4);
+    a.assert(l.rect.get(ca as usize).y == 2);
+
+    // Horizontal cross alignment on columns.
+    var d2: slab.Decl = slab.Decl.new(8);
+    var l2: slab.Laid = slab.Laid.new(8);
+    const ccenter: u32 = push_node(^d2, slab.NodeKind.Col, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    d2.style.set(ccenter as usize, style_of(0, packed.ALIGN_CENTER, 0, 0));
+    const cx: u32 = add_child(^d2, ccenter, slab.NodeKind.Box, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    const cend: u32 = push_node(^d2, slab.NodeKind.Col, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    d2.style.set(cend as usize, style_of(0, packed.ALIGN_END, 0, 0));
+    const cy: u32 = add_child(^d2, cend, slab.NodeKind.Box, sty.Sizing.fixed(4), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    place.layout(&d2, 10, 3, ^l2);
+    a.assert(l2.rect.get(cx as usize).x == 3);
+    a.assert(l2.rect.get(cy as usize).x == 6);
+}
+
+// ---- case 7: wrapped text metrics + CRLF lines -------------------------------------
+// Upstream also asserts the wrapped child's placed height (2); that resolution
+// runs through flex.craft `main_fixed` -> `col_auto_height`, a slot the port
+// defers (TODO(P4.2); see the DEVIATION note in measure.craft — Craft rejects
+// the measure<->flex import cycle). This case keeps the parity-stable parts:
+// intrinsic metrics, cross stretch, and the CRLF child's pref-based height.
+
+test "layout: wrapped text metrics in col and crlf lines" {
+    var d: slab.Decl = slab.Decl.new(4);
+    var l: slab.Laid = slab.Laid.new(4);
+    const root: u32 = push_node(^d, slab.NodeKind.Col, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const t1: u32 = add_child(^d, root, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, t1, "aaaa bbbb cccc");
+    d.style.set(t1 as usize, style_of(0, 0, packed.SFLAG_WRAP, 0));
+    const t2: u32 = add_child(^d, root, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, t2, "ab\r\ncd");
+    place.layout(&d, 10, 8, ^l);
+    // Intrinsic metrics match Upstream: 14x1 source text, 2x2 CRLF text.
+    a.assert(l.pref_w.get(t1 as usize) == 14 && l.pref_h.get(t1 as usize) == 1);
+    a.assert(l.pref_w.get(t2 as usize) == 2 && l.pref_h.get(t2 as usize) == 2);
+    // Cross-axis stretch to the column width.
+    a.assert(l.rect.get(t1 as usize).w == 10);
+    // The CRLF child's placed height resolves from its 2-line pref (no probe).
+    a.assert(l.rect.get(t2 as usize).x == 0 && l.rect.get(t2 as usize).h == 2);
+}
+
+// ---- case 8: fill min/max freeze, largest remainder, logical coords ----------------
+
+test "layout: fill min max freeze and largest remainder" {
+    // min-width floor beats fill distribution: 10 -> [8, 2].
+    var d: slab.Decl = slab.Decl.new(4);
+    var l: slab.Laid = slab.Laid.new(4);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const na: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 8, 65535, 0, 65535);
+    const b: u32 = add_child(^d, root, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    place.layout(&d, 10, 1, ^l);
+    a.assert(l.rect.get(na as usize).w == 8 && l.rect.get(b as usize).w == 2);
+
+    // 1 column with weights [1, 2] -> [0, 1] by largest remainder.
+    var d2: slab.Decl = slab.Decl.new(4);
+    var l2: slab.Laid = slab.Laid.new(4);
+    const r2: u32 = push_node(^d2, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const x2: u32 = add_child(^d2, r2, slab.NodeKind.Box, sty.Sizing.fill_weight(1), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    const y2: u32 = add_child(^d2, r2, slab.NodeKind.Box, sty.Sizing.fill_weight(2), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    place.layout(&d2, 1, 1, ^l2);
+    a.assert(l2.rect.get(x2 as usize).w == 0);
+    a.assert(l2.rect.get(y2 as usize).w == 1);
+
+    // 1 column overflow with two 1-cell fixed children -> [1, 0].
+    var d3: slab.Decl = slab.Decl.new(4);
+    var l3: slab.Laid = slab.Laid.new(8);
+    const r3: u32 = push_node(^d3, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const p3: u32 = add_child(^d3, r3, slab.NodeKind.Box, sty.Sizing.fixed(1), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    const q3: u32 = add_child(^d3, r3, slab.NodeKind.Box, sty.Sizing.fixed(1), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    place.layout(&d3, 1, 1, ^l3);
+    a.assert(l3.rect.get(p3 as usize).w == 1 && l3.rect.get(q3 as usize).w == 0);
+
+    // Scroll content past 65535 retains exact distinct logical coordinates.
+    var d4: slab.Decl = slab.Decl.new(8);
+    var l4: slab.Laid = slab.Laid.new(8);
+    const s4: u32 = push_node(^d4, slab.NodeKind.Scroll, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    scroll_slot(^d4, s4, 65535);
+    add_child(^d4, s4, slab.NodeKind.Spacer, sty.Sizing.fill(), sty.Sizing.fixed(65535), 0, 65535, 0, 65535);
+    const b1: u32 = add_child(^d4, s4, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    const b2: u32 = add_child(^d4, s4, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    place.layout(&d4, 10, 4, ^l4);
+    a.assert(l4.content_h.get(s4 as usize) == 65537);
+    a.assert(l4.pos_y.get(b1 as usize) == 65535 && l4.pos_y.get(b2 as usize) == 65536);
+}
+
+// ---- case 9: row auto-height wrap + max freeze -------------------------------------
+
+// Upstream wraps a Row inside a Col and asserts the Col-resolved row height
+// (2). That resolution runs through flex.craft `main_fixed` ->
+// `col_auto_height`, a slot the port defers (TODO(P4.2); DEVIATION note in
+// measure.craft). The wrapped-height solver itself is ported and reachable
+// through the Row cross-axis probe (place_stack -> height_for_width), so
+// this case asserts that path: the fill+wrap child resolves to 3x2 at the
+// row's resolved widths.
+test "layout: row cross probe wraps fill text and max freeze redistributes" {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const row: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const tag: u32 = add_child(^d, row, slab.NodeKind.Text, sty.Sizing.fixed(7), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    set_text(^d, tag, "TAG:");
+    const wrap: u32 = add_child(^d, row, slab.NodeKind.Text, sty.Sizing.fill(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, wrap, "abcdef");
+    d.style.set(wrap as usize, style_of(0, 0, packed.SFLAG_WRAP, 0));
+    place.layout(&d, 10, 5, ^l);
+    a.assert(l.rect.get(wrap as usize).w == 3 && l.rect.get(wrap as usize).h == 2);
+
+    // Fill max-bound freeze redistributes leftover space to unconstrained sibling.
+    var dm: slab.Decl = slab.Decl.new(4);
+    var lm: slab.Laid = slab.Laid.new(8);
+    const rm: u32 = push_node(^dm, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    const am: u32 = add_child(^dm, rm, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 3, 0, 65535);
+    const bm: u32 = add_child(^dm, rm, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    place.layout(&dm, 10, 2, ^lm);
+    a.assert(lm.rect.get(am as usize).w == 3);
+    a.assert(lm.rect.get(bm as usize).w == 7);
+}
+
+// ---- case 11: gap shrinks before overflow ------------------------------------------
+
+test "layout: gap shrinks before overflow and fixed child survives" {
+    // #0a: width 1, 3 fills, gap 1 -> gap_eff shrinks to 0, 1 cell to fills.
+    var d0: slab.Decl = slab.Decl.new(8);
+    var l0: slab.Laid = slab.Laid.new(8);
+    const r0: u32 = push_node(^d0, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    d0.style.set(r0 as usize, style_of(1, 0, 0, 0));
+    add_child(^d0, r0, slab.NodeKind.Spacer, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    add_child(^d0, r0, slab.NodeKind.Spacer, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    add_child(^d0, r0, slab.NodeKind.Spacer, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    place.layout(&d0, 1, 1, ^l0);
+    a.assert(l0.rect.get(1 as usize).w + l0.rect.get(2 as usize).w + l0.rect.get(3 as usize).w == 1);
+
+    // #0b: width 2, fixed(1) + 3 fills, gap 1 -> gap_eff 0, fixed stays 1.
+    var d1: slab.Decl = slab.Decl.new(8);
+    var l1: slab.Laid = slab.Laid.new(8);
+    const r1: u32 = push_node(^d1, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    d1.style.set(r1 as usize, style_of(1, 0, 0, 0));
+    add_child(^d1, r1, slab.NodeKind.Spacer, sty.Sizing.fixed(1), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    add_child(^d1, r1, slab.NodeKind.Spacer, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    add_child(^d1, r1, slab.NodeKind.Spacer, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    add_child(^d1, r1, slab.NodeKind.Spacer, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    place.layout(&d1, 2, 1, ^l1);
+    a.assert(l1.rect.get(1 as usize).w == 1);
+    a.assert(l1.rect.get(2 as usize).w + l1.rect.get(3 as usize).w + l1.rect.get(4 as usize).w == 1);
+
+    // r3: width 3 keeps the fixed child at 1 and gives the fills 2.
+    var d2: slab.Decl = slab.Decl.new(8);
+    var l2: slab.Laid = slab.Laid.new(8);
+    const r2: u32 = push_node(^d2, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    d2.style.set(r2 as usize, style_of(1, 0, 0, 0));
+    add_child(^d2, r2, slab.NodeKind.Spacer, sty.Sizing.fixed(1), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    add_child(^d2, r2, slab.NodeKind.Spacer, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    add_child(^d2, r2, slab.NodeKind.Spacer, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    add_child(^d2, r2, slab.NodeKind.Spacer, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    place.layout(&d2, 3, 1, ^l2);
+    a.assert(l2.rect.get(1 as usize).w == 1);
+    a.assert(l2.rect.get(2 as usize).w + l2.rect.get(3 as usize).w + l2.rect.get(4 as usize).w == 2);
+}
+
+// ---- case 12: overflow freezes feasible min floors ---------------------------------
+
+test "layout: overflow freezes feasible min floors and falls back deterministically" {
+    var l: slab.Laid = slab.Laid.new(8);
+
+    // Feasible single floor: A {8, min 8} + B {8, min 0} in 10 -> 8, 2.
+    var d1: slab.Decl = slab.Decl.new(8);
+    const r1: u32 = push_node(^d1, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const a1: u32 = add_child(^d1, r1, slab.NodeKind.Box, sty.Sizing.fixed(8), sty.Sizing.fixed(1), 8, 65535, 0, 65535);
+    const b1: u32 = add_child(^d1, r1, slab.NodeKind.Box, sty.Sizing.fixed(8), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    place.layout(&d1, 10, 1, ^l);
+    a.assert(l.rect.get(a1 as usize).w == 8 && l.rect.get(b1 as usize).w == 2);
+    a.assert(l.rect.get(b1 as usize).x == 8);
+
+    // Cascading freeze: 8/min8 + 8/min2 + 8 in 10 -> 8, 2, 0.
+    var d2: slab.Decl = slab.Decl.new(8);
+    const r2: u32 = push_node(^d2, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const a2: u32 = add_child(^d2, r2, slab.NodeKind.Box, sty.Sizing.fixed(8), sty.Sizing.fixed(1), 8, 65535, 0, 65535);
+    const b2: u32 = add_child(^d2, r2, slab.NodeKind.Box, sty.Sizing.fixed(8), sty.Sizing.fixed(1), 2, 65535, 0, 65535);
+    const c2: u32 = add_child(^d2, r2, slab.NodeKind.Box, sty.Sizing.fixed(8), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    place.layout(&d2, 10, 1, ^l);
+    a.assert(l.rect.get(a2 as usize).w == 8 && l.rect.get(b2 as usize).w == 2 && l.rect.get(c2 as usize).w == 0);
+
+    // Infeasible minima: proportional fallback 5/5.
+    var d3: slab.Decl = slab.Decl.new(8);
+    var l3: slab.Laid = slab.Laid.new(8);
+    const r3: u32 = push_node(^d3, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const a3: u32 = add_child(^d3, r3, slab.NodeKind.Box, sty.Sizing.fixed(8), sty.Sizing.fixed(1), 8, 65535, 0, 65535);
+    const q3: u32 = add_child(^d3, r3, slab.NodeKind.Box, sty.Sizing.fixed(8), sty.Sizing.fixed(1), 8, 65535, 0, 65535);
+    place.layout(&d3, 10, 1, ^l3);
+    a.assert(l3.rect.get(a3 as usize).w == 5 && l3.rect.get(q3 as usize).w == 5);
+}
+
+// ---- case 13: justify between/around spacer positions ------------------------------
+
+test "layout: justify between distributes remainder gaps to the far edge" {
+    var d: slab.Decl = build_spacer_row(0, packed.JUSTIFY_BETWEEN, true, 2, 9);
+    var l: slab.Laid = slab.Laid.new(16);
+    place.layout(&d, 16, 1, ^l);
+    var want: vec.Vec(u16) = vec.Vec(u16).new();
+    want.push(0);
+    want.push(2);
+    want.push(4);
+    want.push(6);
+    want.push(8);
+    want.push(10);
+    want.push(12);
+    want.push(14);
+    want.push(15);
+    a.assert(check_spacer_xs(&d, &l, &want));
+}
+
+test "layout: justify around distributes fractional spacing" {
+    // Nine 1x1 spacers in 17x1 (extra 8, interleaved overlay ignored).
+    var d1: slab.Decl = build_spacer_row(0, packed.JUSTIFY_AROUND, true, 2, 9);
+    var l1: slab.Laid = slab.Laid.new(16);
+    place.layout(&d1, 17, 1, ^l1);
+    var w1: vec.Vec(u16) = vec.Vec(u16).new();
+    w1.push(0);
+    w1.push(2);
+    w1.push(4);
+    w1.push(6);
+    w1.push(8);
+    w1.push(10);
+    w1.push(12);
+    w1.push(14);
+    w1.push(16);
+    a.assert(check_spacer_xs(&d1, &l1, &w1));
+
+    // Exact even spacing: two 1x1 spacers in 6x1 -> [1, 4].
+    var d2: slab.Decl = build_spacer_row(0, packed.JUSTIFY_AROUND, false, 0, 2);
+    var l2: slab.Laid = slab.Laid.new(8);
+    place.layout(&d2, 6, 1, ^l2);
+    var w2: vec.Vec(u16) = vec.Vec(u16).new();
+    w2.push(1);
+    w2.push(4);
+    a.assert(check_spacer_xs(&d2, &l2, &w2));
+
+    // Non-zero gap preserved alongside cumulative around offsets.
+    var d3: slab.Decl = build_spacer_row(1, packed.JUSTIFY_AROUND, false, 0, 3);
+    var l3: slab.Laid = slab.Laid.new(16);
+    place.layout(&d3, 11, 1, ^l3);
+    var w3: vec.Vec(u16) = vec.Vec(u16).new();
+    w3.push(1);
+    w3.push(5);
+    w3.push(9);
+    a.assert(check_spacer_xs(&d3, &l3, &w3));
+}
+
+// ---- case 14: scroll content height + hit offsets ----------------------------------
+
+test "layout: scroll content height exceeds viewport and hit offsets" {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const sc: u32 = push_node(^d, slab.NodeKind.Scroll, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    d.id.set(sc as usize, nid.Id.child(nid.Id.root(), "list"));
+    scroll_slot(^d, sc, 3);
+    d.style.set(sc as usize, style_of(1, 0, 0, 0));
+    var kids: vec.Vec(u32) = vec.Vec(u32).new();
+    var i: u64 = 0;
+    while i < 4 {
+        const k: u32 = add_child(^d, sc, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(2), 0, 65535, 0, 65535);
+        kids.push(k);
+        i = i + 1;
+    }
+    place.layout(&d, 10, 4, ^l);
+    a.assert(l.rect.get(sc as usize).h == 4 && l.inner.get(sc as usize).h == 4);
+    a.assert(l.content_h.get(sc as usize) == 11 && l.content_h.get(sc as usize) > l.inner.get(sc as usize).h as u64);
+    a.assert(l.rect.get(kids.get(0) as usize).y == 0);
+    a.assert(l.rect.get(kids.get(1) as usize).y == 3);
+    a.assert(l.rect.get(kids.get(3) as usize).y == 9);
+    a.assert(l.rect.get(kids.get(3) as usize).h == 2);
+
+    // With offset_y = 3, clicking the first viewport row addresses content row 3 (s1).
+    const q: Option(slab.Hit) = hit.hit_test(&d, &l, 0, 0);
+    match q {
+        Some(h) => {
+            a.assert(h.node == kids.get(1));
+            a.assert(h.local_y == 0 && h.local_x == 0);
+        },
+        None => {
+            a.assert(false);
+        },
+    }
+}
+
+// ---- case 14: overlay centering, z-order, backdrop ---------------------------------
+
+test "layout: overlay centering z order and backdrop" {
+    // Two overlapping overlays: last declared wins the shared child cell.
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const root: u32 = push_node(^d, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const m1: u32 = add_child(^d, root, slab.NodeKind.Overlay, sty.Sizing.fixed(6), sty.Sizing.fixed(3), 0, 65535, 0, 65535);
+    d.pad_sides.set(m1 as usize, 0x0001_0001);
+    const t1: u32 = add_child(^d, m1, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, t1, "ONE");
+    overlay_slot(^d, m1, packed.OVERLAY_CENTER, 0, 0);
+    const m2: u32 = add_child(^d, root, slab.NodeKind.Overlay, sty.Sizing.fixed(6), sty.Sizing.fixed(3), 0, 65535, 0, 65535);
+    d.pad_sides.set(m2 as usize, 0x0001_0001);
+    const t2: u32 = add_child(^d, m2, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d, t2, "TWO");
+    d.id.set(t2 as usize, nid.Id.child(nid.Id.root(), "two"));
+    overlay_slot(^d, m2, packed.OVERLAY_CENTER, 0, 0);
+    place.layout(&d, 20, 10, ^l);
+    a.assert(l.overlays.len() == 2);
+    // Centered 6x3 in 20x10: ((20-6)/2, (10-3)/2) = (7, 3).
+    a.assert(l.rect.get(m1 as usize).x == 7 && l.rect.get(m1 as usize).y == 3);
+    a.assert(l.rect.get(m1 as usize).w == 6 && l.rect.get(m1 as usize).h == 3);
+    a.assert(l.rect.get(m2 as usize).x == 7 && l.rect.get(m2 as usize).y == 3);
+
+    // Last-declared overlay wins at the shared child cell (m2's child at (8,3)).
+    const hz: Option(slab.Hit) = hit.hit_test(&d, &l, 8, 3);
+    match hz {
+        Some(h) => {
+            a.assert(h.node == t2);
+        },
+        None => {
+            a.assert(false);
+        },
+    }
+    // Overlay chrome/padding falls back to the overlay node itself.
+    const hp: Option(slab.Hit) = hit.hit_test(&d, &l, 7, 3);
+    match hp {
+        Some(h) => {
+            a.assert(h.node == m2);
+        },
+        None => {
+            a.assert(false);
+        },
+    }
+
+    // With backdrop enabled, clicking outside the overlay rect is blocked.
+    var d2: slab.Decl = slab.Decl.new(8);
+    var l2: slab.Laid = slab.Laid.new(8);
+    const root2: u32 = push_node(^d2, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const base: u32 = add_child(^d2, root2, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d2, base, "BASE");
+    const dlg: u32 = add_child(^d2, root2, slab.NodeKind.Overlay, sty.Sizing.fixed(6), sty.Sizing.fixed(3), 0, 65535, 0, 65535);
+    d2.pad_sides.set(dlg as usize, 0x0001_0001);
+    d2.style.set(dlg as usize, style_of(0, 0, packed.SFLAG_BACKDROP, 0));
+    const ok: u32 = add_child(^d2, dlg, slab.NodeKind.Text, sty.Sizing.hug(), sty.Sizing.hug(), 0, 65535, 0, 65535);
+    set_text(^d2, ok, "OK");
+    overlay_slot(^d2, dlg, packed.OVERLAY_CENTER, 0, 0);
+    place.layout(&d2, 20, 10, ^l2);
+    // Backdrop blocks hits outside the overlay rect.
+    const blocked: Option(slab.Hit) = hit.hit_test(&d2, &l2, 0, 0);
+    match blocked {
+        None => {},
+        Some(_) => {
+            a.assert(false);
+        },
+    }
+    // Hits inside reach the overlay child.
+    const inside: Option(slab.Hit) = hit.hit_test(&d2, &l2, 8, 3);
+    match inside {
+        Some(h) => {
+            a.assert(h.node == ok);
+        },
+        None => {
+            a.assert(false);
+        },
+    }
+}
+
+// ---- case 16: fill violation arithmetic ---------------------------------------------
+
+test "layout: fill violation sign arithmetic and frozen min-max redistribution" {
+    // Pure tui_viol_step probes (Upstream r6).
+    const r1: (u64, u64, bool) = flex.tui_viol_step(0, 0, 21, 10, 14, 200);
+    a.assert(r1.2);
+    const r2: (u64, u64, bool) = flex.tui_viol_step(r1.0, r1.1, 21, 10, 0, 6);
+    a.assert(r2.2 && r2.0 == 4 && r2.1 == 4);
+    const maxed: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+    const r3: (u64, u64, bool) = flex.tui_viol_step(0, maxed - 1, maxed, 100, 0, 0);
+    a.assert(r3.2 && r3.0 == 0 && r3.1 == maxed);
+    const r4: (u64, u64, bool) = flex.tui_viol_step(3, 5, 21, 10, 0, 20);
+    a.assert(!r4.2 && r4.0 == 3 && r4.1 == 5);
+
+    // Saturation walk: 750000 max-weight children against 80 remaining cells.
+    const rem_left: u64 = 80;
+    const count: u64 = 750_000;
+    const weight: u64 = 255;
+    const minv: u64 = 65535;
+    const w_left: u64 = count * weight;
+    const neg_bound: u64 = rem_left * w_left;
+    const pos_cap: u64 = neg_bound + 1;
+    const share_num: u64 = rem_left * weight;
+    const min_num: u64 = minv * w_left;
+    var pos: u64 = 0;
+    var neg: u64 = 0;
+    var any: bool = false;
+    var i: u64 = 0;
+    while i < count {
+        const st: (u64, u64, bool) = flex.tui_viol_step(pos, neg, pos_cap, share_num, min_num, min_num);
+        pos = st.0;
+        neg = st.1;
+        if st.2 {
+            any = true;
+        }
+        i = i + 1;
+    }
+    a.assert(any && pos == pos_cap && neg == 0 && pos > neg);
+
+    // End-to-end: tied min/max violations freeze both sides, remainder to the third fill.
+    var vt: slab.Decl = slab.Decl.new(8);
+    var lt: slab.Laid = slab.Laid.new(8);
+    const rt: u32 = push_node(^vt, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const ta: u32 = add_child(^vt, rt, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 7, 65535, 0, 65535);
+    const tb: u32 = add_child(^vt, rt, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 3, 0, 65535);
+    const tc: u32 = add_child(^vt, rt, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    place.layout(&vt, 15, 1, ^lt);
+    a.assert(lt.rect.get(ta as usize).w == 7 && lt.rect.get(tb as usize).w == 3 && lt.rect.get(tc as usize).w == 5);
+
+    // 100 max-weight max-min children freeze greedily at 80 then 0.
+    var dm: slab.Decl = slab.Decl.new(128);
+    var lm: slab.Laid = slab.Laid.new(128);
+    const rm: u32 = push_node(^dm, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    var j: u64 = 0;
+    while j < 100 {
+        add_child(^dm, rm, slab.NodeKind.Box, sty.Sizing.fill_weight(255), sty.Sizing.fixed(1), 65535, 65535, 0, 65535);
+        j = j + 1;
+    }
+    place.layout(&dm, 80, 1, ^lm);
+    a.assert(lm.rect.get(1 as usize).w == 80);
+    a.assert(lm.rect.get(2 as usize).w == 0);
+    a.assert(lm.rect.get(100 as usize).w == 0);
+}
+
+// ---- case 17: overflow budgets feasible fill minima ---------------------------------
+
+fn gap_budget_case(fixed_w: u16, gap: u8, want_a: u16) -> bool {
+    var d: slab.Decl = slab.Decl.new(4);
+    var l: slab.Laid = slab.Laid.new(8);
+    const r: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    d.style.set(r as usize, style_of(gap, 0, 0, 0));
+    const ba: u32 = add_child(^d, r, slab.NodeKind.Box, sty.Sizing.fixed(fixed_w), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    const bb: u32 = add_child(^d, r, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 3, 65535, 0, 65535);
+    place.layout(&d, 10, 1, ^l);
+    return l.rect.get(ba as usize).w == want_a
+        && l.rect.get(bb as usize).w == 3
+        && l.rect.get(bb as usize).x == 7;
+}
+
+test "layout: overflow budgets feasible fill minima across gap shrink and fixed scaling" {
+    a.assert(gap_budget_case(12, 0, 7));
+    a.assert(gap_budget_case(10, 0, 7));
+    a.assert(gap_budget_case(6, 2, 6));
+    a.assert(gap_budget_case(8, 2, 7));
+
+    // Combined feasible fixed + fill minima: [8 min 6, 8 min 0, fill min 3] -> [6, 1, 3].
+    var d5: slab.Decl = slab.Decl.new(8);
+    var l5: slab.Laid = slab.Laid.new(8);
+    const r5: u32 = push_node(^d5, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const a5: u32 = add_child(^d5, r5, slab.NodeKind.Box, sty.Sizing.fixed(8), sty.Sizing.fixed(1), 6, 65535, 0, 65535);
+    const b5: u32 = add_child(^d5, r5, slab.NodeKind.Box, sty.Sizing.fixed(8), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    const c5: u32 = add_child(^d5, r5, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 3, 65535, 0, 65535);
+    place.layout(&d5, 10, 1, ^l5);
+    a.assert(l5.rect.get(a5 as usize).w == 6 && l5.rect.get(b5 as usize).w == 1 && l5.rect.get(c5 as usize).w == 3);
+
+    // Infeasible combined minima fall back to proportional fixed scaling: [5, 5, 0].
+    var d6: slab.Decl = slab.Decl.new(8);
+    var l6: slab.Laid = slab.Laid.new(8);
+    const r6: u32 = push_node(^d6, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const a6: u32 = add_child(^d6, r6, slab.NodeKind.Box, sty.Sizing.fixed(8), sty.Sizing.fixed(1), 8, 65535, 0, 65535);
+    const b6: u32 = add_child(^d6, r6, slab.NodeKind.Box, sty.Sizing.fixed(8), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    const c6: u32 = add_child(^d6, r6, slab.NodeKind.Box, sty.Sizing.fill(), sty.Sizing.fixed(1), 5, 65535, 0, 65535);
+    place.layout(&d6, 10, 1, ^l6);
+    a.assert(l6.rect.get(a6 as usize).w == 5 && l6.rect.get(b6 as usize).w == 5 && l6.rect.get(c6 as usize).w == 0);
+
+    // Non-overflowing row: remaining space distributed by weight after feasible floor.
+    var d7: slab.Decl = slab.Decl.new(8);
+    var l7: slab.Laid = slab.Laid.new(8);
+    const r7: u32 = push_node(^d7, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    const f7: u32 = add_child(^d7, r7, slab.NodeKind.Box, sty.Sizing.fixed(5), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    const w1: u32 = add_child(^d7, r7, slab.NodeKind.Box, sty.Sizing.fill_weight(1), sty.Sizing.fixed(1), 3, 65535, 0, 65535);
+    const w2: u32 = add_child(^d7, r7, slab.NodeKind.Box, sty.Sizing.fill_weight(2), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    place.layout(&d7, 10, 1, ^l7);
+    a.assert(l7.rect.get(f7 as usize).w == 5 && l7.rect.get(w1 as usize).w == 3 && l7.rect.get(w2 as usize).w == 2);
+}
+
+// ---- case 18: nested 30-level overflowing scrolls -----------------------------------
+
+fn nest_scrolls(d: ^slab.Decl, out: ^vec.Vec(u32), parent: u32, rem: u64) -> u32 {
+    var s: u32 = 0;
+    if parent == slab.NO_NODE {
+        s = push_node(d, slab.NodeKind.Scroll, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    } else {
+        s = add_child(d, parent, slab.NodeKind.Scroll, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    }
+    out.push(s);
+    // Upstream's scroll() builder always registers a scroll slot (scrollbar on);
+    // without it scroll_bar_enabled() is false and no bar column is reserved.
+    scroll_slot(d, s, 0);
+    if rem <= 1 {
+        return add_child(d, s, slab.NodeKind.Spacer, sty.Sizing.fill(), sty.Sizing.fixed(2), 0, 65535, 0, 65535);
+    }
+    const inner_leaf: u32 = nest_scrolls(d, out, s, rem - 1);
+    add_child(d, s, slab.NodeKind.Spacer, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    return inner_leaf;
+}
+test "layout: nested 30-level overflowing scrolls place each node once" {
+    var d: slab.Decl = slab.Decl.new(64);
+    var l: slab.Laid = slab.Laid.new(64);
+    var scrolls: vec.Vec(u32) = vec.Vec(u32).new();
+    const leaf: u32 = nest_scrolls(^d, ^scrolls, slab.NO_NODE, 30);
+    a.assert(d.len() == 60 && scrolls.len() == 30);
+    place.layout(&d, 80, 1, ^l);
+    a.assert(l.place_visits == 60);
+    var k: u64 = 0;
+    while k < 30 {
+        const sn: u32 = scrolls.get(k as usize);
+        a.assert(l.rect.get(sn as usize).w == (80 - k) as u16);
+        a.assert(l.rect.get(sn as usize).h == 1);
+        a.assert(l.content_h.get(sn as usize) == 2);
+        k = k + 1;
+    }
+    a.assert(l.rect.get(leaf as usize).w == 50 && l.rect.get(leaf as usize).h == 2);
+}
+
+// ---- case 19: largest remainder at scale + overflow ties ----------------------------
+
+test "layout: largest remainder distributes 10000 equal fills and overflow ties" {
+    var d: slab.Decl = slab.Decl.new(10008);
+    const root: u32 = push_node(^d, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    var i: u64 = 0;
+    while i < 10000 {
+        add_child(^d, root, slab.NodeKind.Spacer, sty.Sizing.fill(), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+        i = i + 1;
+    }
+    var l: slab.Laid = slab.Laid.new(10008);
+    place.layout(&d, 19999, 1, ^l);
+    var ok: bool = true;
+    var j: u64 = 0;
+    while j < 9999 {
+        if l.rect.get((1 + j) as usize).w != 2 {
+            ok = false;
+        }
+        j = j + 1;
+    }
+    a.assert(ok && l.rect.get(10000 as usize).w == 1);
+
+    // Overflow tie: [2, 3, 2] fixed into 5 -> base [1, 2, 1], remainders -> [2, 2, 1].
+    var d2: slab.Decl = slab.Decl.new(8);
+    const r2: u32 = push_node(^d2, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    add_child(^d2, r2, slab.NodeKind.Spacer, sty.Sizing.fixed(2), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    add_child(^d2, r2, slab.NodeKind.Spacer, sty.Sizing.fixed(3), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    add_child(^d2, r2, slab.NodeKind.Spacer, sty.Sizing.fixed(2), sty.Sizing.fixed(1), 0, 65535, 0, 65535);
+    var l2: slab.Laid = slab.Laid.new(8);
+    place.layout(&d2, 5, 1, ^l2);
+    a.assert(l2.rect.get(1 as usize).w == 2 && l2.rect.get(2 as usize).w == 2 && l2.rect.get(3 as usize).w == 1);
+}
+
+// ---- case 20: scroll bar state matrix ------------------------------------------------
+
+test "layout: scroll has_bar state matrix and out-of-bounds queries" {
+    var d: slab.Decl = slab.Decl.new(8);
+    var l: slab.Laid = slab.Laid.new(8);
+    const sc: u32 = push_node(^d, slab.NodeKind.Scroll, sty.Sizing.fixed(6), sty.Sizing.fixed(2), 0, 65535, 0, 65535);
+    d.scrolls.push(slab.ScrollSlot { id: nid.Id.none(), node: sc, offset_y: 0, offset_x: 0, scrollbar: true });
+    d.slot.set(sc as usize, 0);
+    add_child(^d, sc, slab.NodeKind.Box, sty.Sizing.fixed(4), sty.Sizing.fixed(5), 0, 65535, 0, 65535);
+    place.layout(&d, 10, 4, ^l);
+    a.assert(hit.tui_scroll_has_bar(&d, &l, sc as u64, 6, 2));
+    l.scroll_bar.set(sc as usize, place.SCROLL_BAR_ON);
+    a.assert(hit.tui_scroll_has_bar(&d, &l, sc as u64, 6, 2));
+    a.assert(!hit.tui_scroll_has_bar(&d, &l, sc as u64, 6, 5));
+    l.scroll_bar.set(sc as usize, place.SCROLL_BAR_OFF);
+    a.assert(!hit.tui_scroll_has_bar(&d, &l, sc as u64, 6, 2));
+    l.scroll_bar.set(sc as usize, place.SCROLL_BAR_AUTO);
+    a.assert(hit.tui_scroll_has_bar(&d, &l, sc as u64, 6, 2));
+    a.assert(!hit.tui_scroll_has_bar(&d, &l, 99, 6, 2));
+    l.scroll_bar.clear();
+    a.assert(hit.tui_scroll_has_bar(&d, &l, sc as u64, 6, 2));
+
+    var l1: slab.Laid = slab.Laid.new(8);
+    place.layout(&d, 10, 4, ^l1);
+    l1.scroll_bar.set(sc as usize, place.SCROLL_BAR_ON);
+    l1.content_h.clear();
+    a.assert(!hit.tui_scroll_has_bar(&d, &l1, sc as u64, 6, 2));
+    l1.scroll_bar.set(sc as usize, place.SCROLL_BAR_AUTO);
+    a.assert(!hit.tui_scroll_has_bar(&d, &l1, sc as u64, 6, 2));
+    l1.scroll_bar.clear();
+    a.assert(!hit.tui_scroll_has_bar(&d, &l1, sc as u64, 6, 2));
+    a.assert(!hit.tui_scroll_has_bar(&d, &l1, 99, 6, 2));
+
+    // Cleared slot column keeps scrollbar/hit queries safe.
+    var l2: slab.Laid = slab.Laid.new(8);
+    place.layout(&d, 10, 4, ^l2);
+    d.slot.clear();
+    a.assert(!hit.tui_scroll_has_bar(&d, &l2, sc as u64, 6, 2));
+}
+
+// ---- case 21: probe memo ------------------------------------------------------------
+
+test "layout: probe memo updates existing key at half load without growing" {
+    var l: slab.Laid = slab.Laid.new(0);
+    var k: u64 = 0;
+    while k < 128 {
+        meas.probe_put(^l, k + 1, k * 10);
+        k = k + 1;
+    }
+    a.assert(l.probe_keys.len() == 256 && l.probe_len == 128);
+    meas.probe_put(^l, 43, 9999);
+    a.assert(l.probe_keys.len() == 256 && l.probe_len == 128);
+    const got_updated: Option(u64) = meas.probe_get(&l, 43);
+    match got_updated {
+        Some(v) => {
+            a.assert(v == 9999);
+        },
+        None => {
+            a.assert(false);
+        },
+    }
+    meas.probe_put(^l, 129, 1290);
+    a.assert(l.probe_keys.len() == 512 && l.probe_len == 129);
+    const got_after: Option(u64) = meas.probe_get(&l, 43);
+    const got_new: Option(u64) = meas.probe_get(&l, 129);
+    match got_after {
+        Some(v) => {
+            a.assert(v == 9999);
+        },
+        None => {
+            a.assert(false);
+        },
+    }
+    match got_new {
+        Some(v) => {
+            a.assert(v == 1290);
+        },
+        None => {
+            a.assert(false);
+        },
+    }
+}
+
+// ---- case 22: hit_test mismatched-laid safety ----------------------------------------
+
+test "layout: hit_test returns none on mismatched laid and skips stale overlays" {
+    // tree1: single fixed 10x4 box root.
+    var d1: slab.Decl = slab.Decl.new(4);
+    push_node(^d1, slab.NodeKind.Box, sty.Sizing.fixed(10), sty.Sizing.fixed(4), 0, 65535, 0, 65535);
+    var l_empty: slab.Laid = slab.Laid.new(8);
+    const h_empty: Option(slab.Hit) = hit.hit_test(&d1, &l_empty, 0, 0);
+    match h_empty {
+        None => {},
+        Some(_) => {
+            a.assert(false);
+        },
+    }
+
+    // tree2: row with two 4x2 boxes; laid at 10x4.
+    var d2: slab.Decl = slab.Decl.new(8);
+    const r2: u32 = push_node(^d2, slab.NodeKind.Row, sty.Sizing.fill(), sty.Sizing.fill(), 0, 65535, 0, 65535);
+    add_child(^d2, r2, slab.NodeKind.Box, sty.Sizing.fixed(4), sty.Sizing.fixed(2), 0, 65535, 0, 65535);
+    add_child(^d2, r2, slab.NodeKind.Box, sty.Sizing.fixed(4), sty.Sizing.fixed(2), 0, 65535, 0, 65535);
+    var l3: slab.Laid = slab.Laid.new(8);
+    place.layout(&d2, 10, 4, ^l3);
+
+    // Empty Laid and mismatched trees never produce hits.
+    const h0: Option(slab.Hit) = hit.hit_test(&d1, &l_empty, 0, 0);
+    match h0 {
+        None => {},
+        Some(_) => {
+            a.assert(false);
+        },
+    }
+    const h1: Option(slab.Hit) = hit.hit_test(&d1, &l3, 0, 0);
+    match h1 {
+        None => {},
+        Some(_) => {
+            a.assert(false);
+        },
+    }
+
+    var l1: slab.Laid = slab.Laid.new(8);
+    place.layout(&d1, 10, 4, ^l1);
+    const h2: Option(slab.Hit) = hit.hit_test(&d2, &l1, 0, 0);
+    match h2 {
+        None => {},
+        Some(_) => {
+            a.assert(false);
+        },
+    }
+
+    // Cleared coordinate columns invalidate the frame.
+    l1.pos_x.clear();
+    const h3: Option(slab.Hit) = hit.hit_test(&d1, &l1, 0, 0);
+    match h3 {
+        None => {},
+        Some(_) => {
+            a.assert(false);
+        },
+    }
+    l1.pos_y.clear();
+    const h4: Option(slab.Hit) = hit.hit_test(&d1, &l1, 0, 0);
+    match h4 {
+        None => {},
+        Some(_) => {
+            a.assert(false);
+        },
+    }
+
+    // Stale overlay indices are skipped; the real box still hits.
+    var lm: slab.Laid = slab.Laid.new(8);
+    place.layout(&d1, 10, 4, ^lm);
+    lm.overlays.push(99);
+    const h5: Option(slab.Hit) = hit.hit_test(&d1, &lm, 1, 1);
+    match h5 {
+        Some(h) => {
+            a.assert(h.node == 0);
+        },
+        None => {
+            a.assert(false);
+        },
+    }
+}

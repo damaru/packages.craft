@@ -1,0 +1,275 @@
+// p12_encode.craft — P12.3 demo: golden-byte tests for the diff encoder.
+//
+// Drives packages/terminal/src/encode.craft's P12.3 diff encoder over
+// scripted grid states and compares the emitted bytes against hand-computed
+// expected sequences:
+//   S1  first frame: home CUP, SGR reset form, text run, fg delta, bold-on
+//       reset race (the shorter `0;1` reset beats the `1;39` delta)
+//   S2  damage patch: one cell changed mid-row, reached by a print-through
+//       move, SGR delta for the new fg
+//   S3  blank-tail erase: a changed blank run at the row tail -> EL (CSI K)
+//   S4  clear + repaint: Grid.clear() then a patched frame (CR + blanks)
+//   S5  style change on an existing cell: fg delta; bold-off reset race
+//   S6  hardware cursor: show, LF + print-through move, CUF move, hide
+//   S7  REP run: identical cells as glyph + CSI n b
+//   S8  ECH run: cleared blanks as CSI n X when fewer bytes than printing
+// plus a no-change frame that only hides the cursor, and the byte-accounting
+// invariant (stats_accounted == bytes).
+//
+// Scroll-band integration (scroll.craft) is covered by p12_scroll.craft; this
+// demo keeps to the diff encoder's own byte output.
+// Prints PASS and exits 0, or prints FAIL lines and exits non-zero.
+
+use io = include(std/io.craft);
+use text = include(std/str.craft);
+use grid = include(../terminal/src/grid.craft);
+use cm = include(../terminal/src/cell.craft);
+use enc = include(../terminal/src/encode.craft);
+
+fn bytes_eq(a: ref text.String, b: str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var i: usize = 0;
+    while i < a.len() {
+        if a.as_str()[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Escapes a byte string for diagnostics: ESC as \e, non-printables as \xNN.
+fn dump_bytes(b: str) -> text.String {
+    var out: text.String = text.String.new();
+    var i: usize = 0;
+    while i < b.len() {
+        const c: u8 = b[i];
+        if c == 27 {
+            out.push_str("\\e");
+        } else if c >= 32 && c < 127 {
+            out.push_byte(c);
+        } else {
+            out.push_str("\\x");
+            const hi: u8 = (c >> 4) & 0x0f;
+            const lo: u8 = c & 0x0f;
+            out.push_byte(if hi < 10 { 48 + hi } else { 87 + hi });
+            out.push_byte(if lo < 10 { 48 + lo } else { 87 + lo });
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn check_bytes(label: str, got: ref text.String, want: str) -> u32 {
+    if bytes_eq(got, want) {
+        return 0;
+    }
+    var g: text.String = dump_bytes(got.as_str());
+    var w: text.String = dump_bytes(want);
+    var msg: text.String = text.String.new();
+    msg.push_str(label);
+    msg.push_str(": FAIL\n  got:  ");
+    msg.push_str(g.as_str());
+    msg.push_str("\n  want: ");
+    msg.push_str(w.as_str());
+    io.println(msg.as_str());
+    return 1;
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+    var out: text.String = text.String.new();
+
+    // ---- S1: first frame — CUP + SGR reset, text run, fg delta, bold race ----
+    {
+        var g: grid.Grid = grid.Grid.new(8, 1);
+        var e: enc.Encoder = enc.new_encoder(true);
+        const dflt: cm.Style = cm.default_style();
+        g.put_char(0, 0, 97, dflt);   // 'a'
+        g.put_char(1, 0, 98, dflt);   // 'b'
+        g.put_char(2, 0, 99, dflt);   // 'c'
+        g.put_char(3, 0, 88, cm.style_fg(cm.ansi(1)));   // 'X' red
+        g.put_char(4, 0, 89, cm.Style { fg: cm.Color.Default, bg: cm.Color.Default, attr: cm.ATTR_BOLD });
+        const n: u64 = enc.diff(^g, ^e, ^out);
+        fails = fails + check_bytes("S1 first frame", &out,
+            "\x1b[?2026h\x1b[H\x1b[0mabc\x1b[31mX\x1b[0;1mY\x1b[?25l\x1b[?2026l");
+        if e.stats.frames != 1 || e.stats.sgr != 3 || e.stats.sgr_resets != 2 {
+            io.println("FAIL: S1 stats");
+            fails = fails + 1;
+        }
+        if enc.stats_accounted(&e.stats) != e.stats.bytes || e.stats.bytes != n {
+            io.println("FAIL: S1 stats accounted");
+            fails = fails + 1;
+        }
+        out.clear();
+    }
+
+    // ---- S2: damage patch via print-through move --------------------------------
+    {
+        var g: grid.Grid = grid.Grid.new(6, 1);
+        var e: enc.Encoder = enc.new_encoder(true);
+        g.put_char(0, 0, 97, cm.default_style());
+        g.put_char(1, 0, 98, cm.default_style());
+        enc.diff(^g, ^e, ^out);
+        fails = fails + check_bytes("S2 frame 1", &out, "\x1b[?2026h\x1b[H\x1b[0mab\x1b[?25l\x1b[?2026l");
+        out.clear();
+        g.put_char(3, 0, 88, cm.style_fg(cm.ansi(1)));
+        enc.diff(^g, ^e, ^out);
+        fails = fails + check_bytes("S2 frame 2", &out, "\x1b[?2026h \x1b[31mX\x1b[?2026l");
+        out.clear();
+    }
+
+    // ---- S3: blank-tail erase (EL) ------------------------------------------------
+    {
+        var g: grid.Grid = grid.Grid.new(8, 1);
+        var e: enc.Encoder = enc.new_encoder(true);
+        var c: u32 = 0;
+        while c < 4 {
+            g.put_char(c, 0, 97, cm.default_style());
+            c = c + 1;
+        }
+        while c < 8 {
+            g.put_char(c, 0, 98, cm.default_style());
+            c = c + 1;
+        }
+        enc.diff(^g, ^e, ^out);
+        fails = fails + check_bytes("S3 frame 1", &out, "\x1b[?2026h\x1b[H\x1b[0maaaabbbb\x1b[?25l\x1b[?2026l");
+        out.clear();
+        c = 4;
+        while c < 8 {
+            g.put_char(c, 0, 32, cm.default_style());
+            c = c + 1;
+        }
+        enc.diff(^g, ^e, ^out);
+        fails = fails + check_bytes("S3 frame 2", &out, "\x1b[?2026h\x1b[1;5H\x1b[K\x1b[?2026l");
+        if e.stats.erase_el != 1 {
+            io.println("FAIL: S3 erase_el");
+            fails = fails + 1;
+        }
+        out.clear();
+    }
+
+    // ---- S4: clear + repaint -------------------------------------------------------
+    {
+        var g: grid.Grid = grid.Grid.new(4, 1);
+        var e: enc.Encoder = enc.new_encoder(true);
+        g.put_char(0, 0, 97, cm.default_style());
+        enc.diff(^g, ^e, ^out);
+        fails = fails + check_bytes("S4 frame 1", &out, "\x1b[?2026h\x1b[H\x1b[0ma\x1b[?25l\x1b[?2026l");
+        out.clear();
+        g.clear();
+        g.put_char(2, 0, 98, cm.style_fg(cm.ansi(2)));
+        enc.diff(^g, ^e, ^out);
+        fails = fails + check_bytes("S4 frame 2", &out, "\x1b[?2026h\x08  \x1b[32mb\x1b[?2026l");
+        out.clear();
+    }
+
+    // ---- S5: style change on an existing cell -------------------------------------
+    {
+        var g: grid.Grid = grid.Grid.new(4, 1);
+        var e: enc.Encoder = enc.new_encoder(true);
+        g.put_char(0, 0, 120, cm.default_style());   // 'x'
+        enc.diff(^g, ^e, ^out);
+        fails = fails + check_bytes("S5 frame 1", &out, "\x1b[?2026h\x1b[H\x1b[0mx\x1b[?25l\x1b[?2026l");
+        out.clear();
+        g.put_char(0, 0, 120, cm.style_fg(cm.ansi(4)));   // restyle blue
+        enc.diff(^g, ^e, ^out);
+        fails = fails + check_bytes("S5 frame 2", &out, "\x1b[?2026h\x08\x1b[34mx\x1b[?2026l");
+        out.clear();
+    }
+
+    // ---- S5b: bold-off (attribute reset race) -------------------------------------
+    {
+        var g: grid.Grid = grid.Grid.new(4, 1);
+        var e: enc.Encoder = enc.new_encoder(true);
+        g.put_char(0, 0, 121, cm.Style { fg: cm.Color.Default, bg: cm.Color.Default, attr: cm.ATTR_BOLD });
+        enc.diff(^g, ^e, ^out);
+        fails = fails + check_bytes("S5b frame 1", &out, "\x1b[?2026h\x1b[H\x1b[0;1my\x1b[?25l\x1b[?2026l");
+        out.clear();
+        g.put_char(0, 0, 121, cm.default_style());
+        enc.diff(^g, ^e, ^out);
+        fails = fails + check_bytes("S5b frame 2", &out, "\x1b[?2026h\x08\x1b[0my\x1b[?2026l");
+        out.clear();
+    }
+
+    // ---- S6: hardware cursor show / move / hide -----------------------------------
+    {
+        var g: grid.Grid = grid.Grid.new(10, 2);
+        var e: enc.Encoder = enc.new_encoder(true);
+        g.put_char(0, 0, 120, cm.default_style());   // 'x'
+        g.set_cursor(2, 1, true);
+        enc.diff(^g, ^e, ^out);
+        fails = fails + check_bytes("S6 frame 1", &out, "\x1b[?2026h\x1b[H\x1b[0mx\n \x1b[?25h\x1b[?2026l");
+        out.clear();
+        g.set_cursor(5, 0, true);
+        g.put_char(7, 1, 121, cm.default_style());   // 'y'
+        enc.diff(^g, ^e, ^out);
+        fails = fails + check_bytes("S6 frame 2", &out, "\x1b[?2026h\x1b[5Cy\x1b[A\x08\x08\x08\x1b[?2026l");
+        out.clear();
+        g.hide_cursor();
+        enc.diff(^g, ^e, ^out);
+        fails = fails + check_bytes("S6 frame 3", &out, "\x1b[?25l");
+        // all three frames wrote bytes (the hide frame writes CSI ? 25 l),
+        // so nothing is skipped
+        if e.stats.frames != 3 || e.stats.frames_skipped != 0 {
+            io.println("S6 frame counts: FAIL");
+            fails = fails + 1;
+        }
+        out.clear();
+    }
+
+    // ---- S7: REP run ---------------------------------------------------------------
+    {
+        var g: grid.Grid = grid.Grid.new(10, 1);
+        var e: enc.Encoder = enc.new_encoder(true);
+        e.rep = true;
+        var c: u32 = 0;
+        while c < 6 {
+            g.put_char(c, 0, 122, cm.default_style());   // 'z'
+            c = c + 1;
+        }
+        enc.diff(^g, ^e, ^out);
+        fails = fails + check_bytes("S7 REP", &out, "\x1b[?2026h\x1b[H\x1b[0mz\x1b[5b\x1b[?25l\x1b[?2026l");
+        if e.stats.rep != 1 || e.stats.rep_cells != 5 {
+            io.println("S7 rep stats: FAIL");
+            fails = fails + 1;
+        }
+        out.clear();
+    }
+
+    // ---- S8: ECH run ----------------------------------------------------------------
+    {
+        var g: grid.Grid = grid.Grid.new(12, 1);
+        var e: enc.Encoder = enc.new_encoder(true);
+        var c: u32 = 0;
+        while c < 5 {
+            g.put_char(c, 0, 97, cm.default_style());   // 'a'
+            c = c + 1;
+        }
+        g.put_char(5, 0, 88, cm.style_fg(cm.ansi(1)));   // 'X' red
+        enc.diff(^g, ^e, ^out);
+        fails = fails + check_bytes("S8 frame 1", &out, "\x1b[?2026h\x1b[H\x1b[0maaaaa\x1b[31mX\x1b[?25l\x1b[?2026l");
+        out.clear();
+        c = 0;
+        while c < 5 {
+            g.put_char(c, 0, 32, cm.default_style());
+            c = c + 1;
+        }
+        enc.diff(^g, ^e, ^out);
+        fails = fails + check_bytes("S8 frame 2", &out, "\x1b[?2026h\r\x1b[5X\x1b[?2026l");
+        if e.stats.erase_ech != 1 {
+            io.println("S8 erase_ech: FAIL");
+            fails = fails + 1;
+        }
+        out.clear();
+    }
+
+    if fails != 0 {
+        io.println("FAILED:", fails as i64);
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}
