@@ -10,7 +10,7 @@ import os
 HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(HERE)
 _PROJECTS = os.path.dirname(PKG)
-SAFEC = os.environ.get("SAFEC", os.path.join(_PROJECTS, "safec"))
+SAFEC = os.environ.get("SAFEC", os.path.join(os.path.dirname(_PROJECTS), "safec"))
 CRAFT = os.path.join(SAFEC, "compiler", "build", "craft")
 DEMO = os.path.join(PKG, "demo.craft")
 SHOWCASE = os.path.join(SAFEC, "examples", "tui", "showcase.craft")

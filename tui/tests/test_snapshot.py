@@ -30,7 +30,7 @@ import sys
 import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
-REPO = HERE.parents[1] / "safec"
+REPO = HERE.parents[2] / "safec"
 CRAFT = REPO / "compiler" / "build" / "craft"
 HARNESS = HERE / "snapshot_harness.craft"
 GOLDEN = HERE / "goldens" / "snapshots.txt"

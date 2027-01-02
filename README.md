@@ -31,3 +31,4 @@ ansi = { version = "0.1.0", registry = "github:damaru/packages.craft@master" }
 Published artifacts are stored under `blobs/sha256/`, indexed in `index/ansi.toml`,
 with build-key metadata, `attestations/`, and a hash-chained `transparency.log`.
 The ANSI package is published as both source and binary artifact (`--binary`).
+- [`tui`](tui/) — modal editor toolkit: terminal grid/encoder host, engine (raster/widgets/view), kit components, and the tui library consumed by examples
