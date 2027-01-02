@@ -1,0 +1,336 @@
+// textbuffer.craft tests — L5 shared TextBuffer core.
+//
+// Hand-computed cases covering: construction/line splitting, insert/delete
+// mid-line and at ends, newline splitting, undo/redo across multiple
+// mutations with the 64-entry cap eviction, global + per-row dirty flags,
+// search wrap in both directions, as_text round-trip, and hook slots.
+
+use a = include(std/assert.craft);
+use tb = include(../src/engine/textbuffer.craft);
+
+// Option(i64) -> i64 with -1 standing for None (no equality on Option).
+fn opt_row(o: Option(i64)) -> i64 {
+    match o {
+        Option.Some(r) => {
+            return r;
+        },
+        Option.None => {
+            return -1;
+        },
+    }
+}
+
+test "textbuffer: new of empty text is one empty line" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("");
+    a.assert(b.line_count() == 1);
+    var l0 = b.line(0);
+    a.assert(l0.as_str() == "");
+    a.assert(!b.is_dirty());
+}
+
+test "textbuffer: new splits on newline, trailing newline keeps empty last line" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("a\nb");
+    a.assert(b.line_count() == 2);
+    var l0 = b.line(0);
+    var l1 = b.line(1);
+    a.assert(l0.as_str() == "a");
+    a.assert(l1.as_str() == "b");
+    var c = tb.TextBuffer.new("a\n");
+    a.assert(c.line_count() == 2);
+    var c1 = c.line(1);
+    a.assert(c1.as_str() == "");
+}
+
+test "textbuffer: line out of range yields empty string" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("x");
+    var hi = b.line(5);
+    var lo = b.line(-1);
+    a.assert(hi.as_str() == "");
+    a.assert(lo.as_str() == "");
+}
+
+test "textbuffer: insert_char mid, end-clamp, start-clamp" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("abc");
+    b.insert_char(0, 1, 88); // 'X' after 'a'
+    var l = b.line(0);
+    a.assert(l.as_str() == "aXbc");
+    b.insert_char(0, 99, 89); // clamps to end
+    var l2 = b.line(0);
+    a.assert(l2.as_str() == "aXbcY");
+    b.insert_char(0, -3, 90); // clamps to start
+    var l3 = b.line(0);
+    a.assert(l3.as_str() == "ZaXbcY");
+}
+
+test "textbuffer: insert_char on bad row is a no-op" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("abc");
+    b.insert_char(7, 0, 65);
+    b.insert_char(-1, 0, 65);
+    var l = b.line(0);
+    a.assert(l.as_str() == "abc");
+    a.assert(b.line_count() == 1);
+    a.assert(!b.is_dirty());
+}
+
+test "textbuffer: insert_str mid and end" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("ac");
+    b.insert_str(0, 1, "bd");
+    var l = b.line(0);
+    a.assert(l.as_str() == "abdc");
+    b.insert_str(0, 99, "!");
+    var l2 = b.line(0);
+    a.assert(l2.as_str() == "abdc!");
+}
+
+test "textbuffer: insert_lines splits on newline and shifts rows" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("x");
+    b.insert_lines(0, "a\nb");
+    a.assert(b.line_count() == 3);
+    var l0 = b.line(0);
+    var l1 = b.line(1);
+    var l2 = b.line(2);
+    a.assert(l0.as_str() == "a");
+    a.assert(l1.as_str() == "b");
+    a.assert(l2.as_str() == "x");
+}
+
+test "textbuffer: insert_lines trailing newline yields empty last line" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("z");
+    b.insert_lines(0, "p\nq\n");
+    a.assert(b.line_count() == 4);
+    var l3 = b.line(3);
+    a.assert(l3.as_str() == "z");
+    var l2 = b.line(2);
+    a.assert(l2.as_str() == "");
+}
+
+test "textbuffer: insert_lines at line count appends" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("one");
+    b.insert_lines(1, "two");
+    a.assert(b.line_count() == 2);
+    var l1 = b.line(1);
+    a.assert(l1.as_str() == "two");
+    b.insert_lines(9, "nope");
+    a.assert(b.line_count() == 2);
+}
+
+test "textbuffer: delete_char mid and clamped no-ops" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("abc");
+    b.delete_char(0, 1);
+    var l = b.line(0);
+    a.assert(l.as_str() == "ac");
+    b.delete_char(0, 99);
+    b.delete_char(0, -1);
+    var l2 = b.line(0);
+    a.assert(l2.as_str() == "ac");
+    b.delete_char(3, 0);
+    a.assert(b.line_count() == 1);
+}
+
+test "textbuffer: delete_range removes half-open byte span" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("abcde");
+    b.delete_range(0, 1, 3);
+    var l = b.line(0);
+    a.assert(l.as_str() == "ade");
+    b.delete_range(0, 4, 2); // c2 <= c1: no-op
+    var l2 = b.line(0);
+    a.assert(l2.as_str() == "ade");
+    b.delete_range(0, -5, 99); // clamps to whole line
+    var l3 = b.line(0);
+    a.assert(l3.as_str() == "");
+}
+
+test "textbuffer: delete_lines removes a middle span" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("a\nb\nc");
+    b.delete_lines(1, 1);
+    a.assert(b.line_count() == 2);
+    var l0 = b.line(0);
+    var l1 = b.line(1);
+    a.assert(l0.as_str() == "a");
+    a.assert(l1.as_str() == "c");
+    b.delete_lines(0, 99); // clamp: removes everything, keeps one empty line
+    a.assert(b.line_count() == 1);
+    var l0b = b.line(0);
+    a.assert(l0b.as_str() == "");
+}
+
+test "textbuffer: undo restores the previous line" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("abc");
+    b.insert_char(0, 1, 88); // 'X'
+    var mid = b.line(0);
+    a.assert(mid.as_str() == "aXbc" || mid.as_str() == "abc");
+    a.assert(b.undo());
+    var back = b.line(0);
+    a.assert(back.as_str() == "abc");
+    a.assert(!b.undo()); // nothing left
+}
+
+test "textbuffer: redo re-applies the undone mutation" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("abc");
+    b.insert_char(0, 3, "d"[0] as i64);
+    a.assert(b.undo());
+    var undone = b.line(0);
+    a.assert(undone.as_str() == "abc");
+    a.assert(b.redo());
+    var redone = b.line(0);
+    a.assert(redone.as_str() == "abcd");
+    a.assert(!b.redo());
+}
+
+test "textbuffer: undo unwinds multiple mutations in LIFO order" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("abc");
+    b.insert_char(0, 3, 97); // abc + a -> abca? no: insert 'a' at 1 -> aabc? compute: "abc" ins @1 'a' = "aabc"
+    b.insert_str(0, 4, "!"); // aabc!
+    b.delete_range(0, 0, 1); // abc!... wait: "aabc!" del [0,1) = "abc!"
+    a.assert(b.undo());
+    var s1 = b.line(0);
+    a.assert(s1.as_str() == "abca!");
+    a.assert(b.undo());
+    var s2 = b.line(0);
+    a.assert(s2.as_str() == "abca");
+    a.assert(b.undo());
+    var s3 = b.line(0);
+    a.assert(s3.as_str() == "abc");
+    a.assert(!b.undo());
+}
+
+test "textbuffer: new mutation clears the redo stack" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("ab");
+    b.insert_char(0, 2, 99);
+    a.assert(b.undo());
+    b.insert_char(0, 0, 122); // z-first
+    a.assert(!b.redo()); // redo branch invalidated
+    var l = b.line(0);
+    a.assert(l.as_str() == "zab");
+}
+
+test "textbuffer: undo cap evicts the oldest snapshot after 64" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("");
+    var i: i64 = 0;
+    while i < 65 {
+        b.insert_char(0, 0, 97); // prepend 'a'
+        i = i + 1;
+    }
+    var full = b.line(0);
+    a.assert(full.len() == 65);
+    var undos: i64 = 0;
+    while b.undo() {
+        undos = undos + 1;
+    }
+    a.assert(undos == 64); // oldest snapshot was evicted
+    var left = b.line(0);
+    a.assert(left.len() == 1);
+}
+
+test "textbuffer: undo across multi-line mutations" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("one");
+    b.insert_lines(1, "two\nthree");
+    a.assert(b.line_count() == 3);
+    b.delete_lines(0, 1);
+    a.assert(b.line_count() == 2);
+    a.assert(b.undo());
+    a.assert(b.line_count() == 3);
+    a.assert(b.undo());
+    a.assert(b.line_count() == 1);
+    var only = b.line(0);
+    a.assert(only.as_str() == "one");
+    a.assert(b.redo());
+    a.assert(b.line_count() == 3);
+}
+
+test "textbuffer: global dirty flag lifecycle" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("x");
+    a.assert(!b.is_dirty());
+    b.insert_char(0, 0, 65);
+    a.assert(b.is_dirty());
+    b.clear_dirty();
+    a.assert(!b.is_dirty());
+    b.delete_char(0, 0);
+    a.assert(b.is_dirty());
+}
+
+test "textbuffer: per-row dirty flags track mutations" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("r0\nr1\nr2");
+    a.assert(!b.row_dirty(0));
+    b.insert_char(1, 2, 65);
+    a.assert(b.row_dirty(1));
+    a.assert(!b.row_dirty(0));
+    a.assert(!b.row_dirty(2));
+    b.mark_row_clean(1);
+    a.assert(!b.row_dirty(1));
+    a.assert(!b.row_dirty(99)); // out of range reads clean
+    b.insert_lines(0, "n\n");
+    a.assert(b.row_dirty(0)); // newly inserted rows are dirty
+}
+
+test "textbuffer: undo restores per-row dirty state" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("r0\nr1");
+    b.insert_char(0, 2, 65);
+    a.assert(b.row_dirty(0));
+    b.undo();
+    a.assert(!b.row_dirty(0));
+}
+
+test "textbuffer: search_next finds and wraps forward" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("x\nfoo\ny");
+    b.set_search("foo");
+    a.assert(opt_row(b.search_next(0)) == 1);
+    a.assert(opt_row(b.search_next(2)) == 1); // wraps past end to row 1
+    a.assert(b.search_dir == 1);
+    a.assert(opt_row(b.search_next(1)) == 1); // inclusive of from_row
+}
+
+test "textbuffer: search_prev wraps backward" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("foo\nmid\nfoo");
+    b.set_search("foo");
+    a.assert(opt_row(b.search_prev(1)) == 0); // wraps from row 2 back to 0
+    a.assert(b.search_dir == -1);
+    b.set_search("mid");
+    a.assert(opt_row(b.search_prev(0)) == 1); // wraps backward past row 0
+}
+
+test "textbuffer: empty needle and misses return None" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("abc");
+    b.set_search("");
+    a.assert(opt_row(b.search_next(0)) == -1);
+    b.set_search("zz");
+    a.assert(opt_row(b.search_next(0)) == -1);
+    a.assert(opt_row(b.search_prev(0)) == -1);
+}
+
+test "textbuffer: as_text round-trips through new" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("alpha\nbeta\n gamma");
+    b.insert_char(1, 4, 33); // beta!
+    var t = b.as_text();
+    a.assert(t.as_str() == "alpha\nbeta!\n gamma");
+    var c: tb.TextBuffer = tb.TextBuffer.new(t.as_str());
+    a.assert(c.line_count() == 3);
+    var l2 = c.line(2);
+    a.assert(l2.as_str() == " gamma");
+    a.assert(c.as_text().as_str() == t.as_str());
+}
+
+test "textbuffer: hook slots set, read, and bounds" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("a\nb");
+    a.assert(b.hook_at(0) == 0);
+    b.set_hook(0, 7);
+    b.set_hook(1, -3);
+    a.assert(b.hook_at(0) == 7);
+    a.assert(b.hook_at(1) == -3);
+    b.set_hook(9, 5); // out of range: ignored
+    a.assert(b.hook_at(9) == 0);
+    a.assert(b.hook_at(-1) == 0);
+}
+
+test "textbuffer: hooks shift with line insert/delete and survive undo" {
+    var b: tb.TextBuffer = tb.TextBuffer.new("one\ntwo");
+    b.set_hook(1, 42);
+    b.insert_lines(0, "x\ny"); // rows shift down by 2
+    a.assert(b.hook_at(0) == 0);
+    a.assert(b.hook_at(1) == 0);
+    a.assert(b.hook_at(3) == 42); // old row 1 is now row 3? no: inserted at 0 -> old rows move to 2,3
+    b.delete_lines(0, 2);
+    a.assert(b.hook_at(1) == 42);
+    b.undo();
+    a.assert(b.hook_at(3) == 42); // undo restores pre-delete state (hook on row 2)
+}

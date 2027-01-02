@@ -1,0 +1,583 @@
+// textbuffer.craft — shared TextBuffer core (plan L5).
+//
+// Generalizes the app-side buffer of examples/vim/src/core/buffer.craft into
+// a library module: line-owned text with undo/redo snapshots, global and
+// per-row dirty tracking, forward/backward search with wrap, and per-row
+// syntax-hook slots. The hook ids are interpreted by the consuming app; the
+// dispatch table lives outside this module (0 means "no hook").
+//
+// Representation: same as the vim buffer — lines are owned `text.String`s
+// (`str` is a borrowed fat pointer and cannot own data). Newline characters
+// are NOT stored: every element of `lines` is one line without its trailing
+// newline. A buffer always has at least one line. `new`/`insert_lines` split
+// on '\n'; a trailing '\n' yields a final empty line (vim behavior).
+//
+// Undo cost model: every successful mutation pushes a full snapshot that
+// clones every line (plus the parallel dirty/hook arrays). That is O(total
+// bytes) per mutation — acceptable at editor scale and deliberately simple;
+// a rope or structural-sharing scheme would replace it later. The undo stack
+// is capped at 64 snapshots; the oldest is evicted on overflow. Every
+// successful mutation clears the redo stack.
+//
+// Search is byte-level substring matching within single lines (it never
+// matches across line boundaries). `search` is a borrowed fat pointer: the
+// backing bytes must outlive the buffer (static literals or an app-owned
+// string are fine).
+
+use vec = include(std/vec.craft);
+use text = include(std/str.craft);
+
+// One undo snapshot: a full clone of the line array plus the parallel
+// per-row state. Cloning all lines per mutation is O(total bytes); at
+// editor scale this is acceptable and keeps undo/redo trivially correct.
+pub struct Snap {
+    pub lines: vec.Vec(text.String),
+    pub row_dirty_flags: vec.Vec(bool),
+    pub hooks: vec.Vec(i64),
+}
+
+pub struct TextBuffer {
+    pub lines: vec.Vec(text.String),
+    pub dirty: bool,
+    pub row_dirty_flags: vec.Vec(bool),
+    pub undo_stack: vec.Vec(Snap),
+    pub redo_stack: vec.Vec(Snap),
+    pub search: str,
+    pub search_dir: i64,
+    pub hook: vec.Vec(i64),
+}
+
+// Build a buffer from text. '\n' splits lines; a trailing '\n' yields a
+// final empty line (like vim). Empty input -> one empty line.
+pub fn TextBuffer.new(content: str) -> TextBuffer {
+    var lines = vec.Vec(text.String).new();
+    var start: usize = 0;
+    var i: usize = 0;
+    while i < content.len {
+        if content[i] == 10 {
+            var ln = text.String.new();
+            ln.push_str(content[start..i]);
+            lines.push(ln);
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    var last = text.String.new();
+    last.push_str(content[start..content.len]);
+    lines.push(last);
+    var rd = vec.Vec(bool).new();
+    var hk = vec.Vec(i64).new();
+    i = 0;
+    while i < lines.len() {
+        rd.push(false);
+        hk.push(0);
+        i = i + 1;
+    }
+    return TextBuffer {
+        lines: lines,
+        dirty: false,
+        row_dirty_flags: rd,
+        undo_stack: vec.Vec(Snap).new(),
+        redo_stack: vec.Vec(Snap).new(),
+        search: "",
+        search_dir: 1,
+        hook: hk,
+    };
+}
+
+// Number of lines (>= 1).
+pub fn TextBuffer.line_count(self: &TextBuffer) -> i64 {
+    return self.lines.len() as i64;
+}
+
+// Line `n` as an owned String; out-of-range asks yield an empty String.
+pub fn TextBuffer.line(self: &TextBuffer, n: i64) -> text.String {
+    if n < 0 {
+        return text.String.new();
+    }
+    if (n as usize) >= self.lines.len() {
+        return text.String.new();
+    }
+    return self.lines.get_ref(n as usize).clone();
+}
+
+// Insert character `c` (byte value) into line `row` at column `col`.
+// `col` clamps into [0, len]; out-of-range rows are ignored (no snapshot).
+pub fn TextBuffer.insert_char(self: ^TextBuffer, row: i64, col: i64, c: i64) -> void {
+    if row < 0 {
+        return;
+    }
+    if (row as usize) >= self.lines.len() {
+        return;
+    }
+    var old = self.line(row);
+    var nn = old.len() as i64;
+    var at = col;
+    if at < 0 {
+        at = 0;
+    }
+    if at > nn {
+        at = nn;
+    }
+    self.push_snap();
+    var ls: str = old.as_str();
+    var au = at as usize;
+    var nl = text.String.new();
+    nl.push_str(ls[0..au]);
+    nl.push_byte(c as u8);
+    nl.push_str(ls[au..old.len()]);
+    self.lines.set(row as usize, nl);
+    self.dirty = true;
+    self.row_dirty_flags.set(row as usize, true);
+}
+
+// Insert string `s` (bytes, verbatim — newlines are NOT split; use
+// insert_lines for that) into line `row` at column `col`, clamped to
+// [0, len]. Out-of-range rows are ignored (no snapshot).
+pub fn TextBuffer.insert_str(self: ^TextBuffer, row: i64, col: i64, s: str) -> void {
+    if row < 0 {
+        return;
+    }
+    if (row as usize) >= self.lines.len() {
+        return;
+    }
+    var old = self.line(row);
+    var nn = old.len() as i64;
+    var at = col;
+    if at < 0 {
+        at = 0;
+    }
+    if at > nn {
+        at = nn;
+    }
+    self.push_snap();
+    var ls: str = old.as_str();
+    var au = at as usize;
+    var nl = text.String.new();
+    nl.push_str(ls[0..au]);
+    nl.push_str(s);
+    nl.push_str(ls[au..old.len()]);
+    self.lines.set(row as usize, nl);
+    self.dirty = true;
+    self.row_dirty_flags.set(row as usize, true);
+}
+
+// ---- insertion of whole lines -----------------------------------------------
+
+// Insert string `s` as one or more lines starting at `row`: `s` is split on
+// '\n' and the first resulting line takes position `row` (later lines shift
+// down). `row` may equal the line count (append); larger rows are ignored
+// (no snapshot). A trailing '\n' yields a final empty line, matching `new`.
+pub fn TextBuffer.insert_lines(self: ^TextBuffer, row: i64, s: str) -> void {
+    if row < 0 {
+        return;
+    }
+    if (row as usize) > self.lines.len() {
+        return;
+    }
+    self.push_snap();
+    var at = row as usize;
+    var start: usize = 0;
+    var i: usize = 0;
+    while i < s.len {
+        if s[i] == 10 {
+            var ln = text.String.new();
+            ln.push_str(s[start..i]);
+            self.lines.insert(at, ln);
+            self.row_dirty_flags.insert(at, true);
+            self.hook.insert(at, 0);
+            at = at + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    var last = text.String.new();
+    last.push_str(s[start..s.len]);
+    self.lines.insert(at, last);
+    self.row_dirty_flags.insert(at, true);
+    self.hook.insert(at, 0);
+    self.dirty = true;
+}
+
+// ---- deletion ---------------------------------------------------------------
+
+// Delete the byte at column `col` of line `row`. Out-of-range rows and
+// columns are no-ops (no snapshot).
+pub fn TextBuffer.delete_char(self: ^TextBuffer, row: i64, col: i64) -> void {
+    if row < 0 {
+        return;
+    }
+    if (row as usize) >= self.lines.len() {
+        return;
+    }
+    var old = self.line(row);
+    var nn = old.len() as i64;
+    if col < 0 || col >= nn {
+        return;
+    }
+    self.push_snap();
+    var ls: str = old.as_str();
+    var cu = col as usize;
+    var nl = text.String.new();
+    nl.push_str(ls[0..cu]);
+    nl.push_str(ls[cu + 1..old.len()]);
+    self.lines.set(row as usize, nl);
+    self.dirty = true;
+    self.row_dirty_flags.set(row as usize, true);
+}
+
+// Delete the byte range [c1, c2) of line `row` (both clamped to the line
+// length; a non-positive range is a no-op). Out-of-range rows are no-ops.
+pub fn TextBuffer.delete_range(self: ^TextBuffer, row: i64, c1: i64, c2: i64) -> void {
+    if row < 0 {
+        return;
+    }
+    if (row as usize) >= self.lines.len() {
+        return;
+    }
+    var old = self.line(row);
+    var nn = old.len() as i64;
+    var a = c1;
+    if a < 0 {
+        a = 0;
+    }
+    if a > nn {
+        a = nn;
+    }
+    var b = c2;
+    if b < 0 {
+        b = 0;
+    }
+    if b > nn {
+        b = nn;
+    }
+    if b <= a {
+        return;
+    }
+    self.push_snap();
+    var ls: str = old.as_str();
+    var au = a as usize;
+    var bu = b as usize;
+    var nl = text.String.new();
+    nl.push_str(ls[0..au]);
+    nl.push_str(ls[bu..old.len()]);
+    self.lines.set(row as usize, nl);
+    self.dirty = true;
+    self.row_dirty_flags.set(row as usize, true);
+}
+
+// Delete `n` lines starting at `row` (clamped to what exists). The buffer
+// always keeps at least one line: deleting everything leaves one empty line.
+pub fn TextBuffer.delete_lines(self: ^TextBuffer, row: i64, n: i64) -> void {
+    if row < 0 || n <= 0 {
+        return;
+    }
+    if (row as usize) >= self.lines.len() {
+        return;
+    }
+    var avail = self.lines.len() as i64 - row;
+    var cnt = n;
+    if cnt > avail {
+        cnt = avail;
+    }
+    self.push_snap();
+    var k: i64 = 0;
+    while k < cnt {
+        self.lines.remove(row as usize);
+        self.row_dirty_flags.remove(row as usize);
+        self.hook.remove(row as usize);
+        k = k + 1;
+    }
+    if self.lines.len() == 0 {
+        var empty = text.String.new();
+        self.lines.push(empty);
+        self.row_dirty_flags.push(false);
+        self.hook.push(0);
+    }
+    var i = row as usize;
+    while i < self.lines.len() {
+        self.row_dirty_flags.set(i, true);
+        i = i + 1;
+    }
+    self.dirty = true;
+}
+
+// ---- undo / redo --------------------------------------------------------------
+
+// Snapshot the full current state (lines + per-row dirty flags + hooks).
+pub fn TextBuffer.snapshot(self: &TextBuffer) -> Snap {
+    var s = Snap {
+        lines: vec.Vec(text.String).new(),
+        row_dirty_flags: vec.Vec(bool).new(),
+        hooks: vec.Vec(i64).new(),
+    };
+    var i: usize = 0;
+    while i < self.lines.len() {
+        s.lines.push(self.lines.get_ref(i).clone());
+        s.row_dirty_flags.push(self.row_dirty_flags.get(i));
+        s.hooks.push(self.hook.get(i));
+        i = i + 1;
+    }
+    return s;
+}
+
+// Push the current state onto the undo stack (cap 64: the oldest snapshot is
+// evicted) and invalidate the redo stack. Called BEFORE every mutation.
+fn TextBuffer.push_snap(self: ^TextBuffer) -> void {
+    if self.undo_stack.len() >= 64 {
+        self.undo_stack.remove(0);
+    }
+    var cur = self.snapshot();
+    self.undo_stack.push(cur);
+    self.redo_stack.clear();
+}
+
+// Restore the state before the last mutation. False when there is nothing
+// to undo.
+pub fn TextBuffer.undo(self: ^TextBuffer) -> bool {
+    if self.undo_stack.len() == 0 {
+        return false;
+    }
+    var popped = self.undo_stack.pop();
+    match popped {
+        Option.Some(snap) => {
+            if self.redo_stack.len() >= 64 {
+                self.redo_stack.remove(0);
+            }
+            var cur = self.snapshot();
+            self.redo_stack.push(cur);
+            self.lines.clear();
+            self.row_dirty_flags.clear();
+            self.hook.clear();
+            var ri: usize = 0;
+            while ri < snap.lines.len() {
+                self.lines.push(snap.lines.get_ref(ri).clone());
+                self.row_dirty_flags.push(snap.row_dirty_flags.get(ri));
+                self.hook.push(snap.hooks.get(ri));
+                ri = ri + 1;
+            }
+            self.dirty = true;
+            return true;
+        },
+        Option.None => {
+            return false;
+        },
+    }
+}
+
+// Re-apply the last undone mutation. False when there is nothing to redo.
+pub fn TextBuffer.redo(self: ^TextBuffer) -> bool {
+    if self.redo_stack.len() == 0 {
+        return false;
+    }
+    var popped = self.redo_stack.pop();
+    match popped {
+        Option.Some(snap) => {
+            if self.undo_stack.len() >= 64 {
+                self.undo_stack.remove(0);
+            }
+            var cur = self.snapshot();
+            self.undo_stack.push(cur);
+            self.lines.clear();
+            self.row_dirty_flags.clear();
+            self.hook.clear();
+            var ri: usize = 0;
+            while ri < snap.lines.len() {
+                self.lines.push(snap.lines.get_ref(ri).clone());
+                self.row_dirty_flags.push(snap.row_dirty_flags.get(ri));
+                self.hook.push(snap.hooks.get(ri));
+                ri = ri + 1;
+            }
+            self.dirty = true;
+            return true;
+        },
+        Option.None => {
+            return false;
+        },
+    }
+}
+
+// ---- dirty tracking -------------------------------------------------------------
+
+pub fn TextBuffer.is_dirty(self: &TextBuffer) -> bool {
+    return self.dirty;
+}
+
+pub fn TextBuffer.clear_dirty(self: ^TextBuffer) -> void {
+    self.dirty = false;
+}
+
+// Per-row dirty flag; out-of-range rows read as clean.
+pub fn TextBuffer.row_dirty(self: &TextBuffer, row: i64) -> bool {
+    if row < 0 {
+        return false;
+    }
+    if (row as usize) >= self.row_dirty_flags.len() {
+        return false;
+    }
+    return self.row_dirty_flags.get(row as usize);
+}
+
+pub fn TextBuffer.mark_row_clean(self: ^TextBuffer, row: i64) -> void {
+    if row < 0 {
+        return;
+    }
+    if (row as usize) >= self.row_dirty_flags.len() {
+        return;
+    }
+    self.row_dirty_flags.set(row as usize, false);
+}
+
+// ---- search ---------------------------------------------------------------------
+
+// Byte-level substring test over one line (no UTF-8 awareness; fine for
+// ASCII needles, and safe for UTF-8 haystacks since UTF-8 is substring-
+// closed on byte boundaries).
+fn buf_has(hay: str, needle: str) -> bool {
+    if needle.len == 0 {
+        return false;
+    }
+    if needle.len > hay.len {
+        return false;
+    }
+    var i: usize = 0;
+    while i + needle.len <= hay.len {
+        var j: usize = 0;
+        var ok: bool = true;
+        while j < needle.len {
+            if hay[i + j] != needle[j] {
+                ok = false;
+                j = needle.len;
+            } else {
+                j = j + 1;
+            }
+        }
+        if ok {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Scan from `from_row` (wrapped into range) in direction `dir` (+1/-1) with
+// wrap-around; return the first row whose line contains the search string.
+fn TextBuffer.find_row(self: &TextBuffer, from_row: i64) -> Option(i64) {
+    if self.search.len == 0 {
+        return Option.None;
+    }
+    var n = self.lines.len();
+    if n == 0 {
+        return Option.None;
+    }
+    var ni = n as i64;
+    var idx = from_row % ni;
+    if idx < 0 {
+        idx = idx + ni;
+    }
+    var k: i64 = 0;
+    while k < ni {
+        var ln = self.line(idx);
+        var ls: str = ln.as_str();
+        if buf_has(ls, self.search) {
+            return Option.Some(idx);
+        }
+        idx = idx + 1;
+        if idx >= ni {
+            idx = 0;
+        }
+        k = k + 1;
+    }
+    return Option.None;
+}
+
+// Set the search needle (empty needle disables search) and reset direction.
+pub fn TextBuffer.set_search(self: ^TextBuffer, s: str) -> void {
+    self.search = s;
+    self.search_dir = 1;
+}
+
+// Next match at or after `from_row`, wrapping; records direction +1.
+pub fn TextBuffer.search_next(self: ^TextBuffer, from_row: i64) -> Option(i64) {
+    self.search_dir = 1;
+    return self.find_row(from_row);
+}
+
+// Previous match at or before `from_row`, wrapping; records direction -1.
+pub fn TextBuffer.search_prev(self: ^TextBuffer, from_row: i64) -> Option(i64) {
+    self.search_dir = -1;
+    return self.find_row_prev(from_row);
+}
+
+// Backward scan variant of find_row (direction -1, wrapping).
+fn TextBuffer.find_row_prev(self: &TextBuffer, from_row: i64) -> Option(i64) {
+    if self.search.len == 0 {
+        return Option.None;
+    }
+    var n = self.lines.len();
+    if n == 0 {
+        return Option.None;
+    }
+    var ni = n as i64;
+    var idx = from_row % ni;
+    if idx < 0 {
+        idx = idx + ni;
+    }
+    var k: i64 = 0;
+    while k < ni {
+        var ln = self.line(idx);
+        var ls: str = ln.as_str();
+        if buf_has(ls, self.search) {
+            return Option.Some(idx);
+        }
+        idx = idx - 1;
+        if idx < 0 {
+            idx = ni - 1;
+        }
+        k = k + 1;
+    }
+    return Option.None;
+}
+
+// ---- syntax hook slots ----------------------------------------------------------
+
+// Attach hook id `id` to `row` (0 = none, reserved). The app owns the meaning
+// of ids; the dispatch table lives outside this module. Out-of-range rows are
+// ignored. Hook changes do not touch the undo log or dirty flags.
+pub fn TextBuffer.set_hook(self: ^TextBuffer, row: i64, id: i64) -> void {
+    if row < 0 {
+        return;
+    }
+    if (row as usize) >= self.hook.len() {
+        return;
+    }
+    self.hook.set(row as usize, id);
+}
+
+// Hook id at `row`, or 0 when unset/out of range.
+pub fn TextBuffer.hook_at(self: &TextBuffer, row: i64) -> i64 {
+    if row < 0 {
+        return 0;
+    }
+    if (row as usize) >= self.hook.len() {
+        return 0;
+    }
+    return self.hook.get(row as usize);
+}
+
+// ---- serialization --------------------------------------------------------------
+
+// Full buffer text: lines joined by '\n' (round-trips through `new`).
+pub fn TextBuffer.as_text(self: &TextBuffer) -> text.String {
+    var out = text.String.new();
+    var i: usize = 0;
+    while i < self.lines.len() {
+        if i != 0 {
+            out.push_byte(10);
+        }
+        var ln = self.lines.get_ref(i).clone();
+        out.push_str(ln.as_str());
+        i = i + 1;
+    }
+    return out;
+}

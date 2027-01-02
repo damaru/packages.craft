@@ -1,0 +1,195 @@
+// keymap.craft — modal key routing as an engine primitive (plan L4).
+//
+// A small stack-of-keymaps dispatcher so apps stop hand-rolling `on_event`
+// switches. A `KeyScope` holds a stack of `Keymap`s plus a set of intercepted
+// key codes. `dispatch` checks the intercept set first, then walks the stack
+// top-down, returning the first bound action; a miss is reported as a zero
+// action with `swallowed = false` so the caller decides the fallback.
+//
+// Representation:
+//   * `KeyEntry` binds a `(code, mods)` pair to an opaque `u64` action. `mods`
+//     is matched exactly; `0` means "no modifiers".
+//   * `Keymap` is an append-only list of entries. `bind` appends; `lookup`
+//     scans from the end, so the most recent bind for a pair wins (last-bind-
+//     wins) and rebinding shadows an earlier bind without an explicit unbind.
+//   * `KeyScope.stack` is ordered bottom-to-top; the top (last) map wins.
+//   * `intercepts` is a flat list of swallowed key codes (e.g. script-hook
+//     keys). An intercepted code is consumed before any map is consulted.
+//
+// The predefined `normal_map` / `insert_map` are small representative starting
+// points; apps are expected to extend them with their own binds.
+
+use vec = include(std/vec.craft);
+
+// One key binding. All fields are plain value types, so KeyEntry is Copy and
+// can live in a vec and be read back with `.get()`.
+pub struct KeyEntry {
+    pub code: i64,
+    pub mods: u8,
+    pub action: u64,
+}
+
+// An ordered list of bindings. `bind` appends; `lookup` scans from the end so
+// the most recent bind for a (code, mods) pair wins.
+pub struct Keymap {
+    pub entries: vec.Vec(KeyEntry),
+}
+
+pub fn Keymap.new() -> Keymap {
+    return Keymap {
+        entries: vec.Vec(KeyEntry).new(),
+    };
+}
+
+// Append a binding. Rebinding the same (code, mods) is allowed and shadows the
+// earlier bind at lookup time (last-bind-wins).
+pub fn Keymap.bind(self: ^Keymap, code: i64, mods: u8, action: u64) -> void {
+    self.entries.push(KeyEntry { code: code, mods: mods, action: action });
+}
+
+// Remove every binding for the exact (code, mods) pair. Order of the surviving
+// bindings is preserved. Unbinding a pair that was never bound is a no-op.
+pub fn Keymap.unbind(self: ^Keymap, code: i64, mods: u8) -> void {
+    var i: usize = self.entries.len();
+    while i > 0 {
+        i = i - 1;
+        const e: KeyEntry = self.entries.get(i);
+        if e.code == code && e.mods == mods {
+            self.entries.remove(i);
+        }
+    }
+}
+
+// Action bound to (code, mods), or None. Exact mods match (0 = unmodified).
+// Scans from the end so the most recent bind for the pair wins.
+pub fn Keymap.lookup(self: &Keymap, code: i64, mods: u8) -> Option(u64) {
+    var i: usize = self.entries.len();
+    while i > 0 {
+        i = i - 1;
+        const e: KeyEntry = self.entries.get(i);
+        if e.code == code && e.mods == mods {
+            return Option.Some(e.action);
+        }
+    }
+    return Option.None;
+}
+
+// A modal key-routing scope: a stack of keymaps plus a set of intercepted key
+// codes. The top of the stack (last pushed) is consulted first.
+pub struct KeyScope {
+    pub stack: vec.Vec(Keymap),
+    pub intercepts: vec.Vec(i64),
+}
+
+pub fn KeyScope.new() -> KeyScope {
+    return KeyScope {
+        stack: vec.Vec(Keymap).new(),
+        intercepts: vec.Vec(i64).new(),
+    };
+}
+
+// Push a keymap onto the top of the scope stack.
+pub fn KeyScope.push(self: ^KeyScope, map: Keymap) -> void {
+    self.stack.push(map);
+}
+
+// Pop the top keymap, reporting whether anything was popped.
+pub fn KeyScope.pop(self: ^KeyScope) -> bool {
+    if self.stack.len() == 0 {
+        return false;
+    }
+    self.stack.pop();
+    return true;
+}
+
+// Clear the pushed-keymap stack. Intercept flags are managed separately via
+// set_intercept and are not affected.
+pub fn KeyScope.clear(self: ^KeyScope) -> void {
+    self.stack.clear();
+}
+
+// Add (on = true) or remove (on = false) a key code from the intercept set.
+// Intercepted codes are swallowed before any keymap is consulted.
+pub fn KeyScope.set_intercept(self: ^KeyScope, code: i64, on: bool) -> void {
+    if on {
+        var i: usize = 0;
+        while i < self.intercepts.len() {
+            if self.intercepts.get(i) == code {
+                return;
+            }
+            i = i + 1;
+        }
+        self.intercepts.push(code);
+    } else {
+        var j: usize = self.intercepts.len();
+        while j > 0 {
+            j = j - 1;
+            if self.intercepts.get(j) == code {
+                self.intercepts.remove(j);
+            }
+        }
+    }
+}
+
+// The outcome of routing one key: the bound action (0 when unbound) and
+// whether the key was swallowed (intercepted) rather than left to the caller.
+pub struct KeyResult {
+    pub action: u64,
+    pub swallowed: bool,
+}
+
+// Route a key press. Intercepts win first (swallowed, action 0); then the
+// stack is walked top-down and the first map that binds (code, mods) provides
+// the action; a miss yields KeyResult { action: 0, swallowed: false } so the
+// caller can apply its own fallback.
+pub fn dispatch(ks: &KeyScope, code: i64, mods: u8) -> KeyResult {
+    var i: usize = 0;
+    while i < ks.intercepts.len() {
+        if ks.intercepts.get(i) == code {
+            return KeyResult { action: 0, swallowed: true };
+        }
+        i = i + 1;
+    }
+    var j: usize = ks.stack.len();
+    while j > 0 {
+        j = j - 1;
+        const slot = ks.stack.at(j);
+        match slot {
+            Option.Some(k) => {
+                const hit: Option(u64) = k.lookup(code, mods);
+                match hit {
+                    Option.Some(a) => {
+                        return KeyResult { action: a, swallowed: false };
+                    },
+                    Option.None => {},
+                }
+            },
+            Option.None => {},
+        }
+    }
+    return KeyResult { action: 0, swallowed: false };
+}
+
+// ---- predefined maps ----------------------------------------------------------
+//
+// Small representative starting points. Apps are expected to extend these (or
+// build their own) — the action ids below are placeholders the app interprets.
+
+// Vim-style normal mode: a few movement/command keys.
+pub fn normal_map() -> Keymap {
+    var m = Keymap.new();
+    m.bind(113, 0, 1); // 'q' -> quit
+    m.bind(58, 0, 2);  // ':' -> command line
+    m.bind(105, 0, 3); // 'i' -> insert
+    m.bind(71, 0, 4);  // 'G' -> goto end
+    m.bind(120, 0, 5); // 'x' -> delete char
+    return m;
+}
+
+// Insert mode: leave-insert and a delete-word.
+pub fn insert_map() -> Keymap {
+    var m = Keymap.new();
+    m.bind(27, 0, 1); // Esc -> back to normal
+    m.bind(23, 0, 6); // Ctrl-W -> delete word back
+    return m;
+}

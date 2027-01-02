@@ -1,0 +1,214 @@
+// keymap.craft tests — L4 modal key routing.
+//
+// Covers: empty map, bind/lookup, exact-mods matching, last-bind-wins, unbind
+// (single + all-duplicates + mods-scoped), empty-scope dispatch, stack
+// ordering, pop restore, intercept precedence over the stack, intercept toggle,
+// clear, multi-map top-down walk, and the predefined normal/insert maps.
+
+use a = include(std/assert.craft);
+use km = include(../src/engine/keymap.craft);
+
+// Option(u64) -> i64, with -1 standing for None (Option has no equality here).
+fn act(o: Option(u64)) -> i64 {
+    match o {
+        Option.Some(v) => {
+            return v as i64;
+        },
+        Option.None => {
+            return -1;
+        },
+    }
+}
+
+test "keymap: new map is empty" {
+    var m = km.Keymap.new();
+    a.assert(act(m.lookup(65, 0)) == -1);
+}
+
+test "keymap: bind then lookup returns the action" {
+    var m = km.Keymap.new();
+    m.bind(65, 0, 7);
+    a.assert(act(m.lookup(65, 0)) == 7);
+}
+
+test "keymap: lookup of an unbound code is None" {
+    var m = km.Keymap.new();
+    m.bind(65, 0, 7);
+    a.assert(act(m.lookup(66, 0)) == -1);
+}
+
+test "keymap: mods are exact-match" {
+    var m = km.Keymap.new();
+    m.bind(65, 0, 7);
+    a.assert(act(m.lookup(65, 2)) == -1); // unmodified bind, modified query
+    m.bind(65, 2, 9);
+    a.assert(act(m.lookup(65, 2)) == 9);
+    a.assert(act(m.lookup(65, 0)) == 7); // unmodified still resolves to first
+}
+
+test "keymap: last bind wins for the same pair" {
+    var m = km.Keymap.new();
+    m.bind(65, 0, 1);
+    m.bind(65, 0, 2);
+    a.assert(act(m.lookup(65, 0)) == 2);
+}
+
+test "keymap: unbind removes the binding" {
+    var m = km.Keymap.new();
+    m.bind(65, 0, 7);
+    m.unbind(65, 0);
+    a.assert(act(m.lookup(65, 0)) == -1);
+}
+
+test "keymap: unbind is scoped to the exact mods" {
+    var m = km.Keymap.new();
+    m.bind(65, 0, 1);
+    m.bind(65, 2, 9);
+    m.unbind(65, 0);
+    a.assert(act(m.lookup(65, 0)) == -1);
+    a.assert(act(m.lookup(65, 2)) == 9); // ctrl-modified bind survives
+}
+
+test "keymap: unbind removes every duplicate of a pair" {
+    var m = km.Keymap.new();
+    m.bind(65, 0, 1);
+    m.bind(65, 0, 2);
+    m.unbind(65, 0);
+    a.assert(act(m.lookup(65, 0)) == -1);
+}
+
+test "ks: empty ks dispatches no action, not swallowed" {
+    var ks = km.KeyScope.new();
+    var r = km.dispatch(&ks, 65, 0);
+    a.assert(r.action == 0);
+    a.assert(!r.swallowed);
+}
+
+test "ks: push then dispatch finds the binding" {
+    var m = km.Keymap.new();
+    m.bind(65, 0, 42);
+    var ks = km.KeyScope.new();
+    ks.push(m);
+    var r = km.dispatch(&ks, 65, 0);
+    a.assert(r.action == 42);
+    a.assert(r.swallowed == false);
+}
+
+test "ks: top of stack wins over lower maps" {
+    var top = km.Keymap.new();
+    top.bind(65, 0, 2);
+    var bottom = km.Keymap.new();
+    bottom.bind(65, 0, 1);
+    var ks = km.KeyScope.new();
+    ks.push(bottom);
+    ks.push(top);
+    a.assert(km.dispatch(&ks, 65, 0).action == 2);
+}
+
+test "ks: pop restores the lower map" {
+    var m1 = km.Keymap.new();
+    m1.bind(65, 0, 1);
+    var m2 = km.Keymap.new();
+    m2.bind(65, 0, 2);
+    var ks = km.KeyScope.new();
+    ks.push(m1);
+    ks.push(m2);
+    a.assert(km.dispatch(&ks, 65, 0).action == 2);
+    a.assert(ks.pop());
+    a.assert(km.dispatch(&ks, 65, 0).action == 1);
+}
+
+test "ks: pop on empty ks returns false" {
+    var ks = km.KeyScope.new();
+    a.assert(!ks.pop());
+}
+
+test "ks: pop on a populated ks returns true" {
+    var m = km.Keymap.new();
+    var ks = km.KeyScope.new();
+    ks.push(m);
+    a.assert(ks.pop());
+    a.assert(!ks.pop());
+}
+
+test "ks: intercept swallows a key bound in the stack" {
+    var m = km.Keymap.new();
+    m.bind(65, 0, 5);
+    var ks = km.KeyScope.new();
+    ks.push(m);
+    ks.set_intercept(65, true);
+    var r = km.dispatch(&ks, 65, 0);
+    a.assert(r.action == 0);
+    a.assert(r.swallowed);
+}
+
+test "ks: turning an intercept off restores dispatch" {
+    var m = km.Keymap.new();
+    m.bind(65, 0, 5);
+    var ks = km.KeyScope.new();
+    ks.push(m);
+    ks.set_intercept(65, true);
+    var r1 = km.dispatch(&ks, 65, 0);
+    a.assert(r1.swallowed);
+    a.assert(r1.action == 0);
+    ks.set_intercept(65, false);
+    var r2 = km.dispatch(&ks, 65, 0);
+    a.assert(!r2.swallowed);
+    a.assert(r2.action == 5);
+}
+
+test "ks: clear empties the stack" {
+    var m = km.Keymap.new();
+    m.bind(65, 0, 3);
+    var ks = km.KeyScope.new();
+    ks.push(m);
+    ks.clear();
+    var r = km.dispatch(&ks, 65, 0);
+    a.assert(r.action == 0);
+    a.assert(r.swallowed == false);
+}
+
+test "ks: dispatch walks the stack top-down" {
+    var bot = km.Keymap.new();
+    bot.bind(65, 0, 1);
+    bot.bind(66, 0, 2);
+    var mid = km.Keymap.new();
+    mid.bind(66, 0, 3);
+    var top = km.Keymap.new();
+    top.bind(67, 0, 4);
+    var ks = km.KeyScope.new();
+    ks.push(bot);
+    ks.push(mid);
+    ks.push(top);
+    a.assert(km.dispatch(&ks, 65, 0).action == 1); // only in bot
+    a.assert(km.dispatch(&ks, 66, 0).action == 3); // mid beats bot
+    a.assert(km.dispatch(&ks, 67, 0).action == 4); // only in top
+}
+
+test "maps: normal_map representative binds" {
+    var m = km.normal_map();
+    a.assert(act(m.lookup(113, 0)) == 1); // 'q'
+    a.assert(act(m.lookup(58, 0)) == 2);  // ':'
+    a.assert(act(m.lookup(105, 0)) == 3); // 'i'
+}
+
+test "maps: insert_map representative binds" {
+    var m = km.insert_map();
+    a.assert(act(m.lookup(27, 0)) == 1); // Esc
+    a.assert(act(m.lookup(23, 0)) == 6);  // C-w
+}
+
+test "maps: normal lacks insert-only keys and vice versa" {
+    a.assert(act(km.normal_map().lookup(27, 0)) == -1);
+    a.assert(act(km.insert_map().lookup(113, 0)) == -1);
+}
+
+test "ks: unbound code dispatches to the caller fallback" {
+    var m = km.Keymap.new();
+    m.bind(65, 0, 5);
+    var ks = km.KeyScope.new();
+    ks.push(m);
+    var r = km.dispatch(&ks, 999, 0);
+    a.assert(r.action == 0);
+    a.assert(r.swallowed == false);
+}
