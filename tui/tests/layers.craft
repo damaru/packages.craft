@@ -1,0 +1,180 @@
+// layers.craft tests — L3 `LayerStack` (src/engine/layers.craft).
+//
+// Covers push/pop, name uniqueness, lookup, paint clipping, dirty tracking,
+// flush compositing (order, clipping, damage), clean-layer skipping, and the
+// empty-stack no-op.
+
+use a = include(std/assert.craft);
+use grid = include(../terminal/src/grid.craft);
+use gridapi = include(../src/engine/gridapi.craft);
+use layers = include(../src/engine/layers.craft);
+
+/// Base grid helper: 12x6 blank grid with the damage state cleared.
+fn base_grid() -> grid.Grid {
+    var g: grid.Grid = grid.Grid.new(12, 6);
+    gridapi.clear_damage(^g);
+    return g;
+}
+
+test "layers: push adds a layer and reports success" {
+    var s: layers.LayerStack = layers.LayerStack.new();
+    a.assert(s.count() == 0);
+    a.assert(s.push("a", gridapi.Rect.of(0, 0, 4, 2)));
+    a.assert(s.push("b", gridapi.Rect.of(1, 1, 3, 2)));
+    a.assert(s.count() == 2);
+}
+
+test "layers: push rejects a duplicate name" {
+    var s: layers.LayerStack = layers.LayerStack.new();
+    a.assert(s.push("a", gridapi.Rect.of(0, 0, 4, 2)));
+    a.assert(!s.push("a", gridapi.Rect.of(5, 5, 2, 2)));
+    a.assert(s.count() == 1);
+}
+
+test "layers: layer lookup finds indices and misses" {
+    var s: layers.LayerStack = layers.LayerStack.new();
+    a.assert(s.push("a", gridapi.Rect.of(0, 0, 4, 2)));
+    a.assert(s.push("b", gridapi.Rect.of(1, 1, 3, 2)));
+    var found: bool = false;
+    match s.layer("b") {
+        Option.Some(i) => { found = i == 1; },
+        Option.None => { found = false; },
+    }
+    a.assert(found);
+    var missed: bool = true;
+    match s.layer("zz") {
+        Option.Some(_) => { missed = false; },
+        Option.None => {},
+    }
+    a.assert(missed);
+}
+
+test "layers: pop removes by name and preserves order" {
+    var s: layers.LayerStack = layers.LayerStack.new();
+    a.assert(s.push("first", gridapi.Rect.of(0, 0, 2, 2)));
+    a.assert(s.push("mid", gridapi.Rect.of(2, 2, 2, 2)));
+    a.assert(s.pop("mid"));
+    a.assert(!s.pop("mid")); // gone now
+    a.assert(s.count() == 1);
+    var first: bool = false;
+    match s.layer("first") {
+        Option.Some(i) => { first = i == 0; },
+        Option.None => {},
+    }
+    a.assert(first);
+    a.assert(s.pop("first"));
+    a.assert(s.count() == 0);
+}
+
+test "layers: paint_cell marks dirty and clips to the rect" {
+    var s: layers.LayerStack = layers.LayerStack.new();
+    a.assert(s.push("p", gridapi.Rect.of(3, 4, 5, 3)));
+    a.assert(!s.dirty("p"));
+    a.assert(s.paint_cell(0, 0, 0, 0x41, 0, 0, 0));
+    a.assert(s.dirty("p"));
+    // Outside the layer rect: rejected, layer stays dirty only from before.
+    a.assert(!s.paint_cell(0, 5, 0, 0x42, 0, 0, 0));
+    a.assert(!s.paint_cell(0, 0, 3, 0x42, 0, 0, 0));
+    a.assert(!s.paint_cell(7, 0, 0, 0x42, 0, 0, 0)); // bad idx
+    var g: grid.Grid = base_grid();
+    layers.flush(^s, ^g);
+    // The in-rect cell reached the base at the rect origin.
+    a.assert(g.get(3, 4).ch == 0x41);
+}
+
+test "layers: paint_run clips at the layer edge" {
+    var s: layers.LayerStack = layers.LayerStack.new();
+    a.assert(s.push("r", gridapi.Rect.of(0, 0, 4, 2)));
+    const stop: u32 = s.paint_run(0, 0, 0, "abcdefgh", 0, 0, 0);
+    a.assert(stop == 4); // stopped at the clip edge
+    a.assert(s.dirty("r"));
+    // A run starting past the edge paints nothing and is not dirty-marked.
+    a.assert(s.paint_run(0, 4, 0, "x", 0, 0, 0) == 4);
+}
+
+test "layers: dirty reports state and missing names" {
+    var s: layers.LayerStack = layers.LayerStack.new();
+    a.assert(!s.dirty("ghost"));
+    s.push("d", gridapi.Rect.of(0, 0, 2, 2));
+    a.assert(!s.dirty("d"));
+    a.assert(s.mark_dirty("d"));
+    a.assert(s.dirty("d"));
+    a.assert(!s.mark_dirty("ghost"));
+}
+
+test "layers: flush composites onto the base at the rect origin" {
+    var s: layers.LayerStack = layers.LayerStack.new();
+    s.push("p", gridapi.Rect.of(2, 1, 4, 2));
+    s.paint_cell(0, 1, 1, 0x5a, 0, 0, 0); // local (1,1) -> base (3,2)
+    var g: grid.Grid = base_grid();
+    const n: usize = layers.flush(^s, ^g);
+    a.assert(n == 1);
+    a.assert(g.get(3, 2).ch == 0x5a);
+    a.assert(g.get(2, 1).ch == 32); // untouched cell stays blank (space)
+}
+
+test "layers: flush honors z-order, later push wins" {
+    var s: layers.LayerStack = layers.LayerStack.new();
+    s.push("bottom", gridapi.Rect.of(0, 0, 4, 2));
+    s.paint_cell(0, 0, 0, 0x31, 0, 0, 0); // '1'
+    s.push("top", gridapi.Rect.of(0, 0, 4, 4));
+    s.paint_cell(1, 0, 0, 0x32, 0, 0, 0); // '2' over the same cell
+    var g: grid.Grid = base_grid();
+    layers.flush(^s, ^g);
+    a.assert(g.get(0, 0).ch == 0x32); // top layer visible
+    s.pop("top");
+    gridapi.clear_damage(^g);
+    // After removing the top layer and repainting, the bottom shows again.
+    s.paint_cell(0, 0, 0, 0x33, 0, 0, 0);
+    layers.flush(^s, ^g);
+    a.assert(g.get(0, 0).ch == 0x33);
+}
+
+test "layers: flush skips clean layers and marks no damage" {
+    var s: layers.LayerStack = layers.LayerStack.new();
+    var g: grid.Grid = base_grid();
+    // Empty stack: no-op.
+    a.assert(layers.flush(^s, ^g) == 0);
+    a.assert(!g.has_damage());
+    // Clean layer: still a no-op.
+    s.push("c", gridapi.Rect.of(0, 0, 4, 4));
+    a.assert(layers.flush(^s, ^g) == 0);
+    a.assert(!g.has_damage());
+}
+
+test "layers: flush marks damage for composited rects" {
+    var s: layers.LayerStack = layers.LayerStack.new();
+    var g: grid.Grid = base_grid();
+    s.push("d", gridapi.Rect.of(1, 2, 3, 2));
+    s.paint_cell(0, 0, 0, 0x41, 0, 0, 0);
+    a.assert(layers.flush(^s, ^g) == 1);
+    a.assert(g.has_damage());
+    a.assert(!s.dirty("d")); // dirty flag reset
+    // Committing clears the base damage again.
+    gridapi.clear_damage(^g);
+    a.assert(!g.has_damage());
+}
+
+test "layers: flush skips clean layers between dirty ones" {
+    var s: layers.LayerStack = layers.LayerStack.new();
+    s.push("lo", gridapi.Rect.of(0, 0, 2, 1));
+    s.push("hi", gridapi.Rect.of(2, 0, 2, 1));
+    s.paint_cell(0, 0, 0, 0x41, 0, 0, 0); // lo dirty; hi stays blank
+    var g: grid.Grid = base_grid();
+    a.assert(layers.flush(^s, ^g) == 1); // only lo composites
+    a.assert(g.get(0, 0).ch == 0x41); // lo landed
+    a.assert(g.get(2, 0).ch == 32); // hi never painted -> blank (space)
+    a.assert(s.dirty("lo") == false);
+    a.assert(s.dirty("hi") == false);
+}
+
+test "layers: pop drops the layer and its content" {
+    var s: layers.LayerStack = layers.LayerStack.new();
+    s.push("tmp", gridapi.Rect.of(1, 1, 2, 2));
+    s.paint_cell(0, 0, 0, 0x41, 0, 0, 0);
+    a.assert(s.pop("tmp"));
+    a.assert(s.count() == 0);
+    var g: grid.Grid = base_grid();
+    a.assert(layers.flush(^s, ^g) == 0);
+    a.assert(!g.has_damage());
+}

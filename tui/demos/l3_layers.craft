@@ -1,0 +1,77 @@
+// l3_layers.craft — L3 demo: LayerStack compositing (headless).
+//
+// A base grid with text, a popup-style layer and a highlight-style layer
+// pushed above it; paint, flush, assert the composited cells and the damage
+// bits, then prove clean layers are skipped. Headless: prints PASS, exits 0.
+//
+// Build+run: craft build demos/l3_layers.craft -o /tmp/l3_layers && /tmp/l3_layers
+
+use io = include(std/io.craft);
+use grid = include(../terminal/src/grid.craft);
+use gridapi = include(../src/engine/gridapi.craft);
+use layers = include(../src/engine/layers.craft);
+
+fn check(fails: u32, ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return fails + 1;
+    }
+    return fails;
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+
+    // Base frame: two text lines; consume the initial damage.
+    var g: grid.Grid = grid.Grid.new(24, 8);
+    gridapi.paint_run(^g, 0, 0, "hello world", 0, 0, 0);
+    gridapi.paint_run(^g, 0, 7, "base frame", 0, 0, 0);
+    gridapi.clear_damage(^g);
+
+    // Two layers: a popup and a highlight overlapping it; 'hl' pushed later
+    // sits higher in the z-order.
+    var stack: layers.LayerStack = layers.LayerStack.new();
+    fails = check(fails, stack.push("popup", gridapi.Rect.of(4, 2, 12, 4)), "push popup");
+    fails = check(fails, stack.push("hl", gridapi.Rect.of(6, 3, 4, 1)), "push hl");
+    fails = check(fails, !stack.push("popup", gridapi.Rect.of(0, 0, 1, 1)), "duplicate name rejected");
+    fails = check(fails, stack.count() == 2, "two layers stacked");
+
+    // Paint layer-local content: popup text + prompt, highlight over it.
+    stack.paint_run(0, 1, 1, "PICK ONE", 0, 0, 0);
+    stack.paint_cell(0, 1, 3, 0x3e, 0, 0, 0); // '>' prompt at local (1,3)
+    stack.paint_run(1, 0, 0, "XXXX", 0, 0, 0);
+
+    // Composite bottom->top; 'hl' (pushed later) wins the overlap.
+    fails = check(fails, layers.flush(^stack, ^g) == 2, "flush composited both layers");
+
+    // Composited cells: base text intact, popup text landed, overlap shows
+    // the highlight layer's 'X' instead of the popup's 'I'.
+    fails = check(fails, g.get(0, 0).ch == 0x68, "base 'hello' untouched");
+    fails = check(fails, g.get(5, 3).ch == 0x50, "popup 'P' at base (5,3)");
+    fails = check(fails, g.get(6, 3).ch == 0x58, "overlap shows highlight 'X'");
+    fails = check(fails, g.get(9, 3).ch == 0x58, "overlap continues to (9,3)");
+    fails = check(fails, g.get(5, 5).ch == 0x3e, "popup prompt at base (5,5)");
+    fails = check(fails, g.get(0, 7).ch == 0x62, "base frame line intact");
+
+    // Damage: the composited rows are marked on the base.
+    fails = check(fails, g.has_damage(), "flush marked base damage");
+
+    // After committing, both layers are clean: a flush is a no-op.
+    gridapi.clear_damage(^g);
+    fails = check(fails, !stack.dirty("popup"), "popup clean after flush");
+    fails = check(fails, layers.flush(^stack, ^g) == 0, "clean flush composites nothing");
+    fails = check(fails, !g.has_damage(), "clean flush marks no damage");
+
+    // Re-dirtying one layer composites just that layer.
+    stack.paint_cell(1, 3, 0, 0x23, 0, 0, 0); // '#' at base (9,3)
+    fails = check(fails, layers.flush(^stack, ^g) == 1, "only the dirty layer composites");
+    fails = check(fails, g.get(9, 3).ch == 0x23, "re-painted cell composited");
+    fails = check(fails, g.has_damage(), "damage marked again");
+
+    if fails == 0 {
+        io.println("PASS");
+        return 0;
+    }
+    io.println("failures:", fails);
+    return 1;
+}

@@ -1,0 +1,249 @@
+// layers.craft — L3 `LayerStack`: named transient surfaces above the base grid
+// (plan `vim-exampl.md` §8 L3).
+//
+//   base grid (the frame)  <-  flush  <-  LayerStack (named layers)
+//
+// Each layer owns a `rect` and a backing `grid.Grid` sized to that rect.
+// Painters draw into the layer's backing grid in layer-local coordinates via
+// the `paint_*` methods; `flush` composites every dirty layer onto the base
+// grid in stack order and marks the base damage for the composited rects.
+// Use cases: completion menus, search highlights, modals.
+//
+// Ordering rule: later `push` = higher z. `flush` walks the stack bottom→top,
+// so a later layer's cells overwrite an earlier layer's where rects overlap.
+// An explicit `move(layer, before|after)` is intentionally not implemented
+// (time-boxed); reorder by `pop` + `push` instead.
+
+use vec = include(std/vec.craft);
+use cm = include(../../terminal/src/cell.craft);
+use tdraw = include(../../terminal/src/draw.craft);
+use grid = include(../../terminal/src/grid.craft);
+use gridapi = include(./gridapi.craft);
+use area = include(../../tokens/src/area.craft);
+
+/// One named transient surface: `rect` in base-grid coordinates, `grid` the
+/// backing store (sized `rect.w x rect.h`, layer-local coordinates), `dirty`
+/// set by any paint call and cleared by `flush` once the layer is composited.
+pub struct Layer {
+    pub name: str,
+    pub rect: gridapi.Rect,
+    pub grid: grid.Grid,
+    pub dirty: bool,
+}
+
+/// Bottom→top stack of `Layer`s (index 0 = bottom). Names are unique.
+pub struct LayerStack {
+    pub layers: vec.Vec(Layer),
+}
+
+// ---- construction ----------------------------------------------------------------
+
+/// An empty stack.
+pub fn LayerStack.new() -> LayerStack {
+    return LayerStack { layers: vec.Vec(Layer).new() };
+}
+
+/// Adds a layer named `name` with base-grid rect `rect`. Returns false when
+/// the name is already taken (names must be unique); true on success. The new
+/// layer starts clean and sits at the top of the z-order.
+pub fn LayerStack.push(self: mut LayerStack, name: str, rect: gridapi.Rect) -> bool {
+    var i: usize = 0;
+    while i < self.layers.len() {
+        if self.layers.get_ref(i).name == name {
+            return false;
+        }
+        i = i + 1;
+    }
+    var g: grid.Grid = grid.Grid.new(rect.w, rect.h);
+    self.layers.push(Layer { name: name, rect: rect, grid: g, dirty: false });
+    return true;
+}
+
+/// Removes the layer named `name`, keeping the z-order of the rest. Returns
+/// false when no such layer exists.
+pub fn LayerStack.pop(self: mut LayerStack, name: str) -> bool {
+    var i: usize = 0;
+    while i < self.layers.len() {
+        if self.layers.get_ref(i).name == name {
+            self.layers.remove(i);
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Index of the layer named `name`, or `Option.None` when absent.
+pub fn LayerStack.layer(self: ref LayerStack, name: str) -> Option(usize) {
+    var i: usize = 0;
+    while i < self.layers.len() {
+        if self.layers.get_ref(i).name == name {
+            return Option.Some(i);
+        }
+        i = i + 1;
+    }
+    return Option.None;
+}
+
+/// Number of layers currently stacked.
+pub fn LayerStack.count(self: ref LayerStack) -> usize {
+    return self.layers.len();
+}
+
+// ---- state ---------------------------------------------------------------------
+
+/// True when the layer named `name` has unflushed paints; false when absent
+/// or clean.
+pub fn LayerStack.dirty(self: ref LayerStack, name: str) -> bool {
+    var i: usize = 0;
+    while i < self.layers.len() {
+        if self.layers.get_ref(i).name == name {
+            return self.layers.get_ref(i).dirty;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Marks the layer named `name` dirty without painting (e.g. external state
+/// changed its content). False when no such layer exists.
+pub fn LayerStack.mark_dirty(self: mut LayerStack, name: str) -> bool {
+    var i: usize = 0;
+    while i < self.layers.len() {
+        if self.layers.get_ref(i).name == name {
+            const l: mut(_, Layer) = self.layers.get_mut(i);
+            l.dirty = true;
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---- painting (layer-local coordinates, clipped to the layer rect) ------------
+
+/// Paints codepoint `ch` at layer-local `(x, y)` of layer `idx`. Coordinates
+/// outside the layer rect are dropped (returns false). Marks the layer dirty.
+pub fn LayerStack.paint_cell(self: mut LayerStack, idx: usize, x: u32, y: u32, ch: u32, fg: u32, bg: u32, attr: u16) -> bool {
+    if idx >= self.layers.len() {
+        return false;
+    }
+    const l: mut(_, Layer) = self.layers.get_mut(idx);
+    if x >= l.rect.w || y >= l.rect.h {
+        return false;
+    }
+    tdraw.put_char(^l.grid, x, y, ch, gridapi.style(fg, bg, attr));
+    l.dirty = true;
+    return true;
+}
+
+/// Paints the run `s` at layer-local `(x, y)` of layer `idx`, clipped to the
+/// layer rect. Returns the column painting stopped at (run end when it fits,
+/// the clip edge otherwise). Dirty-marks the layer even on a no-op empty run.
+pub fn LayerStack.paint_run(self: mut LayerStack, idx: usize, x: u32, y: u32, s: str, fg: u32, bg: u32, attr: u16) -> u32 {
+    if idx >= self.layers.len() {
+        return x;
+    }
+    const l: mut(_, Layer) = self.layers.get_mut(idx);
+    if x >= l.rect.w || y >= l.rect.h {
+        return x;
+    }
+    const avail: u32 = l.rect.w - x;
+    const stop: u32 = tdraw.put_str_clipped(^l.grid, x, y, avail, s, gridapi.style(fg, bg, attr));
+    l.dirty = true;
+    return stop;
+}
+
+/// Fills layer-local rect `r` (layer-local coordinates, clipped to the layer
+/// rect) with codepoint `ch`. Dirty-marks the layer. False when `idx` is
+/// out of range.
+pub fn LayerStack.paint_rect(self: mut LayerStack, idx: usize, r: gridapi.Rect, ch: u32, fg: u32, bg: u32, attr: u16) -> bool {
+    if idx >= self.layers.len() {
+        return false;
+    }
+    const l: mut(_, Layer) = self.layers.get_mut(idx);
+    // Clip the request to the layer rect.
+    var cx: u32 = r.x;
+    var cy: u32 = r.y;
+    var cw: u32 = r.w;
+    var chh: u32 = r.h;
+    if cx >= l.rect.w || cy >= l.rect.h {
+        return false;
+    }
+    if cx + cw > l.rect.w {
+        cw = l.rect.w - cx;
+    }
+    if cy + chh > l.rect.h {
+        chh = l.rect.h - cy;
+    }
+    const clipped: gridapi.Rect = gridapi.Rect.of(cx, cy, cw, chh);
+    tdraw.fill_rect(^l.grid, area_of(clipped), ch, gridapi.style(fg, bg, attr));
+    l.dirty = true;
+    return true;
+}
+
+/// The layer rect of layer `idx`, or a zero rect when `idx` is out of range.
+pub fn LayerStack.rect_of(self: ref LayerStack, idx: usize) -> gridapi.Rect {
+    if idx >= self.layers.len() {
+        return gridapi.Rect.of(0, 0, 0, 0);
+    }
+    return self.layers.get_ref(idx).rect;
+}
+
+/// The pending backing cell at layer-local `(x, y)` of layer `idx`; blank
+/// outside the layer or for a bad `idx`.
+pub fn LayerStack.cell(self: ref LayerStack, idx: usize, x: u32, y: u32) -> cm.Cell {
+    if idx >= self.layers.len() {
+        return cm.blank_cell();
+    }
+    return self.layers.get_ref(idx).grid.cell(x, y);
+}
+
+// ---- compositing ------------------------------------------------------------------
+
+fn area_of(r: gridapi.Rect) -> area.Area {
+    return area.Area { x: r.x as u16, y: r.y as u16, w: r.w as u16, h: r.h as u16 };
+}
+
+/// Composites the stack onto `base`, bottom→top (later push = higher z wins).
+/// Clean layers are skipped; each dirty layer's cells are copied where they
+/// differ from the base (layer-local `(0,0)` lands at the layer's rect origin,
+/// cells beyond the base grid are dropped), the base rows of the layer rect
+/// are marked damaged, and the layer's dirty flag is reset. Returns the number
+/// of layers composited. An empty (or fully clean) stack is a no-op.
+pub fn flush(s: mut LayerStack, base: ^grid.Grid) -> usize {
+    var composited: usize = 0;
+    var i: usize = 0;
+    while i < s.layers.len() {
+        const l: mut(_, Layer) = s.layers.get_mut(i);
+        if !l.dirty {
+            i = i + 1;
+            continue;
+        }
+        composited = composited + 1;
+        const rect: gridapi.Rect = l.rect;
+        var y: u32 = 0;
+        while y < l.grid.h {
+            var x: u32 = 0;
+            while x < l.grid.w {
+                const src: cm.Cell = l.grid.cell(x, y);
+                const bx: u32 = rect.x + x;
+                const by: u32 = rect.y + y;
+                if bx < base.w && by < base.h {
+                    const dst: cm.Cell = base.cell(bx, by);
+                    if src.a != dst.a || src.b != dst.b {
+                        tdraw.put_char(base, bx, by, cm.unpack_glyph(src.a), cm.unpack_style(src.a, src.b));
+                    }
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        // Mark the composited rect's rows damaged even when every cell
+        // already matched (a row may still need re-emit).
+        gridapi.mark_damage_rect(base, rect);
+        l.dirty = false;
+        i = i + 1;
+    }
+    return composited;
+}
