@@ -76,3 +76,41 @@ craft test  examples/tui/src/lib.craft   # run the smoke tests
 
 Consumers import a submodule directly, e.g.
 `use tui_color = include(examples/tui/src/color.craft);`.
+
+## Grid-first canvas (L1)
+
+The grid is the primary canvas. Layering, bottom to top:
+
+```
+terminal I/O  ->  grid + damage (terminal/src/grid.craft)
+               ->  gridapi      (src/engine/gridapi.craft — the public surface)
+               ->  view builder / kit widgets / raster   (consumers)
+```
+
+- **grid + damage** (`terminal/src/grid.craft`, `draw.craft`): two-lane cell
+  storage, per-row damage bits, scissor clip stack. Not editor-facing.
+- **gridapi** (`src/engine/gridapi.craft`): THE public API editors use —
+  `paint_cell`, `paint_run`, `paint_rect`, `clear_rect`, `mark_damage_row`,
+  `mark_damage_rect`, `clear_damage`, `cursor`, plus a `Canvas` struct that
+  re-exposes the same surface as methods over a held `grid.Grid`. Colors are
+  raw packed words (`0` = terminal default), matching themes and
+  `packed.TuiStyle`.
+- **view builder / kit / raster** (`src/view.craft`, `src/kit/*`,
+  `src/engine/widgets.craft`): consumers of gridapi. They lay nodes out, then
+  paint results into the grid through the surface above; they never touch
+  lanes or damage words directly.
+
+### When to use which
+
+| Task | Use |
+| --- | --- |
+| Paint one cell / a text run / a filled rect | `gridapi.paint_cell` / `paint_run` / `paint_rect` |
+| Blank a region | `gridapi.clear_rect` |
+| Force a re-emit (raw lane writes, external change) | `gridapi.mark_damage_row` / `mark_damage_rect` |
+| After encoding damaged rows | `gridapi.clear_damage` |
+| Move/hide the hardware cursor | `gridapi.cursor` |
+| Hold a canvas as state | `gridapi.Canvas` (methods delegate 1:1) |
+| Declarative UI trees | the `View<Msg>` builder (it rasterizes via gridapi downstream) |
+
+A frame is: `paint... ; encode the damaged rows ; gridapi.clear_damage`.
+Demo: `demos/l1_gridapi.craft` (headless, prints PASS).

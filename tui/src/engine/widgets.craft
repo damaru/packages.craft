@@ -48,6 +48,7 @@ use theme = include(../theme.craft);
 use meas = include(../../tokens/src/measure.craft);
 use cb = include(../../tokens/src/cell_bits.craft);
 use area = include(../../tokens/src/area.craft);
+use gridapi = include(./gridapi.craft);
 use sub = include(../../terminal/src/subcell.craft);
 use cell = include(../../terminal/src/cell.craft);
 use grid = include(../../terminal/src/grid.craft);
@@ -258,8 +259,8 @@ pub fn paint_progress(d: &slab.Decl, t: theme.Theme, g: ^grid.Grid, spec: Widget
     const fg: u32 = if spec.st.fg != 0 { spec.st.fg } else { t.accent.foreground.raw };
     const aux: u32 = d.aux_color.get(idx as usize);
     const tfg: u32 = if aux != 0 { aux } else { t.faint.foreground.raw };
-    const fstyle: cell.Style = etext.cell_style(fg, spec.eff_bg, spec.st.attr);
-    const tstyle: cell.Style = etext.cell_style(tfg, spec.eff_bg, spec.st.attr);
+    // L1 grid-first: cell writes below go through the gridapi surface (raw
+    // color words; gridapi builds the same `cell.Style` `etext.cell_style` did).
     const ascii: bool = g.glyph_mode() == sub.Glyphs.Ascii;
     const eighths: u64 = (r.w * 8 * pm) / 1000;
     const full: u64 = eighths / 8;
@@ -281,8 +282,8 @@ pub fn paint_progress(d: &slab.Decl, t: theme.Theme, g: ^grid.Grid, spec: Widget
             } else {
                 0x2591
             };
-            const sty: cell.Style = if filled { fstyle } else { tstyle };
-            draw.put_char(g, px as u32, row, cp, sty);
+            const fg_word: u32 = if filled { fg } else { tfg };
+            gridapi.paint_cell(g, px as u32, row, cp, fg_word, spec.eff_bg, spec.st.attr);
         }
         k = k + 1;
     }

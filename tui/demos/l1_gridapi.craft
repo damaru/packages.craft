@@ -1,0 +1,95 @@
+// l1_gridapi.craft — L1 demo: the grid-first canvas via src/engine/gridapi.craft.
+//
+// Paints a tiny fake-editor frame — border, a text run, a cursor cell, damage
+// marks — to an in-memory grid through the gridapi surface only, then asserts
+// the results and prints PASS. Headless: no tty needed.
+//
+// Build+run: craft build demos/l1_gridapi.craft -o /tmp/l1_gridapi && /tmp/l1_gridapi
+
+use io = include(std/io.craft);
+use gridapi = include(../src/engine/gridapi.craft);
+use grid = include(../terminal/src/grid.craft);
+
+fn check(fails: u32, ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return fails + 1;
+    }
+    return fails;
+}
+
+fn main() -> i32 {
+    // ---- a 12x5 frame painted entirely through gridapi ------------------------
+    var g: grid.Grid = grid.Grid.new(12, 5);
+
+    // Border: corners + edges via paint_cell and the grid's BOX codepoints.
+    gridapi.paint_cell(^g, 0, 0, grid.BOX_TL, 0, 0, 0);
+    gridapi.paint_cell(^g, 11, 0, grid.BOX_TR, 0, 0, 0);
+    gridapi.paint_cell(^g, 0, 4, grid.BOX_BL, 0, 0, 0);
+    gridapi.paint_cell(^g, 11, 4, grid.BOX_BR, 0, 0, 0);
+    var x: u32 = 1;
+    while x < 11 {
+        gridapi.paint_cell(^g, x, 0, grid.BOX_H, 0, 0, 0);
+        gridapi.paint_cell(^g, x, 4, grid.BOX_H, 0, 0, 0);
+        x = x + 1;
+    }
+    var y: u32 = 1;
+    while y < 4 {
+        gridapi.paint_cell(^g, 0, y, grid.BOX_V, 0, 0, 0);
+        gridapi.paint_cell(^g, 11, y, grid.BOX_V, 0, 0, 0);
+        y = y + 1;
+    }
+
+    // A text run inside the frame, and one clipped at the right edge.
+    const end1: u32 = gridapi.paint_run(^g, 2, 2, "hi", 0, 0, 0);
+    const end2: u32 = gridapi.paint_run(^g, 10, 3, "overflow-me", 0, 0, 0);
+
+    // Cursor hint after the run.
+    gridapi.cursor(^g, end1, 2, true);
+
+    // A filled rect, then a cleared rect over the top-left corner.
+    gridapi.paint_rect(^g, gridapi.Rect.of(2, 3, 3, 1), 45, 0, 0, 0); // "---"
+    gridapi.clear_rect(^g, gridapi.Rect.of(0, 0, 1, 1));
+
+    // Damage: painting marks rows; mark_damage_rect forces more; clear_damage
+    // consumes it.
+    const had_damage: bool = g.has_damage();
+    gridapi.mark_damage_rect(^g, gridapi.Rect.of(0, 4, 12, 1));
+    const row4_damaged: bool = g.is_row_damaged(4);
+    gridapi.clear_damage(^g);
+    const clean: bool = !g.has_damage();
+
+    var fails: u32 = 0;
+    fails = check(fails, had_damage, "painting marks damage");
+    fails = check(fails, g.get(0, 0).ch == 32, "clear_rect blanked the corner");
+    fails = check(fails, g.get(1, 0).ch == grid.BOX_H, "top edge painted");
+    fails = check(fails, g.get(11, 4).ch == grid.BOX_BR, "corner painted");
+    fails = check(fails, g.get(2, 2).ch == 104 && g.get(3, 2).ch == 105, "text run painted");
+    fails = check(fails, g.get(10, 3).ch == 111 && g.get(11, 3).ch == 118, "run clipped at right edge");
+    fails = check(fails, end1 == 4, "run advance");
+    fails = check(fails, end2 == 12, "clipped run reports clipped advance");
+    fails = check(fails, g.get(2, 3).ch == 45 && g.get(4, 3).ch == 45, "fill rect painted");
+    fails = check(fails, row4_damaged, "mark_damage_rect marks the row");
+    fails = check(fails, clean, "clear_damage consumes damage");
+    const cur: (u64, u64, bool) = g.cursor();
+    fails = check(fails, cur.0 == 4 && cur.1 == 2 && cur.2, "cursor hint recorded");
+
+    // ---- Canvas alias: the same surface as methods over a held grid ----------
+    var c: gridapi.Canvas = gridapi.Canvas.new(10, 3);
+    c.paint_cell(0, 0, 65, 0, 0, 0); // 'A'
+    c.paint_run(1, 0, "bc", 0, 0, 0);
+    c.mark_damage_row(1);
+    const row1: bool = c.g.is_row_damaged(1);
+    c.clear_damage();
+    fails = check(fails, c.g.get(0, 0).ch == 65, "Canvas.paint_cell");
+    fails = check(fails, c.g.get(2, 0).ch == 99, "Canvas.paint_run");
+    fails = check(fails, row1, "Canvas.mark_damage_row");
+    fails = check(fails, !c.g.has_damage(), "Canvas.clear_damage");
+
+    if fails != 0 {
+        io.println("FAIL:", fails, "check(s) failed");
+        return 1;
+    }
+    io.println("PASS");
+    return 0;
+}

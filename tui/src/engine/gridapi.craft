@@ -1,0 +1,173 @@
+// gridapi.craft — L1 grid-first canvas: the stable public surface over the
+// terminal grid (plan `vim-exampl.md` §8 L1).
+//
+//   terminal I/O  ->  grid + damage (terminal/grid.craft)
+//                  ->  gridapi (THIS FILE — the editor-facing surface)
+//                  ->  view builder / kit widgets (consumers of gridapi)
+//
+// Editors paint into a `grid.Grid` through the functions here; they never touch
+// lanes, damage words, or the clip stack directly. Every painter marks the rows
+// it writes (the grid's write path marks damage for us), so a frame is
+// `paint... ; encode the damaged rows ; clear_damage`.
+//
+// Color convention: `fg`/`bg` are raw packed-color words as carried by themes
+// and `packed.TuiStyle` (`0` = terminal default); `attr` is the raw SGR
+// attribute bitfield. `style` converts the triple for callers that want to
+// build a `cell.Style` themselves.
+//
+// `Canvas` aliases a `grid.Grid` by value and re-exposes the surface as
+// methods; every method delegates 1:1 to the free function of the same name.
+
+use grid = include(../../terminal/src/grid.craft);
+use cell = include(../../terminal/src/cell.craft);
+use tdraw = include(../../terminal/src/draw.craft);
+
+// ---- rectangle --------------------------------------------------------------------
+
+/// Axis-aligned cell rectangle in grid coordinates: `x`/`y` the top-left cell,
+/// `w`/`h` extents in cells. Painters clip these against the grid's scissor
+/// rect, so an overhanging rect simply paints fewer cells.
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Builds a `Rect` from its four coordinates.
+pub fn Rect.of(x: u32, y: u32, w: u32, h: u32) -> Rect {
+    return Rect { x: x, y: y, w: w, h: h };
+}
+
+// ---- style ------------------------------------------------------------------------
+
+/// Builds a grid cell style from the raw editor-facing words: `fg`/`bg` packed
+/// color words (`0` = terminal default) and `attr` the raw SGR attribute
+/// bitfield. Same conversion the widget rasterizers apply.
+pub fn style(fg: u32, bg: u32, attr: u16) -> cell.Style {
+    return cell.Style {
+        fg: cell.unpack_color(fg),
+        bg: cell.unpack_color(bg),
+        attr: cell.Attr { bits: attr },
+    };
+}
+
+// ---- painting ---------------------------------------------------------------------
+
+/// Paints one cell: the scalar codepoint `ch` at `(x, y)` in the given colors.
+/// Out-of-bounds and clipped cells are dropped silently. Marks the row damaged.
+pub fn paint_cell(g: ^grid.Grid, x: u32, y: u32, ch: u32, fg: u32, bg: u32, attr: u16) -> void {
+    tdraw.put_char(g, x, y, ch, style(fg, bg, attr));
+}
+
+/// Paints the text run `s` starting at `(x, y)`, stopping at the right edge of
+/// the grid (and at the scissor rect). Returns the column where painting
+/// stopped: the run's end when it fits, the clip edge when it does not.
+/// Marks rows damaged.
+pub fn paint_run(g: ^grid.Grid, x: u32, y: u32, s: str, fg: u32, bg: u32, attr: u16) -> u32 {
+    if x >= g.w {
+        return x;
+    }
+    const avail: u32 = g.w - x;
+    return tdraw.put_str_clipped(g, x, y, avail, s, style(fg, bg, attr));
+}
+
+/// Fills the rectangle `r` with the scalar codepoint `ch` in the given colors,
+/// clipped to the grid. Marks each touched row damaged.
+pub fn paint_rect(g: ^grid.Grid, r: Rect, ch: u32, fg: u32, bg: u32, attr: u16) -> void {
+    const a = cell.rect(r.x as u64, r.y as u64, r.w as u64, r.h as u64);
+    tdraw.fill_rect(g, a, ch, style(fg, bg, attr));
+}
+
+/// Blanks the rectangle `r` (space cells, default colors, no attributes),
+/// clipped to the grid. Marks each touched row damaged.
+pub fn clear_rect(g: ^grid.Grid, r: Rect) -> void {
+    const a = cell.rect(r.x as u64, r.y as u64, r.w as u64, r.h as u64);
+    tdraw.clear_rect(g, a, cell.default_style());
+}
+
+// ---- damage -------------------------------------------------------------------------
+
+/// Marks one row for re-emit. Needed only for writes that bypass the paint
+/// API (raw lane writes) or when external state changed a row's content.
+pub fn mark_damage_row(g: ^grid.Grid, row: u32) -> void {
+    g.mark_row_damaged(row as u64);
+}
+
+/// Marks every row of `r` for re-emit (see `mark_damage_row`).
+pub fn mark_damage_rect(g: ^grid.Grid, r: Rect) -> void {
+    const end: u32 = r.y + r.h;
+    var y: u32 = r.y;
+    while y < end {
+        g.mark_row_damaged(y as u64);
+        y = y + 1;
+    }
+}
+
+/// Consumes the damage state: copies every damaged row from the back buffer
+/// into the front buffer and clears the damage bits. Call after the frame's
+/// damaged rows have been encoded.
+pub fn clear_damage(g: ^grid.Grid) -> void {
+    g.commit();
+}
+
+// ---- cursor -------------------------------------------------------------------------
+
+/// Places the hardware-cursor hint at `(x, y)`; `visible` false hides it.
+pub fn cursor(g: ^grid.Grid, x: u32, y: u32, visible: bool) -> void {
+    g.set_cursor(x, y, visible);
+}
+
+// ---- Canvas -----------------------------------------------------------------------
+
+/// A grid handle with the gridapi surface as methods. Value-semantic alias:
+/// `Canvas.new` wraps a fresh grid, and every method forwards to the free
+/// function of the same name on the inner `Grid`.
+pub struct Canvas {
+    pub g: grid.Grid,
+}
+
+/// A blank `cols x rows` canvas.
+pub fn Canvas.new(cols: u32, rows: u32) -> Canvas {
+    return Canvas { g: grid.Grid.new(cols, rows) };
+}
+
+/// Forwards to `paint_cell`.
+pub fn Canvas.paint_cell(self: ^Canvas, x: u32, y: u32, ch: u32, fg: u32, bg: u32, attr: u16) -> void {
+    paint_cell(^self.g, x, y, ch, fg, bg, attr);
+}
+
+/// Forwards to `paint_run`.
+pub fn Canvas.paint_run(self: ^Canvas, x: u32, y: u32, s: str, fg: u32, bg: u32, attr: u16) -> u32 {
+    return paint_run(^self.g, x, y, s, fg, bg, attr);
+}
+
+/// Forwards to `paint_rect`.
+pub fn Canvas.paint_rect(self: ^Canvas, r: Rect, ch: u32, fg: u32, bg: u32, attr: u16) -> void {
+    paint_rect(^self.g, r, ch, fg, bg, attr);
+}
+
+/// Forwards to `clear_rect`.
+pub fn Canvas.clear_rect(self: ^Canvas, r: Rect) -> void {
+    clear_rect(^self.g, r);
+}
+
+/// Forwards to `mark_damage_row`.
+pub fn Canvas.mark_damage_row(self: ^Canvas, row: u32) -> void {
+    mark_damage_row(^self.g, row);
+}
+
+/// Method form of `mark_damage_rect`.
+pub fn Canvas.mark_damage_rect(self: ^Canvas, r: Rect) -> void {
+    mark_damage_rect(^self.g, r);
+}
+
+/// Method form of `clear_damage`.
+pub fn Canvas.clear_damage(self: ^Canvas) -> void {
+    clear_damage(^self.g);
+}
+
+/// Method form of `cursor`.
+pub fn Canvas.cursor(self: ^Canvas, x: u32, y: u32, visible: bool) -> void {
+    cursor(^self.g, x, y, visible);
+}
