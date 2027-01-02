@@ -1,0 +1,8 @@
+format = "craft-attestation-v1"
+name = "tui"
+version = "0.1.0"
+build_key = "d828b875625f52f36ac320644c197659cd02b348b04e3d06e5807a3f9fd65f7c"
+source_digest = "1aae8c62027d3a4e33279230c7a943f29033d23ebf46a5f1c00847215fa93ac5"
+artifact_digest = ""
+compiler_build_id = "0.1.0+g0f9a0641+0e134b2f18a4adc4"
+target = ""

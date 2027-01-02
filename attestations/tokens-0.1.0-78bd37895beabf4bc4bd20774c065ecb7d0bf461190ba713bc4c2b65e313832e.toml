@@ -1,0 +1,8 @@
+format = "craft-attestation-v1"
+name = "tokens"
+version = "0.1.0"
+build_key = "78bd37895beabf4bc4bd20774c065ecb7d0bf461190ba713bc4c2b65e313832e"
+source_digest = "125109a77f034f8e4d1e7be01b2267b257163705a88bca8005985fd47c3620c3"
+artifact_digest = ""
+compiler_build_id = "0.1.0+g0f9a0641+0e134b2f18a4adc4"
+target = ""

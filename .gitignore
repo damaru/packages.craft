@@ -2,3 +2,5 @@ target/
 build/
 *.crafti
 craft.lock
+__pycache__/
+*.pyc

@@ -1,0 +1,8 @@
+format = "craft-attestation-v1"
+name = "doc"
+version = "0.1.0"
+build_key = "b9c9ea2aa46e0ccf521e96935cce277c67ae9c9a8cdc6727d34ebb9f95ab8385"
+source_digest = "f0f340425494e1089541d090b4b42f2fce907fee7782cc95e81de4daf54feaba"
+artifact_digest = ""
+compiler_build_id = "0.1.0+g0f9a0641+0e134b2f18a4adc4"
+target = ""

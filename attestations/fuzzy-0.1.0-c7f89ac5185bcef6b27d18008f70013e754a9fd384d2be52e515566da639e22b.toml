@@ -1,0 +1,8 @@
+format = "craft-attestation-v1"
+name = "fuzzy"
+version = "0.1.0"
+build_key = "c7f89ac5185bcef6b27d18008f70013e754a9fd384d2be52e515566da639e22b"
+source_digest = "3a9bfcfa9af4063f00c0d2778e21c8f52302383d558c067270d2a8bbf9108dd3"
+artifact_digest = ""
+compiler_build_id = "0.1.0+g0f9a0641+0e134b2f18a4adc4"
+target = ""
