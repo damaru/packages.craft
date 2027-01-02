@@ -1,0 +1,138 @@
+// l2_canvas.craft — L2 demo: the `view.canvas` escape hatch
+// (src/imcanvas.craft, plan `vim-exampl.md` §8 L2).
+//
+// A small declarative frame — a status text line plus one canvas leaf — goes
+// through the real place + raster pipeline; the canvas leaf is then painted in
+// immediate mode through the L1 gridapi surface (border, three code lines, a
+// cursor marker). The painter also makes one deliberate out-of-rect write to
+// prove the leaf's clip holds. Headless: prints PASS, exits 0.
+//
+// Build+run: craft build demos/l2_canvas.craft -o /tmp/l2_canvas && /tmp/l2_canvas
+
+use io = include(std/io.craft);
+use view = include(../src/view.craft);
+use leaves = include(../src/leaves.craft);
+use imcanvas = include(../src/imcanvas.craft);
+use gridapi = include(../src/engine/gridapi.craft);
+use place = include(../src/engine/place.craft);
+use raster = include(../src/engine/raster.craft);
+use scratch = include(../src/engine/scratch.craft);
+use slab = include(../src/engine/slab.craft);
+use sty = include(../src/style.craft);
+use theme = include(../src/theme.craft);
+use grid = include(../terminal/src/grid.craft);
+
+pub enum Msg {
+    Tick,
+}
+
+/// Painter id of the fake-editor viewport painter.
+pub const IMCANVAS_EDITOR: u32 = 1;
+
+fn check(fails: u32, ok: bool, label: str) -> u32 {
+    if !ok {
+        io.println("FAIL:", label);
+        return fails + 1;
+    }
+    return fails;
+}
+
+/// Immediate-mode painter for a fake editor viewport: border, three lines of
+/// code, a cursor marker on the line named by `payload`, and one write outside
+/// the rect that the leaf's clip must drop.
+fn paint_editor(r: gridapi.Rect, g: ^grid.Grid, payload: u64) -> void {
+    gridapi.paint_cell(g, r.x, r.y, grid.BOX_TL, 0, 0, 0);
+    gridapi.paint_cell(g, r.x + r.w - 1, r.y, grid.BOX_TR, 0, 0, 0);
+    gridapi.paint_cell(g, r.x, r.y + r.h - 1, grid.BOX_BL, 0, 0, 0);
+    gridapi.paint_cell(g, r.x + r.w - 1, r.y + r.h - 1, grid.BOX_BR, 0, 0, 0);
+    var x: u32 = r.x + 1;
+    while x < r.x + r.w - 1 {
+        gridapi.paint_cell(g, x, r.y, grid.BOX_H, 0, 0, 0);
+        gridapi.paint_cell(g, x, r.y + r.h - 1, grid.BOX_H, 0, 0, 0);
+        x = x + 1;
+    }
+    var y: u32 = r.y + 1;
+    while y < r.y + r.h - 1 {
+        gridapi.paint_cell(g, r.x, y, grid.BOX_V, 0, 0, 0);
+        gridapi.paint_cell(g, r.x + r.w - 1, y, grid.BOX_V, 0, 0, 0);
+        y = y + 1;
+    }
+    gridapi.paint_run(g, r.x + 2, r.y + 1, "fn main() {", 0, 0, 0);
+    gridapi.paint_run(g, r.x + 2, r.y + 2, "  return 0;", 0, 0, 0);
+    gridapi.paint_run(g, r.x + 2, r.y + 3, "}", 0, 0, 0);
+    // Cursor marker on the line named by the opaque payload.
+    gridapi.paint_cell(g, r.x + 13, r.y + 1 + payload as u32, 0x2588, 0, 0, 0);
+    // Deliberate over-paint outside the leaf: the clip stack must drop it.
+    gridapi.paint_cell(g, r.x - 1, r.y, 0x58, 0, 0, 0); // 'X'
+}
+
+fn main() -> i32 {
+    var fails: u32 = 0;
+
+    // ---- declarative frame: status line + one immediate-mode canvas leaf ----------
+    var reg: imcanvas.Registry = imcanvas.Registry.new();
+    imcanvas.bind(^reg, IMCANVAS_EDITOR, 1);
+    var v: view.View(Msg) = view.View(Msg).new(64, 24, 8, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    var topts: sty.TextOptions = leaves.text_options();
+    const col: view.Group = v.open_col(sty.Box.fill());
+    leaves.text(Msg, ^v, "STATUS", topts);
+    const leaf: u32 = imcanvas.canvas(Msg, ^reg, ^v, "editor", 4, 20, IMCANVAS_EDITOR);
+    const e: view.ViewErr = v.end(col);
+    fails = check(fails, e == view.ViewErr.Done, "container closed cleanly");
+
+    // ---- real pipeline: place, then raster the declarative frame -----------------
+    var l: slab.Laid = slab.Laid.new(16);
+    place.layout(&v.decl, 24, 8, ^l);
+    var g: grid.Grid = grid.Grid.new(24, 8);
+    var sc: scratch.PaintScratch = scratch.PaintScratch.new();
+    const rooted: bool = raster.paint_node(
+        &v.decl,
+        &l,
+        theme.Theme.dark(theme.ColorDepth.Truecolor),
+        ^g,
+        raster.NodePaint { iu: 0, ox: 0, oy: 0, parent_bg: 0, depth: 0, in_selected: false, bg_clean: true },
+        ^sc,
+    );
+    fails = check(fails, rooted, "raster painted the declarative frame");
+    fails = check(fails, g.get(0, 0).ch == 0x53, "status text rastered at (0,0)");
+
+    // ---- immediate mode: paint the canvas leaf into its allocated rect -----------
+    var cx: u32 = 0;
+    var cy: u32 = 0;
+    var sized: bool = false;
+    match imcanvas.begin(^g, &v.decl, &l, leaf) {
+        Option.Some(r) => {
+            cx = r.x;
+            cy = r.y;
+            sized = r.w == 20 && r.h == 4;
+            paint_editor(r, ^g, imcanvas.payload_of(&reg, IMCANVAS_EDITOR));
+            imcanvas.finish(^g, r);
+        },
+        Option.None => {
+            cx = 1;
+            cy = 1;
+        },
+    }
+    fails = check(fails, sized, "canvas leaf measured 20x4");
+
+    // Border, content, and the payload-selected cursor marker.
+    fails = check(fails, g.get(cx, cy).ch == grid.BOX_TL, "top-left border corner");
+    fails = check(fails, g.get(cx + 1, cy).ch == grid.BOX_H, "top border edge");
+    fails = check(fails, g.get(cx + 2, cy + 1).ch == 0x66, "first code line starts with 'f'");
+    fails = check(fails, g.get(cx, cy + 2).ch == grid.BOX_V, "left border on a middle row");
+    fails = check(fails, g.get(cx + 2, cy + 3).ch == 0x7d, "closing brace on the third line");
+    fails = check(fails, g.get(cx + 13, cy + 2).ch == 0x2588, "cursor marker on the payload line");
+
+    // The clip held: the out-of-rect write landed nowhere.
+    fails = check(fails, g.get(cx - 1, cy).ch != 0x58, "out-of-rect write was clipped");
+
+    // Damage was marked for the frame.
+    fails = check(fails, g.has_damage(), "damage marked");
+
+    if fails == 0 {
+        io.println("PASS");
+        return 0;
+    }
+    io.println("failures:", fails);
+    return 1;
+}

@@ -1,0 +1,158 @@
+// canvas.craft tests — L2 `view.canvas` escape hatch (src/imcanvas.craft).
+//
+// Covers the painter registry, leaf declaration, rect resolution, the clip
+// bracket (`begin`/`finish`), damage marking and payload plumbing.
+
+use a = include(std/assert.craft);
+use view = include(../src/view.craft);
+use imcanvas = include(../src/imcanvas.craft);
+use gridapi = include(../src/engine/gridapi.craft);
+use leaves = include(../src/leaves.craft);
+use sty = include(../src/style.craft);
+use place = include(../src/engine/place.craft);
+use slab = include(../src/engine/slab.craft);
+use theme = include(../src/theme.craft);
+use grid = include(../terminal/src/grid.craft);
+
+pub enum Msg {
+    Tick,
+}
+
+/// Painter id used by the cases below.
+const PID: u32 = 7;
+
+/// Paints a marker at the rect origin plus one cell past the right edge (which
+/// the leaf's clip must drop), and a payload-tagged cell when the opaque
+/// payload says so.
+fn test_painter(r: gridapi.Rect, g: ^grid.Grid, payload: u64) -> void {
+    gridapi.paint_cell(g, r.x, r.y, 0x41, 0, 0, 0);
+    gridapi.paint_cell(g, r.x + r.w, r.y, 0x58, 0, 0, 0); // 'X', outside
+    if payload == 42 {
+        gridapi.paint_cell(g, r.x + 1, r.y, 0x5a, 0, 0, 0);
+    }
+}
+
+test "canvas: a fresh registry is empty" {
+    var reg: imcanvas.Registry = imcanvas.Registry.new();
+    a.assert(imcanvas.count(&reg) == 0);
+    a.assert(!imcanvas.is_bound(&reg, PID));
+    a.assert(imcanvas.payload_of(&reg, PID) == 0);
+}
+
+test "canvas: bind then payload round-trips" {
+    var reg: imcanvas.Registry = imcanvas.Registry.new();
+    imcanvas.bind(^reg, PID, 42);
+    a.assert(imcanvas.is_bound(&reg, PID));
+    a.assert(imcanvas.payload_of(&reg, PID) == 42);
+}
+
+test "canvas: rebinding replaces the payload" {
+    var reg: imcanvas.Registry = imcanvas.Registry.new();
+    imcanvas.bind(^reg, PID, 1);
+    imcanvas.bind(^reg, PID, 2);
+    a.assert(imcanvas.payload_of(&reg, PID) == 2);
+}
+
+test "canvas: declare records one Canvas leaf" {
+    var reg: imcanvas.Registry = imcanvas.Registry.new();
+    var v: view.View(Msg) = view.View(Msg).new(16, 24, 8, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const leaf: u32 = imcanvas.canvas(Msg, ^reg, ^v, "c", 4, 20, PID);
+    a.assert(imcanvas.count(&reg) == 1);
+    a.assert(v.decl.kind.get(leaf as usize) == slab.NodeKind.Canvas);
+}
+
+test "canvas: the leaf keeps its declared size in the layout" {
+    var reg: imcanvas.Registry = imcanvas.Registry.new();
+    var v: view.View(Msg) = view.View(Msg).new(16, 24, 8, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const col: view.Group = v.open_col(sty.Box.fill());
+    leaves.text(Msg, ^v, "STATUS", leaves.text_options());
+    const leaf: u32 = imcanvas.canvas(Msg, ^reg, ^v, "c", 4, 20, PID);
+    const e: view.ViewErr = v.end(col);
+    a.assert(e == view.ViewErr.Done);
+    var l: slab.Laid = slab.Laid.new(16);
+    place.layout(&v.decl, 24, 8, ^l);
+    var sized: bool = false;
+    match imcanvas.rect_of(&v.decl, &l, leaf) {
+        Option.Some(r) => {
+            sized = r.w == 20 && r.h == 4;
+        },
+        Option.None => {
+            sized = false;
+        },
+    }
+    a.assert(sized);
+}
+
+test "canvas: rect_of of an unknown node is None" {
+    var reg: imcanvas.Registry = imcanvas.Registry.new();
+    var v: view.View(Msg) = view.View(Msg).new(16, 24, 8, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    var l: slab.Laid = slab.Laid.new(8);
+    place.layout(&v.decl, 24, 8, ^l);
+    var none: bool = false;
+    match imcanvas.rect_of(&v.decl, &l, 999) {
+        Option.None => {
+            none = true;
+        },
+        Option.Some(_) => {},
+    }
+    a.assert(none);
+}
+
+test "canvas: begin of an absent leaf is None" {
+    var reg: imcanvas.Registry = imcanvas.Registry.new();
+    var v: view.View(Msg) = view.View(Msg).new(16, 24, 8, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    var l: slab.Laid = slab.Laid.new(8);
+    place.layout(&v.decl, 24, 8, ^l);
+    var g: grid.Grid = grid.Grid.new(8, 4);
+    var none: bool = false;
+    match imcanvas.begin(^g, &v.decl, &l, 4242) {
+        Option.None => {
+            none = true;
+        },
+        Option.Some(_) => {},
+    }
+    a.assert(none);
+}
+
+test "canvas: the painter is clipped to the leaf rect" {
+    var reg: imcanvas.Registry = imcanvas.Registry.new();
+    imcanvas.bind(^reg, PID, 42);
+    var v: view.View(Msg) = view.View(Msg).new(16, 24, 8, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const leaf: u32 = imcanvas.canvas(Msg, ^reg, ^v, "c", 4, 20, PID);
+    var l: slab.Laid = slab.Laid.new(16);
+    place.layout(&v.decl, 24, 8, ^l);
+    var g: grid.Grid = grid.Grid.new(24, 8);
+    var cx: u32 = 0;
+    var cy: u32 = 0;
+    match imcanvas.begin(^g, &v.decl, &l, leaf) {
+        Option.Some(r) => {
+            cx = r.x;
+            cy = r.y;
+            test_painter(r, ^g, imcanvas.payload_of(&reg, PID));
+            imcanvas.finish(^g, r);
+        },
+        Option.None => {},
+    }
+    // Inside the leaf: the origin marker and the payload-tagged cell.
+    a.assert(g.get(cx, cy).ch == 0x41);
+    a.assert(g.get(cx + 1, cy).ch == 0x5a);
+    // Outside: the painter's over-write past the right edge was clipped away.
+    a.assert(g.get(cx + 20, cy).ch != 0x58);
+}
+
+test "canvas: finish marks the leaf rect damaged" {
+    var g: grid.Grid = grid.Grid.new(8, 4);
+    gridapi.clear_damage(^g);
+    a.assert(!g.has_damage());
+    imcanvas.finish(^g, gridapi.Rect { x: 1, y: 1, w: 4, h: 2 });
+    a.assert(g.has_damage());
+}
+
+test "canvas: clear drops every recorded leaf" {
+    var reg: imcanvas.Registry = imcanvas.Registry.new();
+    var v: view.View(Msg) = view.View(Msg).new(16, 24, 8, theme.Theme.dark(theme.ColorDepth.Truecolor));
+    const leaf: u32 = imcanvas.canvas(Msg, ^reg, ^v, "c", 2, 8, PID);
+    a.assert(imcanvas.count(&reg) == 1);
+    imcanvas.clear(^reg);
+    a.assert(imcanvas.count(&reg) == 0);
+}

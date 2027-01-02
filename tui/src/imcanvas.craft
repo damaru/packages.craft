@@ -1,0 +1,197 @@
+// imcanvas.craft — L2 `view.canvas` escape hatch: an immediate-mode grid
+// painter inside an otherwise declarative view tree (plan `vim-exampl.md` §8 L2).
+//
+// The tree stays declarative: everything outside the canvas is still built with
+// the usual `view`/`leaves` emitters. Inside the canvas the app drops to
+// immediate mode — it receives the rect layout allocated to the leaf and a
+// `^grid.Grid`, and paints cells through the L1 `gridapi` surface.
+//
+// Why a registry value instead of a function table
+// ------------------------------------------------
+// Craft has no first-class function values (`type H = fn(u32) -> u32` is E114)
+// and module-level `var` state needs `unsafe` (E401), so a literal
+// `painter-id -> fn` table cannot be expressed. The comptime-free equivalent:
+//
+//   * `Registry.bind(id, payload)` fills a dispatch table of numeric painter
+//     ids plus one opaque `u64` payload per id;
+//   * `canvas(...)` declares the leaf and records `(node, id)` in the registry;
+//   * a painter is an ordinary app function called between `begin` and
+//     `finish`, handed the rect, the grid and the bound payload.
+//
+// A painter cannot resize or restructure the tree: it never sees the builder,
+// and every paint is bracketed by the grid's clip stack for the leaf's rect.
+//
+// Damage: the grid's write path marks the rows a painter touches; `finish` also
+// marks the whole leaf rect, so a frame is
+// `begin ; paint ; finish ; encode damaged rows ; clear_damage`.
+
+use vec = include(std/vec.craft);
+use area = include(../tokens/src/area.craft);
+use grid = include(../terminal/src/grid.craft);
+use gridapi = include(./engine/gridapi.craft);
+use slab = include(./engine/slab.craft);
+use surface = include(./engine/surface.craft);
+use view = include(./view.craft);
+use leaves = include(./leaves.craft);
+use sty = include(./style.craft);
+
+// ---- painters --------------------------------------------------------------------------
+
+// A painter is an ordinary app function of the shape
+//
+//     fn my_painter(rect: gridapi.Rect, g: ^grid.Grid, payload: u64)
+//
+// called between `begin` and `finish`. It receives only the leaf's rect and the
+// grid (already clipped to that rect) plus the opaque payload bound to its
+// painter id, so it never sees the builder and cannot resize the tree.
+
+// ---- registry ----------------------------------------------------------------------
+
+/// One declared canvas leaf: its tree node plus the painter id it dispatches to.
+pub struct Entry {
+    pub node: u32,
+    pub id: u32,
+}
+
+/// A painter id and its opaque payload word.
+pub struct Binding {
+    pub id: u32,
+    pub payload: u64,
+}
+
+/// The app-owned painter table: painter ids with opaque payloads, plus the
+/// `(node, id)` pairs of the canvas leaves declared through it. App-owned (no
+/// module state) so two views can carry different painter tables.
+pub struct Registry {
+    entries: vec.Vec(Entry),
+    bindings: vec.Vec(Binding),
+}
+
+/// An empty registry.
+pub fn Registry.new() -> Registry {
+    return Registry {
+        entries: vec.Vec(Entry).new(),
+        bindings: vec.Vec(Binding).new(),
+    };
+}
+
+/// Drops every declared leaf and every painter binding (call when the tree is
+/// rebuilt, alongside `View.reset`).
+pub fn clear(reg: mut(Registry)) -> void {
+    reg.entries.clear();
+    reg.bindings.clear();
+}
+
+/// Binds painter id `id` to opaque payload `payload`, replacing any binding.
+pub fn bind(reg: mut(Registry), id: u32, payload: u64) -> void {
+    var i: usize = 0;
+    while i < reg.bindings.len() {
+        if reg.bindings.get(i).id == id {
+            reg.bindings.set(i, Binding { id: id, payload: payload });
+            return;
+        }
+        i = i + 1;
+    }
+    reg.bindings.push(Binding { id: id, payload: payload });
+}
+
+/// Whether painter id `id` is bound.
+pub fn is_bound(reg: ref(Registry), id: u32) -> bool {
+    var i: usize = 0;
+    while i < reg.bindings.len() {
+        if reg.bindings.get(i).id == id {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// The payload bound to painter id `id`, or `0` when it is not bound.
+pub fn payload_of(reg: ref(Registry), id: u32) -> u64 {
+    var i: usize = 0;
+    while i < reg.bindings.len() {
+        const b: Binding = reg.bindings.get(i);
+        if b.id == id {
+            return b.payload;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/// Number of declared canvas leaves.
+pub fn count(reg: ref(Registry)) -> u32 {
+    return reg.entries.len() as u32;
+}
+
+/// Declares an immediate-mode canvas leaf: a `NodeKind.Canvas` box `rows` x
+/// `cols` cells carrying the clip flag, dispatched to painter id `id`. The
+/// painter runs later (after layout), through `begin` / `finish`.
+pub fn canvas(
+    M: type,
+    reg: mut(Registry),
+    v: ^view.View(M),
+    key: str,
+    rows: u32,
+    cols: u32,
+    id: u32,
+) -> u32 {
+    var opts: sty.CanvasOptions = leaves.canvas_options();
+    opts.width = sty.Sizing.Fixed(cols as u16);
+    opts.height = sty.Sizing.Fixed(rows as u16);
+    opts.tag = id;
+    const node: u32 = leaves.canvas(M, v, key, opts);
+    reg.entries.push(Entry { node: node, id: id });
+    return node;
+}
+
+// ---- geometry ------------------------------------------------------------------------
+
+/// The translated, clipped inner rect of `node` in grid coordinates, or `None`
+/// when the node is absent from the layout or has no visible cells.
+pub fn rect_of(d: &slab.Decl, l: &slab.Laid, node: u32) -> Option(gridapi.Rect) {
+    if node as usize >= l.rect.len() {
+        return Option.None;
+    }
+    const nb: (i64, i64, area.Area, area.Area) = surface.node_bounds(d, l, node as u64);
+    const vis: area.Area = nb.3;
+    if vis.w == 0 || vis.h == 0 {
+        return Option.None;
+    }
+    return Option.Some(gridapi.Rect {
+        x: vis.x as u32,
+        y: vis.y as u32,
+        w: vis.w as u32,
+        h: vis.h as u32,
+    });
+}
+
+fn clip_of(r: gridapi.Rect) -> area.Area {
+    return area.Area { x: r.x as u16, y: r.y as u16, w: r.w as u16, h: r.h as u16 };
+}
+// ---- painting --------------------------------------------------------------------------
+
+/// Clips the grid to canvas leaf `node` and hands back its rect. The painter
+/// runs between `begin` and `finish`; it sees only the rect and the grid, so it
+/// cannot add, remove or resize a node. Returns `None` when the leaf is absent
+/// from the layout or has no visible cells.
+pub fn begin(g: ^grid.Grid, d: &slab.Decl, l: &slab.Laid, node: u32) -> Option(gridapi.Rect) {
+    match rect_of(d, l, node) {
+        Option.Some(r) => {
+            g.push_clip(clip_of(r));
+            return Option.Some(r);
+        },
+        Option.None => {
+            return Option.None;
+        },
+    }
+}
+
+/// Closes a `begin`: pops the clip and marks the leaf's rect damaged. The grid
+/// marks the rows a painter touched anyway; this adds the whole leaf rect, so a
+/// painter that draws less than it occupies still gets repainted.
+pub fn finish(g: ^grid.Grid, r: gridapi.Rect) -> void {
+    g.pop_clip();
+    gridapi.mark_damage_rect(g, r);
+}
