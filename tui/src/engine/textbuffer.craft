@@ -45,6 +45,10 @@ pub struct TextBuffer {
     pub search: str,
     pub search_dir: i64,
     pub hook: vec.Vec(i64),
+    // When false, mutations do NOT push an undo snapshot automatically; the
+    // owner groups many mutations into one undo step and pushes snapshots
+    // explicitly via push_snapshot (see begin_group / end_group).
+    pub auto_snap: bool,
 }
 
 // Build a buffer from text. '\n' splits lines; a trailing '\n' yields a
@@ -82,6 +86,7 @@ pub fn TextBuffer.new(content: str) -> TextBuffer {
         search: "",
         search_dir: 1,
         hook: hk,
+        auto_snap: true,
     };
 }
 
@@ -322,14 +327,59 @@ pub fn TextBuffer.snapshot(self: &TextBuffer) -> Snap {
 }
 
 // Push the current state onto the undo stack (cap 64: the oldest snapshot is
-// evicted) and invalidate the redo stack. Called BEFORE every mutation.
+// evicted) and invalidate the redo stack. Called BEFORE every mutation, but
+// only while `auto_snap` is on (see begin_group / end_group).
 fn TextBuffer.push_snap(self: ^TextBuffer) -> void {
+    if !self.auto_snap {
+        return;
+    }
+    self.push_snap_now();
+}
+
+// Unconditional variant of push_snap: used by explicit snapshot callers that
+// want a snapshot even inside a grouped (auto_snap off) session.
+fn TextBuffer.push_snap_now(self: ^TextBuffer) -> void {
     if self.undo_stack.len() >= 64 {
         self.undo_stack.remove(0);
     }
     var cur = self.snapshot();
     self.undo_stack.push(cur);
     self.redo_stack.clear();
+}
+
+// Push a snapshot of the current state explicitly, regardless of grouping.
+// Clears the redo stack (a new edit invalidates redo), like a mutation does.
+pub fn TextBuffer.push_snapshot(self: ^TextBuffer) -> void {
+    self.push_snap_now();
+}
+
+// Group the following mutations into one undo step: mutations stop pushing
+// per-mutation snapshots; the owner pushes one snapshot per step with
+// push_snapshot (or relies on the next begin/end cycle). Idempotent.
+pub fn TextBuffer.begin_group(self: ^TextBuffer) -> void {
+    self.auto_snap = false;
+}
+
+// Leave a group: mutations push per-mutation snapshots again. Idempotent.
+pub fn TextBuffer.end_group(self: ^TextBuffer) -> void {
+    self.auto_snap = true;
+}
+
+// Replace line `n` wholesale (no-op when out of range). Marks dirty and the
+// row dirty flag; pushes an undo snapshot like other mutations.
+pub fn TextBuffer.set_line(self: ^TextBuffer, n: i64, s: str) -> void {
+    if n < 0 {
+        return;
+    }
+    if (n as usize) >= self.lines.len() {
+        return;
+    }
+    self.push_snap();
+    var owned = text.String.new();
+    owned.push_str(s);
+    self.lines.set(n as usize, owned);
+    self.dirty = true;
+    self.row_dirty_flags.set(n as usize, true);
 }
 
 // Restore the state before the last mutation. False when there is nothing
